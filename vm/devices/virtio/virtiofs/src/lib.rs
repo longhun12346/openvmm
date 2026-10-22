@@ -11,6 +11,8 @@ mod inode;
 mod integration_tests;
 mod microvm;
 pub use microvm::profile;
+/// The authenticated export control channel for microVM aggregates.
+pub use microvm::control;
 pub mod resolver;
 #[cfg(windows)]
 mod section;
