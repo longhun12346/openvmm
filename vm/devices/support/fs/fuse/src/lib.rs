@@ -58,6 +58,9 @@ pub struct CreateOut {
 ///
 /// For many operations, a reply of `ENOSYS` is taken as permanent failure, preventing the client
 /// from ever issuing that operation again.
+///
+/// An operation that fails returns a Linux error code from 1 through 511, which the reply to its
+/// request carries; any other code fails the request with `EIO` instead.
 pub trait Fuse {
     /// Looks up a child of an inode.
     ///
@@ -159,6 +162,9 @@ pub trait Fuse {
 
     /// Opens a file.
     ///
+    /// Flags are Linux `O_*` values from [`lx`], using the platform's Linux ABI,
+    /// not FUSE `FOPEN_*` reply flags.
+    ///
     /// If not implemented, this call will succeed, which can be used if the file system doesn't
     /// need any state for open files, since the inode number is also provided to functions
     /// such as `read` and `write`.
@@ -167,11 +173,16 @@ pub trait Fuse {
     }
 
     /// Reads data from an open file.
+    ///
+    /// Returns at most `arg.size` bytes; more data fails the request with `EIO`.
     fn read(&self, _request: &Request, _arg: &fuse_read_in) -> lx::Result<Vec<u8>> {
         Err(lx::Error::ENOSYS)
     }
 
     /// Writes data to an open file.
+    ///
+    /// Returns the number of bytes written, which the reply carries as a `u32`; a larger count
+    /// fails the request with `EIO`.
     fn write(&self, _request: &Request, _arg: &fuse_write_in, _data: &[u8]) -> lx::Result<usize> {
         Err(lx::Error::ENOSYS)
     }
@@ -206,6 +217,9 @@ pub trait Fuse {
     }
 
     /// Retrieve an extended attribute on an inode.
+    ///
+    /// Returns a value of at most `size` bytes, or `ERANGE` if the value is longer; more data
+    /// fails the request with `EIO`.
     fn get_xattr(&self, _request: &Request, _name: &LxStr, _size: u32) -> lx::Result<Vec<u8>> {
         Err(lx::Error::ENOSYS)
     }
@@ -216,6 +230,9 @@ pub trait Fuse {
     }
 
     /// List all extended attributes on an inode.
+    ///
+    /// Returns a list of at most `size` bytes, or `ERANGE` if the list is longer; more data fails
+    /// the request with `EIO`.
     fn list_xattr(&self, _request: &Request, _size: u32) -> lx::Result<Vec<u8>> {
         Err(lx::Error::ENOSYS)
     }
@@ -240,6 +257,22 @@ pub trait Fuse {
     }
 
     /// Negotiate file system parameters with the client.
+    ///
+    /// `info.want` must hold only flags that the client offers in `info.capable()`, and
+    /// `info.want2` only extended flags that it offers in `info.capable2()`, unless `info.want`
+    /// drops `FUSE_INIT_EXT`, which discards `info.want2`. Otherwise, the session fails
+    /// `FUSE_INIT` with `EIO` and stays uninitialized. The session keeps the client's version and
+    /// capabilities, even if `init` replaces `info`.
+    ///
+    /// Each `FUSE_INIT` negotiates afresh, from the session's defaults and the client's offer, and
+    /// the session adopts the negotiation only once it has sent its reply: when the reply cannot
+    /// be sent, the session stays uninitialized, without a negotiation.
+    ///
+    /// The session calls `destroy` once for each call to `init`, before it calls `init` again.
+    /// When it does not adopt the negotiation, because it refuses it, as above, or cannot send its
+    /// reply, it calls `destroy` right away, and not again when the session ends. Otherwise, it
+    /// calls `destroy` when the session ends, on `FUSE_DESTROY` or [`Session::destroy`], which an
+    /// owner must call before it drops the session to have the file system cleaned up.
     fn init(&self, _info: &mut SessionInfo) {}
 
     /// Opens a directory.
@@ -253,7 +286,8 @@ pub trait Fuse {
 
     /// Reads the contents of a directory.
     ///
-    /// Use `DirEntryWriter` to create a buffer containing directory entries.
+    /// Use `DirEntryWriter` to create a buffer containing directory entries. Returns at most
+    /// `arg.size` bytes; more data fails the request with `EIO`.
     fn read_dir(&self, _request: &Request, _arg: &fuse_read_in) -> lx::Result<Vec<u8>> {
         Err(lx::Error::ENOSYS)
     }
@@ -290,6 +324,9 @@ pub trait Fuse {
 
     /// Create and open a file.
     ///
+    /// The request retains its wire representation, including Linux `O_*` flags
+    /// from [`lx`], using the platform's Linux ABI.
+    ///
     /// If not implemented, the client will use `mknod` followed by `open`.
     fn create(
         &self,
@@ -314,9 +351,17 @@ pub trait Fuse {
     ///
     /// For virtio-fs, the client will call this when the file system is unmounted. After receiving
     /// destroy, another `init` call can be received if the file system is mounted again.
+    ///
+    /// The session calls this once for each call to `init`, also right after an `init` whose
+    /// negotiation it does not adopt (see [`Fuse::init`]), and when a session that
+    /// [`Session::restore_state`] restored as initialized ends.
     fn destroy(&self) {}
 
     /// Submit an ioctl.
+    ///
+    /// `data` holds the `arg.in_size` bytes of the ioctl's input. Returns the ioctl's result and
+    /// its output, which the reply carries and which must not exceed `arg.out_size` bytes;
+    /// larger output fails the request with `EINVAL`.
     ///
     /// # Note
     ///
@@ -338,7 +383,8 @@ pub trait Fuse {
 
     /// Reads the contents of a directory, and performs a lookup on each entry.
     ///
-    /// This function increases the lookup count of each entry in the directory by one.
+    /// This function increases the lookup count of each entry in the directory by one. Returns at
+    /// most `arg.size` bytes; more data fails the request with `EIO`.
     ///
     /// If you implement this, you must set `FUSE_DO_READDIRPLUS` in `init`. If you implement both
     /// read_dir_plus and read_dir, also set `FUSE_READDIRPLUS_AUTO`.
@@ -353,6 +399,13 @@ pub trait Fuse {
 
     /// Copy data from one file to another without needing to send data through the FUSE kernel
     /// module.
+    ///
+    /// Returns the number of bytes copied, which the reply carries as a `u32`; a larger count
+    /// fails the request with `EIO`, so copy at most `u32::MAX` bytes even when `arg.len` is
+    /// larger.
+    ///
+    /// This answers `FUSE_COPY_FILE_RANGE` only: the session fails its 64-bit variant,
+    /// `FUSE_COPY_FILE_RANGE_64`, with `ENOSYS`, after which Linux sends `FUSE_COPY_FILE_RANGE`.
     fn copy_file_range(
         &self,
         _request: &Request,
@@ -402,10 +455,14 @@ pub trait Fuse {
     }
 }
 
-#[cfg(windows)]
-pub type FileRef<'a> = std::os::windows::io::BorrowedHandle<'a>;
-#[cfg(unix)]
-pub type FileRef<'a> = std::os::unix::io::BorrowedFd<'a>;
+cfg_select! {
+    windows => {
+        pub type FileRef<'a> = std::os::windows::io::BorrowedHandle<'a>;
+    }
+    unix => {
+        pub type FileRef<'a> = std::os::unix::io::BorrowedFd<'a>;
+    }
+}
 
 /// Trait for mapping files into a shared memory region.
 ///

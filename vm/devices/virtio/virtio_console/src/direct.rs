@@ -26,6 +26,7 @@ use serial_core::SerialIo;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::pin::Pin;
+use std::pin::pin;
 use std::task::Poll;
 use task_control::TaskControl;
 use virtio::VirtioQueue;
@@ -99,12 +100,15 @@ impl VirtioConsoleDevice {
 ///
 /// Reads host input into `staged_rx` before copying it to guest receive
 /// buffers, so that accepted input survives a cancel and restart of the worker.
-/// Returns `Ok(false)` when the backend disconnects. While `input_gated` is
-/// set, no host input is read.
+/// Returns `Ok(false)` when the backend disconnects. While it waits for a guest
+/// receive buffer, or has no receive queue, it watches for a disconnect with
+/// `poll_disconnect`, without reading. While `input_gated` is set, no host
+/// input is read.
 pub(crate) async fn receive(
     receiveq: &mut Option<VirtioQueue>,
     io: &parking_lot::Mutex<&mut Box<dyn SerialIo>>,
     mem: &GuestMemory,
+    check: &task_control::StopCheck<'_>,
     staged_rx: &mut VecDeque<u8>,
     input_gated: bool,
 ) -> Result<bool, WorkerError> {
@@ -112,6 +116,7 @@ pub(crate) async fn receive(
         return std::future::pending().await;
     }
     'rx: loop {
+        check.check()?;
         if staged_rx.is_empty() {
             let mut buf = [0u8; BUF_SIZE];
             let read = poll_fn(|cx| {
@@ -159,9 +164,26 @@ pub(crate) async fn receive(
         }
 
         let Some(receiveq) = receiveq.as_mut() else {
-            std::future::pending().await
+            poll_fn(|cx| io.lock().poll_disconnect(cx))
+                .await
+                .map_err(WorkerError::Serial)?;
+            return Ok(false);
         };
-        let work = receiveq.peek().await.map_err(WorkerError::Virtio)?;
+        let work = {
+            let mut wait_work = pin!(receiveq.peek());
+            poll_fn(|cx| {
+                if let Poll::Ready(work) = wait_work.as_mut().poll(cx) {
+                    return Poll::Ready(work.map(Some).map_err(WorkerError::Virtio));
+                }
+                io.lock()
+                    .poll_disconnect(cx)
+                    .map(|result| result.map(|()| None).map_err(WorkerError::Serial))
+            })
+            .await?
+        };
+        let Some(work) = work else {
+            break 'rx Ok(false);
+        };
         let writeable_len = work
             .payload()
             .iter()

@@ -1,16 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Device-private state, restore validation, and queue kicks for the shared
-//! transport core.
+//! Device-private state and restore validation for the shared transport core.
 //!
 //! `stop()` captures the device-private state next to the queue states, and
 //! `save()` takes it. `restore_common()` validates the restored rings and the
-//! private state before it changes any transport state, then stages the
-//! private state, which the next start hands to the device task.
+//! private state before it changes any transport state, and
+//! `restore_device_state()` then restores the private state into the stopped
+//! device task and waits for the result.
 
 use super::QueueData;
-use super::TransportOps;
 use super::VirtioTransportCore;
 use crate::DynVirtioDevice;
 use crate::device::saved_state::DeviceQueueState;
@@ -24,64 +23,40 @@ use crate::spec::VirtioDeviceStatus;
 use crate::transport::saved_state::state::CommonQueueState;
 use crate::transport::saved_state::state::CommonSavedState;
 use crate::transport::task::DeviceCommand;
-use crate::transport::task::StartParams;
-use crate::transport::task::kick::Kick;
-use crate::transport::task::kick::mark_kick_queued;
-use crate::transport::task::restore::DeviceRestoreState;
 use crate::transport::task::restore::StopResult;
 use guestmem::GuestMemory;
 use mesh::rpc::Rpc;
 use mesh::rpc::RpcSend;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use vmcore::device_state::InputGateWait;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SavedStateBlob;
 
-/// Device-private state and queue kick state of the transport core.
+/// Device-private state of the transport core.
 pub(crate) struct TransportRestore {
     /// Validates restored private state; see VirtioDevice::device_state_validator.
     validator: DeviceStateValidator,
     /// Private state captured by the last `stop()`, taken by `save()`.
     captured: Option<Result<Option<SavedStateBlob>, SaveError>>,
-    /// Private state restored by `restore_common()`, handed to the next start.
-    restored: DeviceRestoreState,
-    /// Per queue, whether a kick is queued to the device task.
-    kick_queued: Vec<Arc<AtomicBool>>,
 }
 
 impl TransportRestore {
-    pub(super) fn new(device: &dyn DynVirtioDevice, max_queues: u16) -> Self {
+    pub(super) fn new(device: &dyn DynVirtioDevice) -> Self {
         Self {
             validator: device.device_state_validator(),
             captured: None,
-            restored: DeviceRestoreState::NotRestored,
-            kick_queued: (0..max_queues)
-                .map(|_| Arc::new(AtomicBool::new(false)))
-                .collect(),
         }
     }
 
     /// Resets the state for a transport reset.
     pub(super) fn reset(&mut self) {
         self.captured = None;
-        self.restored = DeviceRestoreState::NotRestored;
-        for kick_queued in &self.kick_queued {
-            kick_queued.store(false, Ordering::Release);
-        }
     }
 
-    /// Drops the captured private state and takes the restored private state
-    /// for a start.
-    pub(super) fn take_start_state(&mut self) -> DeviceRestoreState {
+    /// Drops the private state captured by the last `stop()`, which a start
+    /// makes stale.
+    pub(super) fn discard_captured(&mut self) {
         self.captured = None;
-        std::mem::replace(&mut self.restored, DeviceRestoreState::NotRestored)
-    }
-
-    /// Stages restored private state for the next start.
-    pub(super) fn stage(&mut self, device_state: Option<SavedStateBlob>) {
-        self.restored = DeviceRestoreState::Restored(device_state);
     }
 
     /// Captures the device-private state of a stop result and returns the
@@ -102,45 +77,49 @@ impl TransportRestore {
     }
 }
 
-/// Start parameters that only stage restored private state, for a device
-/// that is not DRIVER_OK.
-pub(super) fn inactive_start_params(
-    features: VirtioDeviceFeatures,
-    device_state: DeviceRestoreState,
-) -> Option<StartParams> {
-    device_state.is_restored().then(|| StartParams {
-        queues: Vec::new(),
-        features,
-        device_state,
-        active: false,
-    })
-}
-
 impl VirtioTransportCore {
-    /// Starts the device and waits for private-state restore and queue startup.
-    pub async fn start_fallible(&mut self, ops: &mut dyn TransportOps) -> anyhow::Result<()> {
-        if let Some(params) = self.start_params(ops) {
-            self.device_sender
-                .call_failable(DeviceCommand::Start, params)
-                .await?;
-        }
-        Ok(())
+    /// Restores device-private state into the stopped device task, after
+    /// `restore_common()` has validated it, and waits for the result, so that
+    /// a device that cannot restore, such as one that cannot reopen its host
+    /// resources, fails the restore rather than a later start.
+    pub async fn restore_device_state(
+        &mut self,
+        device_state: Option<SavedStateBlob>,
+    ) -> Result<(), RestoreError> {
+        self.device_sender
+            .call_failable(DeviceCommand::Restore, device_state)
+            .await
+            .map_err(|error| RestoreError::Other(error.into()))
     }
 
     /// Stops device-specific host input before a snapshot boundary.
-    pub async fn quiesce_input(&mut self) -> anyhow::Result<()> {
-        self.device_sender
-            .call_failable(DeviceCommand::QuiesceInput, ())
-            .await?;
-        Ok(())
+    ///
+    /// The request reaches the device task's command channel now, while the
+    /// caller holds the transport, so it is ordered with the commands of the
+    /// guest's register accesses, such as its configuration accesses and
+    /// status changes. The returned wait for the task's answer does not
+    /// borrow the transport.
+    pub fn quiesce_input(&mut self) -> InputGateWait {
+        let answer = self
+            .device_sender
+            .call_failable(DeviceCommand::QuiesceInput, ());
+        InputGateWait::new(async move {
+            answer.await?;
+            Ok(())
+        })
     }
 
-    /// Resumes device-specific host input after a failed snapshot.
-    pub async fn resume_input(&mut self) -> anyhow::Result<()> {
-        self.device_sender
-            .call_failable(DeviceCommand::ResumeInput, ())
-            .await?;
-        Ok(())
+    /// Resumes device-specific host input after a failed snapshot, in the
+    /// order of the guest's register accesses, as [`Self::quiesce_input`]
+    /// stops it.
+    pub fn resume_input(&mut self) -> InputGateWait {
+        let answer = self
+            .device_sender
+            .call_failable(DeviceCommand::ResumeInput, ());
+        InputGateWait::new(async move {
+            answer.await?;
+            Ok(())
+        })
     }
 
     /// Take the device-private state captured when the queues stopped.
@@ -151,21 +130,8 @@ impl VirtioTransportCore {
             .ok_or_else(|| SaveError::Other(anyhow::anyhow!("device state was not captured")))?
     }
 
-    /// Sends a queue kick to the device task, unless one is already queued.
-    pub(super) fn kick_queue(&self, queue_index: u32, event: &pal_event::Event) {
-        if let Some(queued) = self.restore.kick_queued.get(queue_index as usize) {
-            if mark_kick_queued(queued) {
-                self.device_sender.send(DeviceCommand::Kick(Kick {
-                    idx: queue_index as u16,
-                    event: event.clone(),
-                    queued: queued.clone(),
-                }));
-            }
-        }
-    }
-
     /// Resets the device task when the guest resets a device that is not
-    /// DRIVER_OK, which discards staged private state and kicks.
+    /// DRIVER_OK, which resets the private state that a restore gave it.
     pub(super) fn reset_inactive_device(&self) {
         if !self.device_status.driver_ok() {
             self.device_sender

@@ -17,9 +17,8 @@ use vmcore::vmtime::VmTimeKeeper;
 struct KeeperUnit<'a>(#[inspect(mut)] &'a mut VmTimeKeeper);
 
 impl StateUnit for KeeperUnit<'_> {
-    async fn start(&mut self) -> anyhow::Result<()> {
+    async fn start(&mut self) {
         self.0.start().await;
-        Ok(())
     }
 
     async fn stop(&mut self) {
@@ -40,8 +39,12 @@ impl StateUnit for KeeperUnit<'_> {
         Ok(())
     }
 
-    async fn advance_time(&mut self, duration: std::time::Duration) -> anyhow::Result<()> {
-        self.0.advance(duration).await;
+    async fn advance_time(
+        &mut self,
+        duration: std::time::Duration,
+        resumed: pal_async::timer::Instant,
+    ) -> anyhow::Result<()> {
+        self.0.advance(duration, resumed).await;
         Ok(())
     }
 }

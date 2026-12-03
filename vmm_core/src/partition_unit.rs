@@ -101,9 +101,14 @@ struct PartitionUnitRunner {
     req_recv: Receiver<PartitionRequest>,
     topology: ProcessorTopology,
     initial_regs: Option<Arc<InitialRegs>>,
-    /// Whether restores drop the VPs' saved TSC values (NVX time ABI).
+    /// Whether restores are NVX time ABI restores, which drop the VPs' saved
+    /// TSC values and take their LAPIC timers out of the restored state.
     #[cfg(guest_arch = "x86_64")]
-    omit_saved_tsc: bool,
+    time_abi_restore: bool,
+    /// The LAPIC timers that the last time ABI restore took out of the VPs'
+    /// restored state, which the LAPIC advance sets again.
+    #[cfg(guest_arch = "x86_64")]
+    restored_timers: snapshot::RestoredTimers,
 
     #[cfg(feature = "gdb")]
     debugger_state: debug::DebuggerState,
@@ -114,7 +119,11 @@ impl InspectMut for PartitionUnitRunner {
         req.respond()
             .field(
                 "power_state",
-                self.halt_reason.as_ref().map_or("running", |_| "halted"),
+                if self.halt_reason.is_some() || self.debugger_holds_vps() {
+                    "halted"
+                } else {
+                    "running"
+                },
             )
             .merge(&self.halt_reason)
             .merge(&self.vp_set)
@@ -247,7 +256,9 @@ impl PartitionUnit {
             topology: params.processor_topology.clone(),
             initial_regs: None,
             #[cfg(guest_arch = "x86_64")]
-            omit_saved_tsc: false,
+            time_abi_restore: false,
+            #[cfg(guest_arch = "x86_64")]
+            restored_timers: Vec::new(),
             #[cfg(feature = "gdb")]
             debugger_state: debug::DebuggerState::new(
                 params.vtl_guest_memory[0]
@@ -280,8 +291,8 @@ impl PartitionUnit {
         runner.client_notify_send
     }
 
-    /// Clears the current halt reason from the partition, resuming the VPs if
-    /// they are stopped.
+    /// Clears the current halt reason from the partition, and a debugger's hold
+    /// on the VPs, resuming the VPs if they are stopped.
     pub async fn clear_halt(&mut self) -> bool {
         self.req_send
             .call(PartitionRequest::ClearHalt, ())
@@ -352,26 +363,19 @@ impl PartitionUnitRunner {
                 Debug(vmm_core_defs::debug_rpc::DebugRequest),
             }
 
-            #[cfg(feature = "gdb")]
-            let debug = self.debugger_state.wait_rpc();
-            #[cfg(not(feature = "gdb"))]
-            let debug = std::future::pending();
+            let debug = cfg_select! {
+                feature = "gdb" => self.debugger_state.wait_rpc(),
+                _ => std::future::pending::<std::convert::Infallible>(),
+            };
 
             let event = futures::select! {  // merge semantics
                 request = recv.next() => Event::State(request),
                 request = self.halt_request_recv.select_next_some() => Event::Halt(request),
                 request = self.req_recv.select_next_some() => Event::Request(request),
-                request = debug.fuse() => {
-                    #[cfg(feature = "gdb")]
-                    {
-                        Event::Debug(request)
-                    }
-                    #[cfg(not(feature = "gdb"))]
-                    {
-                        let _: std::convert::Infallible = request;
-                        unreachable!()
-                    }
-                }
+                request = debug.fuse() => cfg_select! {
+                    feature = "gdb" => Event::Debug(request),
+                    _ => match request {},
+                },
             };
 
             match event {
@@ -471,10 +475,10 @@ impl PartitionUnitRunner {
         self.halt_reason = Some(reason.clone());
 
         // Report the halt to the debugger.
-        #[cfg(feature = "gdb")]
-        let reported = self.debugger_state.report_halt_to_debugger(&reason);
-        #[cfg(not(feature = "gdb"))]
-        let reported = false;
+        let reported = cfg_select! {
+            feature = "gdb" => self.debugger_state.route_halt(&reason),
+            _ => false,
+        };
 
         // If the debugger is not attached, then report the halt to the client.
         if !reported {
@@ -482,16 +486,30 @@ impl PartitionUnitRunner {
         }
     }
 
-    /// Clears the halt and resumes the VPs if the partition is started. Returns
-    /// `false` if VPs were not already halted.
+    /// Clears the halt, and a debugger's hold on the VPs, and resumes the VPs
+    /// if the partition is started. Returns `false` if VPs were neither halted
+    /// nor held.
     fn clear_halt(&mut self) -> bool {
+        let released = cfg_select! {
+            feature = "gdb" => self.debugger_state.release_vps(),
+            _ => false,
+        };
         if self.halt_reason.is_some() {
             self.halt_reason = None;
             self.vp_set.clear_halt();
-            self.try_start();
-            true
-        } else {
-            false
+        } else if !released {
+            return false;
+        }
+        self.try_start();
+        true
+    }
+
+    /// Returns whether a debugger holds the VPs stopped without a halt reason,
+    /// as it does from a break into the stopped unit until it resumes them.
+    fn debugger_holds_vps(&self) -> bool {
+        cfg_select! {
+            feature = "gdb" => self.debugger_state.holds_vps(),
+            _ => false,
         }
     }
 
@@ -541,7 +559,11 @@ impl PartitionUnitRunner {
     }
 
     fn try_start(&mut self) {
-        if self.unit_started && self.halt_reason.is_none() && self.vp_stop_count == 0 {
+        if self.unit_started
+            && self.halt_reason.is_none()
+            && !self.debugger_holds_vps()
+            && self.vp_stop_count == 0
+        {
             // A VTL scrub can reset its clock during a temporary VP stop.
             self.partition.thaw_time();
             self.needs_reset = true;
@@ -582,10 +604,10 @@ impl PartitionUnitRunner {
         use hyperv_dump::PartitionStateBuilder;
         use hyperv_dump::ProcessorArch;
 
-        #[cfg(guest_arch = "x86_64")]
-        let arch = ProcessorArch::X64;
-        #[cfg(guest_arch = "aarch64")]
-        let arch = ProcessorArch::Aarch64;
+        let arch = cfg_select! {
+            guest_arch = "x86_64" => ProcessorArch::X64,
+            guest_arch = "aarch64" => ProcessorArch::Aarch64,
+        };
 
         let mut builder = PartitionStateBuilder::new(arch);
         builder.set_os_id(self.partition.guest_os_id());
@@ -616,11 +638,10 @@ impl Drop for StopGuard {
 }
 
 impl StateUnit for PartitionUnitRunner {
-    async fn start(&mut self) -> anyhow::Result<()> {
+    async fn start(&mut self) {
         self.partition.thaw_time();
         self.unit_started = true;
         self.try_start();
-        Ok(())
     }
 
     async fn stop(&mut self) {
@@ -724,19 +745,28 @@ mod save_restore {
             }
             self.vp_set.validate_restore_halt()?;
             self.partition.restore(partition)?;
+            #[cfg(guest_arch = "x86_64")]
+            let mut restored_timers = Vec::new();
             let vps = vps
                 .into_iter()
                 .map(|state::Vp { vp_index, data }| {
+                    let vp_index = VpIndex::new(vp_index);
                     #[cfg(guest_arch = "x86_64")]
-                    let data = if self.omit_saved_tsc {
-                        super::snapshot::without_saved_tsc(data)?
+                    let data = if self.time_abi_restore {
+                        let (data, timer) = super::snapshot::for_time_abi_restore(data)?;
+                        restored_timers.extend(timer.map(|timer| (vp_index, timer)));
+                        data
                     } else {
                         data
                     };
-                    Ok((VpIndex::new(vp_index), data))
+                    Ok((vp_index, data))
                 })
                 .collect::<Result<Vec<_>, RestoreError>>()?;
             self.vp_set.restore(vps).await?;
+            #[cfg(guest_arch = "x86_64")]
+            {
+                self.restored_timers = restored_timers;
+            }
             self.vp_set.restore_halt(halt_reason.is_some())?;
             if let Some(reason) = halt_reason {
                 self.record_halt(reason);
@@ -855,7 +885,9 @@ mod save_restore {
                 topology: test_topology(),
                 initial_regs: None,
                 #[cfg(guest_arch = "x86_64")]
-                omit_saved_tsc: false,
+                time_abi_restore: false,
+                #[cfg(guest_arch = "x86_64")]
+                restored_timers: Vec::new(),
                 #[cfg(feature = "gdb")]
                 debugger_state: crate::partition_unit::debug::DebuggerState::new(
                     guestmem::GuestMemory::empty(),
@@ -974,6 +1006,199 @@ mod save_restore {
             );
             assert_eq!(target.halt_reason, Some(HaltReason::Reset));
             assert!(target_client.try_recv().is_err());
+        }
+
+        #[cfg(feature = "gdb")]
+        mod debugger {
+            use super::halt;
+            use super::save;
+            use super::state;
+            use super::test_runner;
+            use super::test_topology;
+            use crate::partition_unit::PartitionUnitRunner;
+            use futures::FutureExt;
+            use pal_async::local::block_on;
+            use state_unit::StateUnit;
+            use test_with_tracing::test;
+            use vmcore::save_restore::SavedStateBlob;
+            use vmm_core_defs::HaltReason;
+            use vmm_core_defs::debug_rpc::DebugRequest;
+            use vmm_core_defs::debug_rpc::DebugStopReason;
+
+            /// Handles `req` from the debugger, then the halts that it raised,
+            /// as the run loop does.
+            fn debug(runner: &mut PartitionUnitRunner, req: DebugRequest) {
+                block_on(async {
+                    runner.handle_gdb(req).await;
+                    while let Ok(reason) = runner.halt_request_recv.try_recv() {
+                        runner.vp_set.stop().await;
+                        runner.handle_halt(reason).await;
+                    }
+                });
+            }
+
+            /// Resumes the VM for the debugger, and returns the receiver of the
+            /// stop that it reports next.
+            fn resume(runner: &mut PartitionUnitRunner) -> mesh::OneshotReceiver<DebugStopReason> {
+                let (send, recv) = mesh::oneshot();
+                debug(runner, DebugRequest::Resume { response: send });
+                recv
+            }
+
+            /// Attaches a debugger as the gdb stub does, which resumes the VM
+            /// and breaks into it, and returns the receiver of its stop report.
+            fn attach(runner: &mut PartitionUnitRunner) -> mesh::OneshotReceiver<DebugStopReason> {
+                debug(runner, DebugRequest::Attach);
+                let stop = resume(runner);
+                debug(runner, DebugRequest::Break);
+                stop
+            }
+
+            /// Returns the stop that the VM has reported, if any.
+            fn reported(stop: mesh::OneshotReceiver<DebugStopReason>) -> Option<DebugStopReason> {
+                stop.now_or_never().map(Result::unwrap)
+            }
+
+            fn encoded(state: SavedStateBlob) -> Vec<u8> {
+                mesh::payload::encode(state)
+            }
+
+            #[test]
+            fn break_into_a_stopped_unit_leaves_its_saved_state_unchanged() {
+                let (mut runner, _, mut client) = test_runner();
+                block_on(StateUnit::start(&mut runner));
+                block_on(StateUnit::stop(&mut runner));
+                let before = save(&mut runner);
+
+                // The debugger gets its stop report...
+                let stop = attach(&mut runner);
+                assert!(matches!(reported(stop), Some(DebugStopReason::Break)));
+                assert!(client.try_recv().is_err());
+
+                // ...but the VM did not run, so its saved state is the same.
+                assert_eq!(encoded(save(&mut runner)), encoded(before));
+            }
+
+            #[test]
+            fn break_into_a_stopped_unit_holds_the_vps_until_resumed() {
+                let (mut runner, _, _) = test_runner();
+                let before = save(&mut runner);
+                drop(attach(&mut runner));
+
+                // Starting the unit runs no VP, which `needs_reset` would
+                // record, and a save is still the same.
+                block_on(StateUnit::start(&mut runner));
+                assert!(!runner.needs_reset);
+                block_on(StateUnit::stop(&mut runner));
+                assert_eq!(encoded(save(&mut runner)), encoded(before));
+
+                // Once the debugger resumes them, the VPs run, and report no
+                // further stop.
+                let stop = resume(&mut runner);
+                block_on(StateUnit::start(&mut runner));
+                assert!(runner.needs_reset);
+                assert!(reported(stop).is_none());
+            }
+
+            #[test]
+            fn hold_ends_when_the_debugger_detaches_or_the_halt_is_cleared() {
+                for detach in [false, true] {
+                    let (mut runner, _, mut client) = test_runner();
+                    drop(attach(&mut runner));
+                    if detach {
+                        debug(&mut runner, DebugRequest::Detach);
+                    } else {
+                        assert!(runner.clear_halt());
+                    }
+
+                    // The VPs run once the unit starts, and the client hears
+                    // of no halt.
+                    block_on(StateUnit::start(&mut runner));
+                    assert!(runner.needs_reset);
+                    assert!(client.try_recv().is_err());
+                }
+            }
+
+            #[test]
+            fn detach_hands_the_halt_that_the_debugger_took_to_the_client() {
+                let (mut runner, vp_halt, mut client) = test_runner();
+                block_on(StateUnit::start(&mut runner));
+
+                // A break into the running VM halts it for the debugger, and
+                // the client does not hear of it...
+                let stop = attach(&mut runner);
+                assert!(matches!(reported(stop), Some(DebugStopReason::Break)));
+                assert!(client.try_recv().is_err());
+
+                // ...until the debugger detaches without resuming the VM.
+                debug(&mut runner, DebugRequest::Detach);
+                assert_eq!(
+                    client.try_recv().unwrap(),
+                    HaltReason::DebugBreak { vp: None }
+                );
+
+                // The client resumes the VM, which powers off, and the next
+                // debugger to attach is told so, without clearing the halt.
+                assert!(runner.clear_halt());
+                halt(&mut runner, &vp_halt, &mut client, HaltReason::PowerOff);
+                let stop = attach(&mut runner);
+                assert!(matches!(reported(stop), Some(DebugStopReason::PowerOff)));
+                assert_eq!(runner.halt_reason, Some(HaltReason::PowerOff));
+            }
+
+            #[test]
+            fn detach_leaves_the_client_a_halt_that_it_already_has() {
+                let (mut runner, vp_halt, mut client) = test_runner();
+                halt(&mut runner, &vp_halt, &mut client, HaltReason::PowerOff);
+
+                // A debugger attaches to the halted VM, is told of the halt,
+                // and detaches.
+                let stop = attach(&mut runner);
+                assert!(matches!(reported(stop), Some(DebugStopReason::PowerOff)));
+                debug(&mut runner, DebugRequest::Detach);
+
+                // The VM stays halted, and the client, which has heard of the
+                // halt, does not hear of it again.
+                assert_eq!(runner.halt_reason, Some(HaltReason::PowerOff));
+                assert!(client.try_recv().is_err());
+            }
+
+            #[test]
+            fn detach_clears_no_debug_state_that_the_debugger_did_not_set() {
+                let (mut runner, _, _) = test_runner();
+                // A VP whose runner does not run, so that a request to it
+                // waits.
+                let vp = test_topology().vps_arch().next().unwrap();
+                let _vp_runner = runner.vp_set.add(vp);
+                drop(attach(&mut runner));
+
+                // The debugger set no debug state, so its detach completes at
+                // once, without asking the VPs to clear any, which panics on
+                // backends without debugging support.
+                assert!(
+                    runner
+                        .handle_gdb(DebugRequest::Detach)
+                        .now_or_never()
+                        .is_some()
+                );
+            }
+
+            #[test]
+            fn break_into_a_running_unit_halts_it_with_a_saved_halt() {
+                let (mut runner, _, _) = test_runner();
+                block_on(StateUnit::start(&mut runner));
+                let stop = attach(&mut runner);
+                assert!(matches!(reported(stop), Some(DebugStopReason::Break)));
+
+                block_on(StateUnit::stop(&mut runner));
+                let saved: state::Partition = save(&mut runner).parse().unwrap();
+                assert_eq!(
+                    saved
+                        .halt_reason
+                        .map(|reason| mesh::payload::decode(&reason).unwrap()),
+                    Some(HaltReason::DebugBreak { vp: None })
+                );
+            }
         }
     }
 }

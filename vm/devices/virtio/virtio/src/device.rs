@@ -88,6 +88,18 @@ pub trait VirtioDevice: InspectMut + Send {
     /// `initial_state` provides restored queue indices for save/restore
     /// or vhost-user `SET_VRING_BASE`. If `None`, the queue starts fresh
     /// (indices at 0).
+    ///
+    /// An error fails the start. When the guest sets DRIVER_OK, the
+    /// transport fails DRIVER_OK; when the VM starts, the transport fails the
+    /// confirmation of the start, and the VM stops the device again before
+    /// any vCPU runs, which keeps the progress of the queues that did start.
+    /// A device whose start fails keeps the private state that it saves in
+    /// step with the queue progress that the transport keeps, which includes
+    /// the requests that a queue that did start completed before the stop, so
+    /// that a save of the stopped VM restores.
+    /// Acquire the host resources that restored state refers to in
+    /// [`restore_device`](Self::restore_device) instead, so that a missing
+    /// one fails the restore.
     fn start_queue(
         &mut self,
         idx: u16,
@@ -112,13 +124,23 @@ pub trait VirtioDevice: InspectMut + Send {
 
     /// Reset device-internal state to initial values.
     ///
-    /// Called after all queues have been stopped on guest-initiated reset.
+    /// Called after all queues have been stopped, on a guest-initiated reset
+    /// and on a reset of the VM. The reset keeps the host-input gate that
+    /// [`quiesce_input`](Self::quiesce_input) closed: only
+    /// [`resume_input`](Self::resume_input) opens it, so a guest that resets
+    /// the device while the VMM holds its input gets none until the VMM
+    /// releases it.
+    ///
     /// Default: no-op.
     fn reset(&mut self) -> impl Future<Output = ()> + Send {
         async {}
     }
 
     /// Stops accepting new host input while preserving device and queue state.
+    ///
+    /// The gate holds, across queue restarts and resets, until
+    /// [`resume_input`](Self::resume_input). Queues that start while it is
+    /// closed start gated.
     fn quiesce_input(&mut self) -> impl Future<Output = anyhow::Result<()>> + Send {
         async { Ok(()) }
     }
@@ -146,7 +168,14 @@ pub trait VirtioDevice: InspectMut + Send {
         saved_state::default_save_device(self.supports_save_restore())
     }
 
-    /// Restore device-private state before any queues are restarted.
+    /// Restore device-private state into the stopped device, before any
+    /// queue starts.
+    ///
+    /// The transport calls this from its own restore, after
+    /// [`device_state_validator`](Self::device_state_validator) has accepted
+    /// the state, and fails the restore with its error. A device acquires the
+    /// host resources that its state refers to here, so that a missing one
+    /// fails the restore rather than a later start.
     fn restore_device(&mut self, state: Option<SavedStateBlob>) -> Result<(), RestoreError> {
         saved_state::default_restore_device(self.supports_save_restore(), state)
     }
@@ -221,7 +250,8 @@ pub trait DynVirtioDevice: InspectMut + Send {
     /// Save device-private state after all queues have stopped.
     fn save_device(&mut self) -> Result<Option<SavedStateBlob>, SaveError>;
 
-    /// Restore device-private state before any queues are restarted.
+    /// Restore device-private state into the stopped device, before any
+    /// queue starts.
     fn restore_device(&mut self, state: Option<SavedStateBlob>) -> Result<(), RestoreError>;
 
     /// Return immutable validation for device-private saved state.

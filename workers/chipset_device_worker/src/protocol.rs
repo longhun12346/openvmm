@@ -60,7 +60,9 @@ pub(crate) enum DeviceRequest {
     /// Perform a PCI config space write.
     PciConfigWrite(WriteRequest<u16, u32>, PciConfigByteEnable),
     /// Start the device
-    Start(mesh::rpc::FailableRpc<(), ()>),
+    Start,
+    /// Confirm that the start of the device succeeded.
+    ConfirmStart(mesh::rpc::FailableRpc<(), ()>),
     /// Stop accepting new host input before snapshot.
     QuiesceInput(mesh::rpc::FailableRpc<(), ()>),
     /// Resume host input after a failed snapshot.
@@ -69,6 +71,8 @@ pub(crate) enum DeviceRequest {
     Stop(Rpc<(), ()>),
     /// Reset the device
     Reset(Rpc<(), ()>),
+    /// Release resources of a stopped device and exit the worker.
+    Teardown(Rpc<(), ()>),
     /// Save the device state
     Save(Rpc<(), Result<SavedStateBlob, RemoteError>>),
     /// Restore the device state

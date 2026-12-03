@@ -78,9 +78,8 @@ impl VmbusServerHandle {
 struct VmbusServerUnit(VmbusServer);
 
 impl StateUnit for &'_ VmbusServerUnit {
-    async fn start(&mut self) -> anyhow::Result<()> {
+    async fn start(&mut self) {
         self.0.start();
-        Ok(())
     }
 
     async fn stop(&mut self) {
@@ -135,9 +134,8 @@ impl<T: 'static + VmbusDevice> ChannelUnit<T> {
 }
 
 impl<T: 'static + VmbusDevice + ?Sized> StateUnit for &'_ ChannelUnit<T> {
-    async fn start(&mut self) -> anyhow::Result<()> {
+    async fn start(&mut self) {
         self.0.start();
-        Ok(())
     }
 
     async fn stop(&mut self) {
@@ -207,9 +205,8 @@ impl<T: SimpleVmbusDevice> Inspect for SimpleChannelUnit<T> {
 }
 
 impl<T: SimpleVmbusDevice> StateUnit for &'_ SimpleChannelUnit<T> {
-    async fn start(&mut self) -> anyhow::Result<()> {
+    async fn start(&mut self) {
         self.0.start();
-        Ok(())
     }
 
     async fn stop(&mut self) {

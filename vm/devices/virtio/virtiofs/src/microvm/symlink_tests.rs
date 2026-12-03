@@ -411,8 +411,11 @@ fn replaced_directory_cannot_redirect_a_node_outside_the_share() {
         mode: Some(0o777),
         ..Default::default()
     };
-    assert_eq!(error(volume.set_attr(path, attr)), lx::Error::ELOOP);
-    assert_eq!(error(volume.unlink(path, 0)), lx::Error::ELOOP);
+    // Opening `dir` as the parent directory without following it reports the
+    // link as `ENOTDIR`.
+    let refused = |error: lx::Error| error == lx::Error::ELOOP || error == lx::Error::ENOTDIR;
+    assert!(refused(error(volume.set_attr(path, attr))));
+    assert!(refused(error(volume.unlink(path, 0))));
     fixture.assert_outside_unchanged();
 }
 
@@ -424,11 +427,11 @@ fn readdirplus_returns_usable_symlink_nodes() {
     let fs = VirtioFs::new_microvm(&fixture.root, profile(&fixture.root, true, &[])).unwrap();
     let root = fs.get_inode(FUSE_ROOT_ID).unwrap();
     let handle = fs
-        .insert_file(Arc::clone(&root).open(lx::O_RDONLY as u32).unwrap())
+        .insert_file(Arc::clone(&root).open(lx::O_RDONLY).unwrap())
         .unwrap();
 
     let entries = fs
-        .get_file(handle)
+        .get_file(FUSE_ROOT_ID, handle)
         .unwrap()
         .read_dir(&fs, 0, 4096, true)
         .unwrap();

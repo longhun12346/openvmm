@@ -9,24 +9,26 @@ use super::console::ConsoleEndpoint;
 use super::console::effective_microvm_console;
 use super::console::effective_microvm_control_console;
 use super::console::microvm_console_attachments_share_endpoint;
+use super::console::microvm_console_disconnect_policy;
 use super::console::microvm_console_socket_cleanup;
 use super::console::microvm_control_broker_config;
 use super::console::validate_microvm_console_attachment_namespace;
 use super::filesystem::EffectiveMicrovmFilesystem;
 use super::filesystem::MicrovmFilesystemRequest;
 use super::filesystem::effective_microvm_filesystem;
-use super::filesystem::microvm_filesystem_slot_from_snapshot;
 use super::network::EffectiveMicrovmNetwork;
 use super::network::effective_microvm_network;
 use super::network::microvm_ingress;
 use super::network::microvm_network_endpoint;
+use super::network::microvm_restore_network;
 use super::output::MicrovmOutputDrain;
 use super::output::OutputCompletion;
+use super::output::RelayDrain;
+use super::output::spawn_drainable_output;
 use super::output::spawn_output;
 use super::restore::fresh_microvm_generation_id;
 use crate::ConsoleState;
 use crate::Options;
-use crate::VmResources;
 use crate::cli_args;
 use crate::cli_args::SerialConfigCli;
 use crate::cli_args::VirtioBusCli;
@@ -44,6 +46,7 @@ use openvmm_defs::config::Config;
 use openvmm_defs::config::DeviceVtl;
 use openvmm_defs::config::LoadMode;
 use openvmm_defs::microvm::MachineProfile;
+use openvmm_defs::microvm::MicrovmSandboxBlockRole;
 use openvmm_defs::microvm::build_microvm_command_line;
 use openvmm_defs::microvm::build_microvm_control_command_line;
 use pal_async::DefaultDriver;
@@ -52,7 +55,6 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::Duration;
 use virtio_resources::console::attachment::VirtioConsoleDisconnectPolicy;
-use virtio_resources::console::attachment::VirtioConsoleReconnectPolicy;
 use virtio_resources::console::control::VirtioControlConsoleBrokerConfig;
 use vm_manifest_builder::MachineArch;
 use vm_resource::IntoResource;
@@ -64,21 +66,33 @@ use vmgs_resources::VmgsResource;
 use vmotherboard::ChipsetDeviceHandle;
 
 /// MicroVM state computed while building a VM configuration from the command
-/// line. All methods are no-ops for the standard machine profile.
+/// line, or from a management RPC request that the server converts to the
+/// command line's options. All methods are no-ops for the standard machine
+/// profile.
 pub(crate) struct MicrovmConfigBuilder<'a> {
     opt: &'a Options,
     restore: &'a MicrovmRestore,
     active: bool,
     network: Option<EffectiveMicrovmNetwork>,
-    filesystem_slot: bool,
     filesystem: Option<EffectiveMicrovmFilesystem>,
     gateway_dns: Option<std::net::IpAddr>,
     console: Option<ConsoleEndpoint>,
     control_console: Option<ConsoleEndpoint>,
     control_broker_config: Option<VirtioControlConsoleBrokerConfig>,
     control_console_backend: Option<Resource<SerialBackendHandle>>,
-    portb: Option<(Resource<SerialBackendHandle>, OutputCompletion)>,
+    portb: Option<PortbHost>,
+    /// The drain of the boot console's relay to the terminal.
+    console_relay: Option<RelayDrain>,
     resources: MicrovmResources,
+}
+
+/// The host side of portb.
+enum PortbHost {
+    /// The terminal or stderr, with the completion of its output relay.
+    Terminal(Resource<SerialBackendHandle>, OutputCompletion),
+    /// The serial port 0 endpoint of a management RPC request, if it has one.
+    #[cfg(any(feature = "ttrpc", feature = "grpc"))]
+    Endpoint(Option<Resource<SerialBackendHandle>>),
 }
 
 impl<'a> MicrovmConfigBuilder<'a> {
@@ -95,14 +109,6 @@ impl<'a> MicrovmConfigBuilder<'a> {
             effective_microvm_network(opt, restore_machine_contract)?
         } else {
             None
-        };
-        let filesystem_slot = if active {
-            restore_machine_contract
-                .map(microvm_filesystem_slot_from_snapshot)
-                .transpose()?
-                .unwrap_or(true)
-        } else {
-            false
         };
         let filesystem = if active {
             effective_microvm_filesystem(
@@ -209,7 +215,9 @@ impl<'a> MicrovmConfigBuilder<'a> {
                 .as_ref()
                 .map(|(_, _, attachment)| attachment.clone()),
             network_attachment: network.as_ref().map(|network| network.attachment.clone()),
-            egress_policy: network.as_ref().map(|network| network.policy.clone()),
+            egress_policy: network
+                .as_ref()
+                .map(|network| network.contract_policy.clone()),
             filesystem: filesystem
                 .as_ref()
                 .map(|filesystem| super::MicrovmFilesystemHost {
@@ -231,7 +239,6 @@ impl<'a> MicrovmConfigBuilder<'a> {
             restore,
             active,
             network,
-            filesystem_slot,
             filesystem,
             gateway_dns,
             console,
@@ -239,6 +246,7 @@ impl<'a> MicrovmConfigBuilder<'a> {
             control_broker_config,
             control_console_backend: None,
             portb: None,
+            console_relay: None,
             resources,
         })
     }
@@ -257,10 +265,13 @@ impl<'a> MicrovmConfigBuilder<'a> {
         }
     }
 
-    /// Connects the host side of the portb console (`hvc0`).
+    /// Connects the host side of the portb console (`hvc0`), which takes no
+    /// host input.
     ///
-    /// This must run before the other serial devices so that portb owns the
-    /// interactive console when the boot virtio-console does not.
+    /// When the boot virtio-console does not own the terminal, portb does: it
+    /// writes to stdout, and OpenVMM discards keystrokes until Ctrl-Q opens
+    /// the REPL. This must run before the other serial devices, which would
+    /// otherwise take the terminal.
     pub(crate) fn setup_portb(
         &mut self,
         console_state: &RefCell<Option<ConsoleState<'static>>>,
@@ -279,14 +290,27 @@ impl<'a> MicrovmConfigBuilder<'a> {
         } else {
             SerialConfigCli::Console
         };
-        self.portb = Some(setup_host_console(
+        let (backend, output, _) = setup_host_console(
             "microvm-portb",
             backend,
             "hvc0",
+            false,
             console_state,
             serial_driver,
-        )?);
+        )?;
+        self.portb = Some(PortbHost::Terminal(backend, output));
         Ok(())
+    }
+
+    /// Connects the host side of portb to `endpoint`, the serial port 0
+    /// endpoint of a management RPC request, instead of the terminal, or
+    /// leaves portb disconnected without one. Only a connected endpoint has
+    /// output to drain.
+    #[cfg(any(feature = "ttrpc", feature = "grpc"))]
+    pub(crate) fn set_portb_endpoint(&mut self, endpoint: Option<Resource<SerialBackendHandle>>) {
+        if self.active {
+            self.portb = Some(PortbHost::Endpoint(endpoint));
+        }
     }
 
     /// Connects the host side of the boot virtio-console and the dedicated
@@ -311,7 +335,6 @@ impl<'a> MicrovmConfigBuilder<'a> {
                     self.resources.console_socket_cleanup = microvm_console_socket_cleanup(path)?;
                     Some(backend)
                 }
-                SerialConfigCli::Tcp(address) => Some(serial_io::bind_tcp_serial(&address)?),
                 SerialConfigCli::ConnectPipe(path) => Some(
                     serial_io::connect::connect_serial_with_timeout(
                         &path,
@@ -326,22 +349,16 @@ impl<'a> MicrovmConfigBuilder<'a> {
                         )
                     })?,
                 ),
-                SerialConfigCli::ConnectTcp(address) => {
-                    Some(serial_io::connect::connect_tcp_serial(
-                        &address,
-                        Duration::from_millis(
-                            openvmm_defs::microvm::MICROVM_CONSOLE_RECONNECT_TIMEOUT_MS,
-                        ),
-                    )?)
-                }
                 SerialConfigCli::Console => {
-                    let (backend, _) = setup_host_console(
+                    let (backend, _, relay) = setup_host_console(
                         "virtio-console",
                         SerialConfigCli::Console,
                         "hvc1",
+                        true,
                         console_state,
                         serial_driver,
                     )?;
+                    self.console_relay = relay;
                     Some(backend)
                 }
                 SerialConfigCli::None => Some(DisconnectedSerialBackendHandle.into_resource()),
@@ -375,7 +392,8 @@ impl<'a> MicrovmConfigBuilder<'a> {
         Ok(virtio_console_backend)
     }
 
-    /// Adds the fixed-role sandbox block devices.
+    /// Adds the fixed-role sandbox block devices, with a direct-claimed
+    /// restore's paired scratch and a platform restore's absent fresh scratch.
     pub(crate) async fn add_sandbox_blocks(
         &self,
         storage: &mut StorageBuilder,
@@ -388,6 +406,7 @@ impl<'a> MicrovmConfigBuilder<'a> {
                     && !disk.is_dvd
                     && disk.underhill.is_none()
                     && disk.pcie_port.is_none()
+                    && disk.num_queues.is_none()
                     && disk.controller.is_none()
                     && disk.nsid.is_none()
                     && disk.lun.is_none()
@@ -400,8 +419,20 @@ impl<'a> MicrovmConfigBuilder<'a> {
                     &disk.kind,
                     disk.read_only,
                     opt.microvm.snapshot_destination.is_some() || opt.restore_snapshot.is_some(),
+                    self.restore
+                        .distro_capacity
+                        .filter(|_| block.role == MicrovmSandboxBlockRole::Distro),
                 )
                 .await?;
+        }
+        if let Some((file, path)) = &self.restore.claimed_scratch {
+            let file = file
+                .try_clone()
+                .context("failed to duplicate the claimed scratch handle")?;
+            storage.add_microvm_claimed_scratch(file, path)?;
+        }
+        if let Some(geometry) = self.restore.absent_scratch {
+            storage.add_microvm_absent_scratch(geometry);
         }
         Ok(())
     }
@@ -411,16 +442,39 @@ impl<'a> MicrovmConfigBuilder<'a> {
         &mut self,
         chipset_devices: &mut Vec<ChipsetDeviceHandle>,
     ) -> anyhow::Result<()> {
-        let Some((io, output_completion)) = self.portb.take() else {
-            return Ok(());
+        let (io, output_drain) = match self.portb.take() {
+            None => return Ok(()),
+            Some(PortbHost::Terminal(io, output_completion)) => {
+                let (drain, output_drain) =
+                    MicrovmOutputDrain::new(Some(output_completion), self.console_relay.take());
+                self.resources.output_drain = Some(drain);
+                (io, Some(output_drain))
+            }
+            #[cfg(any(feature = "ttrpc", feature = "grpc"))]
+            Some(PortbHost::Endpoint(Some(io))) => {
+                let (drain, output_drain) = MicrovmOutputDrain::new(None, None);
+                self.resources.output_drain = Some(drain);
+                (io, Some(output_drain))
+            }
+            #[cfg(any(feature = "ttrpc", feature = "grpc"))]
+            Some(PortbHost::Endpoint(None)) => {
+                (DisconnectedSerialBackendHandle.into_resource(), None)
+            }
         };
         let opt = self.opt;
-        let (drain, output_drain) = MicrovmOutputDrain::new(Some(output_completion));
-        self.resources.output_drain = Some(drain);
         let (generation_id, time_abi_restore) = if self.restore.machine_contract.is_some() {
+            let network = if self.restore.network_settings {
+                let network = self
+                    .network
+                    .as_ref()
+                    .context("a restore that replaces the network policy requires a NIC")?;
+                Some(microvm_restore_network(&network.policy))
+            } else {
+                None
+            };
             let (generation_id, base) = self
                 .restore
-                .time_abi_restore_packet(opt.microvm.restore_processors)?;
+                .time_abi_restore_packet(opt.microvm.restore_processors, network)?;
             (
                 generation_id,
                 Some(self.resources.time_abi_restore_packet(base)),
@@ -435,7 +489,7 @@ impl<'a> MicrovmConfigBuilder<'a> {
             resource: MicrovmPortbHandle {
                 io,
                 generation_id,
-                output_drain: Some(output_drain),
+                output_drain,
                 time_abi,
             }
             .into_resource(),
@@ -451,9 +505,6 @@ impl<'a> MicrovmConfigBuilder<'a> {
                 self.resources.snapshot_requests = Some(requests);
                 MicrovmSnapshotRequestHandle {
                     notify: Some(notify),
-                    input_gate_timeout: Duration::from_millis(
-                        opt.microvm.snapshot_quiesce_timeout_ms,
-                    ),
                 }
                 .into_resource()
             },
@@ -536,7 +587,6 @@ impl<'a> MicrovmConfigBuilder<'a> {
     pub(crate) fn add_virtio_devices(
         &mut self,
         add_virtio_device: &mut impl FnMut(VirtioBusCli, Resource<VirtioDeviceHandle>),
-        resources: &mut VmResources,
     ) -> anyhow::Result<()> {
         if let Some(network) = self.network.as_ref() {
             let config = &network.config;
@@ -545,12 +595,12 @@ impl<'a> MicrovmConfigBuilder<'a> {
                 &network.policy,
                 &self.opt.microvm.host_loopback_forward,
                 self.opt.microvm_private_network_ingress(),
-                resources,
             )?;
             add_virtio_device(
                 VirtioBusCli::Mmio,
                 virtio_resources::net::VirtioNetHandle {
                     max_queues: Some(1),
+                    enable_rx_gso: false,
                     mac_address: config.guest_mac,
                     endpoint,
                     egress_policy: Some(network.policy.clone()),
@@ -567,14 +617,8 @@ impl<'a> MicrovmConfigBuilder<'a> {
             );
         }
 
-        let slot_count = openvmm_defs::microvm::microvm_filesystem_slot_count(
-            self.filesystem_slot,
-            usize::from(self.filesystem.is_some()),
-        )?;
-        for slot in openvmm_defs::microvm::MICROVM_FILESYSTEM_SLOTS
-            .iter()
-            .take(slot_count)
-        {
+        if self.active {
+            let slot = &openvmm_defs::microvm::MICROVM_FILESYSTEM_SLOTS[0];
             let (fs, profile) = match &self.filesystem {
                 Some(filesystem) if filesystem.config.is_aggregate() => (
                     virtio_resources::fs::VirtioFsBackend::Aggregate {
@@ -618,6 +662,7 @@ impl<'a> MicrovmConfigBuilder<'a> {
                     virtio_resources::fs::VirtioFsBackend::HostFs {
                         root_path: filesystem.root_path.clone(),
                         mount_options: String::new(),
+                        windows_options: None,
                     },
                     virtio_resources::fs::microvm::VirtioFsProfile::Microvm {
                         stable_id: slot.stable_id.to_owned(),
@@ -656,12 +701,11 @@ impl<'a> MicrovmConfigBuilder<'a> {
     ) -> virtio_resources::console::VirtioConsoleHandle {
         virtio_resources::console::VirtioConsoleHandle {
             backend,
-            disconnect_policy: if self.active
-                && !self.console.as_ref().is_some_and(|(_, attachment, _)| {
-                    attachment.reconnect_policy
-                        == VirtioConsoleReconnectPolicy::DiscardWhileDisconnected
-                }) {
-                VirtioConsoleDisconnectPolicy::Retain
+            disconnect_policy: if self.active {
+                self.console.as_ref().map_or(
+                    VirtioConsoleDisconnectPolicy::Retain,
+                    |(_, attachment, _)| microvm_console_disconnect_policy(attachment),
+                )
             } else {
                 VirtioConsoleDisconnectPolicy::Discard
             },
@@ -697,11 +741,13 @@ impl<'a> MicrovmConfigBuilder<'a> {
     }
 
     /// Completes the microVM configuration after the storage devices have been
-    /// added, and validates the machine contract of every profile.
+    /// added, and validates the machine contract of every profile. `resources`
+    /// holds the snapshot sources of the sandbox blocks, which the storage
+    /// builder added, and receives the rest of the microVM's host resources.
     pub(crate) fn finish(
         mut self,
         cfg: &mut Config,
-        resources: &mut VmResources,
+        resources: &mut MicrovmResources,
     ) -> anyhow::Result<()> {
         let opt = self.opt;
         let restore_machine_contract = self.restore.machine_contract.as_ref();
@@ -805,12 +851,6 @@ impl<'a> MicrovmConfigBuilder<'a> {
             let has_control_console = cfg.virtio_devices.iter().any(|(_, device)| {
                 device.id() == openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_ID
             });
-            let network_irq = cfg
-                .microvm
-                .network
-                .as_ref()
-                .map(|_| openvmm_defs::microvm::microvm_virtio_net_irq(requested_hypervisor))
-                .transpose()?;
             let ingress = self
                 .network
                 .as_ref()
@@ -819,8 +859,7 @@ impl<'a> MicrovmConfigBuilder<'a> {
                 .microvm
                 .network
                 .as_ref()
-                .zip(network_irq)
-                .map(|(network, irq)| (network, irq, self.gateway_dns, ingress));
+                .map(|network| (network, self.gateway_dns, ingress));
             if let Some(snapshot_tier) = opt.microvm.snapshot_tier {
                 anyhow::ensure!(
                     !cmdline
@@ -837,7 +876,6 @@ impl<'a> MicrovmConfigBuilder<'a> {
             openvmm_defs::microvm::append_microvm_virtio_discovery(
                 cmdline,
                 network,
-                self.filesystem_slot,
                 &cfg.microvm.filesystems,
                 has_console,
                 has_control_console,
@@ -846,8 +884,8 @@ impl<'a> MicrovmConfigBuilder<'a> {
         }
         openvmm_defs::microvm::validate_machine_config(cfg, requested_hypervisor)?;
 
-        let sandbox_block_sources = std::mem::take(&mut resources.microvm.sandbox_block_sources);
-        resources.microvm = MicrovmResources {
+        let sandbox_block_sources = std::mem::take(&mut resources.sandbox_block_sources);
+        *resources = MicrovmResources {
             sandbox_block_sources,
             ..std::mem::take(&mut self.resources)
         };
@@ -868,32 +906,43 @@ fn aggregate_child_kind(
 }
 
 /// Connects a portb or boot virtio-console endpoint to the host console or
-/// stderr, returning its backend and output-relay completion.
+/// stderr, returning its backend, its output-relay completion, and, for the
+/// console, the drain of its relay. The device receives the console's input
+/// when `input` is set; otherwise, OpenVMM discards it.
 fn setup_host_console(
     name: &str,
     backend: SerialConfigCli,
     device: &'static str,
+    input: bool,
     console_state: &RefCell<Option<ConsoleState<'static>>>,
     serial_driver: &DefaultDriver,
-) -> anyhow::Result<(Resource<SerialBackendHandle>, OutputCompletion)> {
+) -> anyhow::Result<(
+    Resource<SerialBackendHandle>,
+    OutputCompletion,
+    Option<RelayDrain>,
+)> {
     Ok(match backend {
         SerialConfigCli::Console => {
             if let Some(console_state) = console_state.borrow().as_ref() {
                 bail!("console already set by {}", console_state.device);
             }
-            let (config, serial) = serial_io::anonymous_serial_pair(serial_driver)?;
+            let (config, serial, pending) =
+                serial_io::anonymous_serial_pair_with_pending(serial_driver)?;
             let (serial_read, serial_write) = AsyncReadExt::split(serial);
-            *console_state.borrow_mut() = Some(ConsoleState {
-                device,
-                input: Box::new(serial_write),
-            });
-            let completed = spawn_output(name, serial_read, term::raw_stdout())?;
-            (config, completed)
+            let input: Box<dyn futures::AsyncWrite + Unpin + Send> = if input {
+                Box::new(serial_write)
+            } else {
+                Box::new(futures::io::sink())
+            };
+            *console_state.borrow_mut() = Some(ConsoleState { device, input });
+            let (completed, relay) =
+                spawn_drainable_output(name, serial_read, pending, term::raw_stdout())?;
+            (config, completed, Some(relay))
         }
         SerialConfigCli::Stderr => {
             let (config, serial) = serial_io::anonymous_serial_pair(serial_driver)?;
             let completed = spawn_output(name, serial, term::raw_stderr())?;
-            (config, completed)
+            (config, completed, None)
         }
         _ => unreachable!("microVM host consoles use the console or stderr"),
     })

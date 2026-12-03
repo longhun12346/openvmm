@@ -41,6 +41,8 @@ pub(super) fn filter(message: VmRpc, boundary_active: bool) -> Option<VmRpc> {
         VmRpc::Reset(rpc) => rpc.fail(SnapshotBoundaryActive),
         VmRpc::AddVmbusDevice(rpc) => rpc.fail(SnapshotBoundaryActive),
         VmRpc::ConnectHvsock(rpc) => rpc.fail(SnapshotBoundaryActive),
+        VmRpc::AddHvsockListener(rpc) => rpc.fail(SnapshotBoundaryActive),
+        VmRpc::RemoveHvsockListener(rpc) => rpc.fail(SnapshotBoundaryActive),
         VmRpc::StartReloadIgvm(rpc) => rpc.fail(SnapshotBoundaryActive),
         VmRpc::CompleteReloadIgvm(rpc) => rpc.fail(SnapshotBoundaryActive),
         VmRpc::WriteMemory(rpc) => rpc.fail(SnapshotBoundaryActive),
@@ -50,10 +52,11 @@ pub(super) fn filter(message: VmRpc, boundary_active: bool) -> Option<VmRpc> {
         VmRpc::AddVpciDevice(rpc) => rpc.fail(SnapshotBoundaryActive),
         VmRpc::RemoveVpciDevice(rpc) => rpc.fail(SnapshotBoundaryActive),
         VmRpc::DumpState(rpc) => rpc.fail(SnapshotBoundaryActive),
+        VmRpc::Pause(rpc) => rpc.fail(SnapshotBoundaryActive),
         VmRpc::PulseSaveRestore(rpc) => rpc.complete(Err(PulseSaveRestoreError::Other(
             RemoteError::new(SnapshotBoundaryActive),
         ))),
-        VmRpc::Pause(rpc) | VmRpc::ClearHalt(rpc) => drop(rpc),
+        VmRpc::ClearHalt(rpc) => drop(rpc),
         VmRpc::Nmi(rpc) => drop(rpc),
     }
     tracelimit::warn_ratelimited!(
@@ -79,7 +82,6 @@ mod tests {
     use std::task::Context;
     use std::task::Poll;
     use std::task::Waker;
-    use std::time::Duration;
     use test_with_tracing::test;
     use vmcore::device_state::ChangeDeviceState;
 
@@ -89,7 +91,7 @@ mod tests {
     fn snapshot_boundary_drops_requests_cancelled_by_stop_or_reset() {
         for reset in [false, true] {
             let (send, mut requests) = mesh::channel();
-            let mut device = MicrovmSnapshotRequest::new(Some(send), Duration::from_secs(1));
+            let mut device = MicrovmSnapshotRequest::new(Some(send));
             device.start();
             let IoResult::Defer(mut cancelled_write) = device.io_write(SNAPSHOT_PORT, &[0]) else {
                 panic!("snapshot write was not deferred");
@@ -132,7 +134,7 @@ mod tests {
     #[test]
     fn snapshot_boundary_accepts_live_request() {
         let (send, mut requests) = mesh::channel();
-        let mut device = MicrovmSnapshotRequest::new(Some(send), Duration::from_secs(1));
+        let mut device = MicrovmSnapshotRequest::new(Some(send));
         device.start();
         let IoResult::Defer(mut write) = device.io_write(SNAPSHOT_PORT, &[0]) else {
             panic!("snapshot write was not deferred");
@@ -150,7 +152,7 @@ mod tests {
     #[test]
     fn snapshot_boundary_drops_request_from_dropped_device() {
         let (send, mut requests) = mesh::channel();
-        let mut device = MicrovmSnapshotRequest::new(Some(send), Duration::from_secs(1));
+        let mut device = MicrovmSnapshotRequest::new(Some(send));
         assert!(matches!(
             device.io_write(SNAPSHOT_PORT, &[0]),
             IoResult::Defer(_)
@@ -174,8 +176,8 @@ mod tests {
     #[test]
     fn snapshot_control_and_reads_reach_dispatch() {
         for message in [
-            VmRpc::QuiesceForSnapshot(Rpc::detached(Duration::from_secs(1))),
-            VmRpc::ResumeAfterFailedSnapshot(Rpc::detached(Duration::from_secs(1))),
+            VmRpc::QuiesceForSnapshot(Rpc::detached(())),
+            VmRpc::ResumeAfterFailedSnapshot(Rpc::detached(())),
             VmRpc::ReleaseSnapshotBoundary(Rpc::detached(())),
             VmRpc::ReadMemory(Rpc::detached((0, 1))),
         ] {
@@ -189,9 +191,10 @@ mod tests {
         let write = send.call(VmRpc::WriteMemory, (0, vec![1]));
         let reset = send.call(VmRpc::Reset, ());
         let resume = send.call(VmRpc::Resume, ());
+        let pause = send.call(VmRpc::Pause, ());
         let remove = send.call(VmRpc::RemovePcieDevice, "port".to_owned());
 
-        for _ in 0..4 {
+        for _ in 0..5 {
             assert!(filter(recv.try_recv().unwrap(), true).is_none());
         }
         for result in [block_on(write), block_on(reset), block_on(remove)] {
@@ -199,6 +202,7 @@ mod tests {
             assert!(error.to_string().contains("snapshot boundary is active"));
         }
         assert!(block_on(resume).unwrap().is_err());
+        assert!(block_on(pause).unwrap().is_err());
 
         let release = send.call(VmRpc::ReleaseSnapshotBoundary, ());
         let Some(VmRpc::ReleaseSnapshotBoundary(rpc)) = filter(recv.try_recv().unwrap(), true)
@@ -212,13 +216,11 @@ mod tests {
     #[test]
     fn infallible_mutations_report_channel_error() {
         let (send, mut recv) = mesh::channel();
-        let pause = send.call(VmRpc::Pause, ());
         let clear_halt = send.call(VmRpc::ClearHalt, ());
         let nmi = send.call(VmRpc::Nmi, 0);
-        for _ in 0..3 {
+        for _ in 0..2 {
             assert!(filter(recv.try_recv().unwrap(), true).is_none());
         }
-        assert!(block_on(pause).is_err());
         assert!(block_on(clear_halt).is_err());
         assert!(block_on(nmi).is_err());
     }

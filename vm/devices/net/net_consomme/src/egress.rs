@@ -76,6 +76,7 @@ impl ConsommeQueue {
                 ipv4: metadata.flags.offload_ip_header_checksum(),
                 tcp: metadata.flags.offload_tcp_checksum(),
                 udp: metadata.flags.offload_udp_checksum(),
+                partial: false,
                 tso: metadata
                     .flags
                     .offload_tcp_segmentation()
@@ -156,6 +157,7 @@ impl ConsommeQueue {
                     }
                     consomme::DropReason::UnsupportedEthertype(_)
                     | consomme::DropReason::UnsupportedIpProtocol(_)
+                    | consomme::DropReason::UnsupportedIcmpv4(_)
                     | consomme::DropReason::UnsupportedIcmpv6(_)
                     | consomme::DropReason::UnsupportedDhcp(_)
                     | consomme::DropReason::UnsupportedArp

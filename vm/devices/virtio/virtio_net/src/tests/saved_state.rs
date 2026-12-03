@@ -3,7 +3,7 @@
 
 //! Saved-state tests: stopping the queues rewinds unused RX descriptors,
 //! partial queue lifecycles are saved and validated, and an inactive transport
-//! defers the device-private state until the device is activated.
+//! restores the device-private state before any queue starts.
 
 use super::QUEUE_SIZE;
 use super::RX_AVAIL_ADDR;
@@ -13,8 +13,6 @@ use super::TX_AVAIL_ADDR;
 use super::TX_DESC_ADDR;
 use super::TX_USED_ADDR;
 use super::TestHarness;
-use chipset_device::io::IoResult;
-use chipset_device::mmio::MmioIntercept;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use test_with_tracing::test;
@@ -25,7 +23,7 @@ use virtio::spec::VirtioDeviceFeatures;
 use virtio::transport::VirtioMmioDevice;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::line_interrupt::LineInterrupt;
-use vmcore::save_restore::SaveRestore;
+use vmcore::save_restore::AsyncSaveRestore;
 
 #[async_test]
 async fn save_restore_rewinds_unused_rx_and_validates_private_state(driver: DefaultDriver) {
@@ -139,7 +137,7 @@ async fn save_restore_preserves_partial_queue_lifecycle(driver: DefaultDriver) {
 }
 
 #[async_test]
-async fn inactive_transport_restore_defers_net_private_state(driver: DefaultDriver) {
+async fn inactive_transport_restore_applies_net_private_state(driver: DefaultDriver) {
     let source_harness = TestHarness::new_save_restore(&driver);
     let mut source = VirtioMmioDevice::new(
         Box::new(source_harness.device),
@@ -152,7 +150,7 @@ async fn inactive_transport_restore_defers_net_private_state(driver: DefaultDriv
     )
     .unwrap();
     source.stop().await;
-    let saved = source.save().unwrap();
+    let saved = source.save().await.unwrap();
     assert_eq!(
         saved
             .device_state
@@ -175,31 +173,14 @@ async fn inactive_transport_restore_defers_net_private_state(driver: DefaultDriv
         0x1000,
     )
     .unwrap();
-    destination.restore(saved).unwrap();
-    destination.start_fallible().await.unwrap();
+    destination.restore(saved).await.unwrap();
+    destination.start();
     destination.stop().await;
-    let staged = destination.save().unwrap();
+    // The restore gave the device a new endpoint generation, although no
+    // queue has started.
+    let restored = destination.save().await.unwrap();
     assert_eq!(
-        staged
-            .device_state
-            .as_ref()
-            .unwrap()
-            .parse::<crate::saved_state::SavedState>()
-            .unwrap()
-            .endpoint_generation,
-        0
-    );
-
-    destination.start_fallible().await.unwrap();
-    let mut config = [0; 4];
-    match destination.mmio_read(0x100, &mut config) {
-        IoResult::Defer(token) => token.read_future(&mut config).await.unwrap(),
-        other => panic!("expected deferred config read, got {other:?}"),
-    }
-    destination.stop().await;
-    let activated = destination.save().unwrap();
-    assert_eq!(
-        activated
+        restored
             .device_state
             .unwrap()
             .parse::<crate::saved_state::SavedState>()

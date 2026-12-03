@@ -5,6 +5,7 @@ use crate::Error;
 use crate::ErrorInner;
 use crate::MshvProcessor;
 use crate::VcpuFdExt;
+use hvdef::HvRegisterValue;
 use hvdef::HvX64RegisterName;
 use hvdef::hypercall::HvRegisterAssoc;
 use mshv_bindings::MSHV_VP_STATE_SIEFP;
@@ -47,7 +48,17 @@ impl MshvProcessor<'_> {
         T: HvRegisterState<HvX64RegisterName, N>,
     {
         let mut regs = T::default();
-        let mut assoc = regs.names().map(|name| HvRegisterAssoc {
+        let values = self.get_register_values(regs.names())?;
+        regs.set_values(values.into_iter());
+        Ok(regs)
+    }
+
+    /// Returns the values of the registers that `names` lists, in its order.
+    pub(crate) fn get_register_values<const N: usize>(
+        &self,
+        names: &[HvX64RegisterName; N],
+    ) -> Result<[HvRegisterValue; N], Error> {
+        let mut assoc = names.map(|name| HvRegisterAssoc {
             name: name.into(),
             pad: [0; 3],
             value: FromZeros::new_zeroed(),
@@ -58,8 +69,7 @@ impl MshvProcessor<'_> {
             .get_hvdef_regs(&mut assoc[..])
             .map_err(ErrorInner::Register)?;
 
-        regs.set_values(assoc.iter().map(|assoc| assoc.value));
-        Ok(regs)
+        Ok(assoc.map(|assoc| assoc.value))
     }
 
     fn set_state(&self, ty: u32, data: &[u8]) -> Result<(), Error> {
@@ -190,9 +200,9 @@ impl PageAlignedBuffer {
 
     fn new(len: usize) -> Self {
         let page_size = Self::page_size();
-        let layout =
-            std::alloc::Layout::from_size_align(len.next_multiple_of(page_size), page_size)
-                .unwrap();
+        let layout = std::alloc::Layout::from_size_align(len, page_size)
+            .unwrap()
+            .pad_to_align();
         // SAFETY: layout has non-zero size and page alignment.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         let Some(ptr) = NonNull::new(ptr) else {
@@ -253,7 +263,12 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn activity(&mut self) -> Result<vp::Activity, Self::Error> {
-        let mut activity: vp::Activity = self.get_register_state()?;
+        // The hypervisor can hold a pending interruption that the activity
+        // cannot, such as a software interrupt that it is delivering, so the
+        // save refuses it rather than drop it.
+        let values = self.get_register_values(vp::Activity::default().names())?;
+        let mut activity =
+            vp::Activity::from_hv_values(values).map_err(ErrorInner::UnsupportedState)?;
         // The NMI pending bit is not part of the register state; it lives
         // in the APIC page.
         activity.nmi_pending = self.get_lapic()?.hv_apic_nmi_pending();
@@ -261,6 +276,17 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn set_activity(&mut self, value: &vp::Activity) -> Result<(), Self::Error> {
+        // MSHV holds one pending NMI, in the APIC page, so it cannot restore a
+        // count of them. Refuse it before changing any state.
+        if value.nmi_pending_count.is_some() {
+            return Err(ErrorInner::UnsupportedState("nmi_pending_count").into());
+        }
+        // MSHV's interrupt state has one bit for both kinds of interrupt
+        // shadow, so it cannot restore a kind. Refuse it before changing any
+        // state.
+        if value.interrupt_shadow_kind.is_some() {
+            return Err(ErrorInner::UnsupportedState("interrupt_shadow_kind").into());
+        }
         self.set_register_state(value)?;
         // The NMI pending bit is not part of the register state; it must
         // be set via the APIC page.
@@ -424,6 +450,70 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
         self.set_register_state(value)
     }
 
+    fn spec_ctrl(&mut self) -> Result<vp::SpecCtrl, Self::Error> {
+        self.get_register_state()
+    }
+
+    fn set_spec_ctrl(&mut self, value: &vp::SpecCtrl) -> Result<(), Self::Error> {
+        self.set_register_state(value)
+    }
+
+    fn umwait_control(&mut self) -> Result<vp::UmwaitControl, Self::Error> {
+        self.get_register_state()
+    }
+
+    fn set_umwait_control(&mut self, value: &vp::UmwaitControl) -> Result<(), Self::Error> {
+        self.set_register_state(value)
+    }
+
+    fn debug_ctl(&mut self) -> Result<vp::DebugCtl, Self::Error> {
+        Err(ErrorInner::UnsupportedState("debug_ctl").into())
+    }
+
+    fn set_debug_ctl(&mut self, _value: &vp::DebugCtl) -> Result<(), Self::Error> {
+        Err(ErrorInner::UnsupportedState("debug_ctl").into())
+    }
+
+    fn misc_msrs(&mut self) -> Result<vp::MiscMsrs, Self::Error> {
+        Err(ErrorInner::UnsupportedState("misc_msrs").into())
+    }
+
+    fn set_misc_msrs(&mut self, _value: &vp::MiscMsrs) -> Result<(), Self::Error> {
+        Err(ErrorInner::UnsupportedState("misc_msrs").into())
+    }
+
+    fn machine_check(&mut self) -> Result<vp::MachineCheck, Self::Error> {
+        Err(ErrorInner::UnsupportedState("machine_check").into())
+    }
+
+    fn set_machine_check(&mut self, _value: &vp::MachineCheck) -> Result<(), Self::Error> {
+        Err(ErrorInner::UnsupportedState("machine_check").into())
+    }
+
+    fn bndcfgs(&mut self) -> Result<vp::Bndcfgs, Self::Error> {
+        self.get_register_state()
+    }
+
+    fn set_bndcfgs(&mut self, value: &vp::Bndcfgs) -> Result<(), Self::Error> {
+        self.set_register_state(value)
+    }
+
+    fn svm_msrs(&mut self) -> Result<vp::SvmMsrs, Self::Error> {
+        Err(ErrorInner::UnsupportedState("svm_msrs").into())
+    }
+
+    fn set_svm_msrs(&mut self, _value: &vp::SvmMsrs) -> Result<(), Self::Error> {
+        Err(ErrorInner::UnsupportedState("svm_msrs").into())
+    }
+
+    fn osvw(&mut self) -> Result<vp::Osvw, Self::Error> {
+        Err(ErrorInner::UnsupportedState("osvw").into())
+    }
+
+    fn set_osvw(&mut self, _value: &vp::Osvw) -> Result<(), Self::Error> {
+        Err(ErrorInner::UnsupportedState("osvw").into())
+    }
+
     fn synic_msrs(&mut self) -> Result<vp::SyntheticMsrs, Self::Error> {
         self.get_register_state()
     }
@@ -477,19 +567,55 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn nested_state(&mut self) -> Result<vp::NestedState, Self::Error> {
-        Err(ErrorInner::NotSupported.into())
+        Err(ErrorInner::NestedStateSaveUnsupported.into())
     }
 
     fn set_nested_state(&mut self, _value: &vp::NestedState) -> Result<(), Self::Error> {
-        Err(ErrorInner::NotSupported.into())
+        Err(ErrorInner::NestedStateRestoreUnsupported.into())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::PageAlignedBuffer;
     use super::highest_pending_edge_vector;
+    use test_with_tracing::test;
     use virt::vp::ApicRegisters;
     use zerocopy::FromZeros;
+
+    #[test]
+    fn test_page_aligned_buffer() {
+        let page_size = PageAlignedBuffer::page_size();
+        for (len, aligned_len) in [
+            (1, page_size),
+            (page_size - 1, page_size),
+            (page_size, page_size),
+            (page_size + 1, 2 * page_size),
+            (2 * page_size, 2 * page_size),
+            (2 * page_size + 1, 3 * page_size),
+        ] {
+            let mut buffer = PageAlignedBuffer::new(len);
+            assert_eq!(buffer.aligned_len(), aligned_len);
+            assert_eq!(buffer.layout.align(), page_size);
+            assert!(buffer.as_ptr().addr().is_multiple_of(page_size));
+            assert_eq!(buffer.as_bytes().len(), len);
+            assert!(buffer.as_bytes().iter().all(|&byte| byte == 0));
+            buffer.as_mut_bytes().fill(0xa5);
+            assert!(buffer.as_bytes().iter().all(|&byte| byte == 0xa5));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "LayoutError")]
+    fn test_page_aligned_buffer_size_overflow() {
+        let _ = PageAlignedBuffer::new(usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "LayoutError")]
+    fn test_page_aligned_buffer_padding_overflow() {
+        let _ = PageAlignedBuffer::new(isize::MAX as usize);
+    }
 
     fn pending(irr: &[u8], level: &[u8]) -> ApicRegisters {
         let mut lapic = ApicRegisters::new_zeroed();

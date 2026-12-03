@@ -14,7 +14,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use virt::irqfd::IrqFdRoute;
 
-const NUM_GSIS: usize = 2048;
+/// The number of GSIs in a VM's routing table.
+pub(crate) const NUM_GSIS: usize = 2048;
 
 /// The GSI routing table configured for a VM.
 #[derive(Debug)]
@@ -31,7 +32,7 @@ impl GsiRouting {
     }
 
     /// Claims a specific GSI.
-    #[cfg_attr(guest_arch = "aarch64", expect(dead_code))]
+    #[cfg(guest_arch = "x86_64")]
     pub fn claim(&mut self, gsi: u32) {
         let gsi = gsi as usize;
         assert_eq!(self.states[gsi], GsiState::Unallocated);

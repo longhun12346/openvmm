@@ -139,6 +139,7 @@ pub struct MshvEmulationCache {
     gs: SegmentRegister,
     ss: SegmentRegister,
     cr0: u64,
+    cr4: u64,
     efer: u64,
     rip: u64,
     rflags: RFlags,
@@ -1045,6 +1046,7 @@ impl UhProcessor<'_, HypervisorBackedX86> {
             HvX64RegisterName::Gs,
             HvX64RegisterName::Ss,
             HvX64RegisterName::Cr0,
+            HvX64RegisterName::Cr4,
             HvX64RegisterName::Efer,
         ];
         let mut values = [FromZeros::new_zeroed(); NAMES.len()];
@@ -1052,7 +1054,7 @@ impl UhProcessor<'_, HypervisorBackedX86> {
             .get_vp_registers(vtl, NAMES, &mut values)
             .expect("register query should not fail");
 
-        let [rsp, es, ds, fs, gs, ss, cr0, efer] = values;
+        let [rsp, es, ds, fs, gs, ss, cr0, cr4, efer] = values;
 
         let header = self
             .runner
@@ -1067,6 +1069,7 @@ impl UhProcessor<'_, HypervisorBackedX86> {
             gs: from_seg(gs.into()),
             ss: from_seg(ss.into()),
             cr0: cr0.as_u64(),
+            cr4: cr4.as_u64(),
             efer: efer.as_u64(),
             rip: header.rip,
             rflags: header.rflags.into(),
@@ -1160,6 +1163,10 @@ impl<T: CpuIo> EmulatorSupport for UhEmulationState<'_, '_, T, HypervisorBackedX
 
     fn cr0(&mut self) -> u64 {
         self.cache.cr0
+    }
+
+    fn cr4(&mut self) -> u64 {
+        self.cache.cr4
     }
 
     fn rflags(&mut self) -> RFlags {
@@ -1537,6 +1544,17 @@ impl AccessVpState for UhVpStateAccess<'_, '_, HypervisorBackedX86> {
     }
 
     fn set_activity(&mut self, value: &vp::Activity) -> Result<(), Self::Error> {
+        // This backend holds at most one pending NMI, so it cannot restore a
+        // count of them. Refuse it before changing any state.
+        if value.nmi_pending_count.is_some() {
+            return Err(vp_state::Error::Unimplemented("nmi_pending_count"));
+        }
+        // This backend's interrupt state has one bit for both kinds of
+        // interrupt shadow, so it cannot restore a kind. Refuse it before
+        // changing any state.
+        if value.interrupt_shadow_kind.is_some() {
+            return Err(vp_state::Error::Unimplemented("interrupt_shadow_kind"));
+        }
         self.set_register_state(value)?;
 
         // TODO: Set the NMI pending bit via the APIC.
@@ -1664,6 +1682,70 @@ impl AccessVpState for UhVpStateAccess<'_, '_, HypervisorBackedX86> {
 
     fn set_tsc_aux(&mut self, value: &vp::TscAux) -> Result<(), Self::Error> {
         self.set_register_state(value)
+    }
+
+    fn spec_ctrl(&mut self) -> Result<vp::SpecCtrl, Self::Error> {
+        Err(vp_state::Error::Unimplemented("spec_ctrl"))
+    }
+
+    fn set_spec_ctrl(&mut self, _value: &vp::SpecCtrl) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("spec_ctrl"))
+    }
+
+    fn umwait_control(&mut self) -> Result<vp::UmwaitControl, Self::Error> {
+        Err(vp_state::Error::Unimplemented("umwait_control"))
+    }
+
+    fn set_umwait_control(&mut self, _value: &vp::UmwaitControl) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("umwait_control"))
+    }
+
+    fn debug_ctl(&mut self) -> Result<vp::DebugCtl, Self::Error> {
+        Err(vp_state::Error::Unimplemented("debug_ctl"))
+    }
+
+    fn set_debug_ctl(&mut self, _value: &vp::DebugCtl) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("debug_ctl"))
+    }
+
+    fn misc_msrs(&mut self) -> Result<vp::MiscMsrs, Self::Error> {
+        Err(vp_state::Error::Unimplemented("misc_msrs"))
+    }
+
+    fn set_misc_msrs(&mut self, _value: &vp::MiscMsrs) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("misc_msrs"))
+    }
+
+    fn machine_check(&mut self) -> Result<vp::MachineCheck, Self::Error> {
+        Err(vp_state::Error::Unimplemented("machine_check"))
+    }
+
+    fn set_machine_check(&mut self, _value: &vp::MachineCheck) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("machine_check"))
+    }
+
+    fn bndcfgs(&mut self) -> Result<vp::Bndcfgs, Self::Error> {
+        Err(vp_state::Error::Unimplemented("bndcfgs"))
+    }
+
+    fn set_bndcfgs(&mut self, _value: &vp::Bndcfgs) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("bndcfgs"))
+    }
+
+    fn svm_msrs(&mut self) -> Result<vp::SvmMsrs, Self::Error> {
+        Err(vp_state::Error::Unimplemented("svm_msrs"))
+    }
+
+    fn set_svm_msrs(&mut self, _value: &vp::SvmMsrs) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("svm_msrs"))
+    }
+
+    fn osvw(&mut self) -> Result<vp::Osvw, Self::Error> {
+        Err(vp_state::Error::Unimplemented("osvw"))
+    }
+
+    fn set_osvw(&mut self, _value: &vp::Osvw) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("osvw"))
     }
 
     fn synic_msrs(&mut self) -> Result<vp::SyntheticMsrs, Self::Error> {

@@ -43,9 +43,8 @@ impl VmbusRelayHandle {
 struct VmbusRelayUnit(HostVmbusTransport);
 
 impl StateUnit for &'_ VmbusRelayUnit {
-    async fn start(&mut self) -> anyhow::Result<()> {
+    async fn start(&mut self) {
         self.0.start();
-        Ok(())
     }
 
     async fn stop(&mut self) {

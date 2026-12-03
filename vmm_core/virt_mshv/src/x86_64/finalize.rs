@@ -70,6 +70,7 @@ pub(crate) struct CreationConfig {
     #[inspect(skip)]
     pub(super) processor_topology: vm_topology::processor::ProcessorTopology,
     pub(super) hv_configured: bool,
+    pub(super) nested_virt: bool,
 }
 
 impl CreationConfig {
@@ -78,6 +79,7 @@ impl CreationConfig {
             cpuid,
             processor_topology: (*config.processor_topology).clone(),
             hv_configured: config.hv_config.is_some(),
+            nested_virt: config.nested_virt,
         }
     }
 }
@@ -132,6 +134,12 @@ impl MshvPartitionInner {
             .get()
             .expect("partition memory must be finalized before capability access")
             .caps
+    }
+
+    /// Returns whether the guest sees hardware virtualization extensions,
+    /// which partition creation fixes, so it is known before finalization.
+    pub(crate) fn nested_virt(&self) -> bool {
+        self.config.nested_virt
     }
 
     pub(super) fn isolation_type(&self) -> virt::IsolationType {
@@ -223,7 +231,15 @@ impl MshvPartitionInner {
             self.isolation_type(),
             caps.hv1_reference_tsc_page,
         );
+        caps.nested_virt = self.config.nested_virt;
         caps.tsc_deadline = false;
+        // The VMSA holds an SNP guest's SPEC_CTRL, UMWAIT_CONTROL, and
+        // BNDCFGS, which the root cannot read.
+        caps.spec_ctrl &= self.isolation_type() == virt::IsolationType::None;
+        caps.umwait_control &= self.isolation_type() == virt::IsolationType::None;
+        caps.bndcfgs &= self.isolation_type() == virt::IsolationType::None;
+        // The VP state access does not hold AMD's OSVW MSRs.
+        caps.osvw = false;
         caps.xsaves_state_bv_broken = true;
         // Ordinary state access does not freeze the partition clock.
         caps.can_freeze_time = false;

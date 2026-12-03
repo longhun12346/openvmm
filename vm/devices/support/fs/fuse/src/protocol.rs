@@ -365,6 +365,8 @@ pub const FUSE_REMOVEMAPPING: u32 = 49;
 pub const FUSE_SYNCFS: u32 = 50;
 pub const FUSE_TMPFILE: u32 = 51;
 pub const FUSE_STATX: u32 = 52;
+/* Protocol 7.45: Linux 6.18 sends it whatever minor version the session negotiated */
+pub const FUSE_COPY_FILE_RANGE_64: u32 = 53;
 /* Special Android FUSE operation */
 pub const FUSE_CANONICAL_PATH: u32 = 2016;
 
@@ -502,6 +504,7 @@ pub struct fuse_setattr_in {
 #[repr(C)]
 #[derive(Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct fuse_open_in {
+    /// Linux `O_*` flags from [`lx`], using the platform's Linux ABI.
     pub flags: u32,
     pub unused: u32,
 }
@@ -509,6 +512,7 @@ pub struct fuse_open_in {
 #[repr(C)]
 #[derive(Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct fuse_create_in {
+    /// Linux `O_*` flags from [`lx`], using the platform's Linux ABI.
     pub flags: u32,
     pub mode: u32,
     pub umask: u32,
@@ -527,6 +531,7 @@ pub struct fuse_open_out {
 #[derive(Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct fuse_release_in {
     pub fh: u64,
+    /// Linux `O_*` flags from [`lx`], using the platform's Linux ABI.
     pub flags: u32,
     pub release_flags: u32,
     pub lock_owner: u64,

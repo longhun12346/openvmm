@@ -114,6 +114,8 @@ mod ioctl {
     ioctl_read!(kvm_get_xcrs, KVMIO, 0xa6, kvm_xcrs);
     #[cfg(target_arch = "x86_64")]
     ioctl_write_ptr!(kvm_set_xcrs, KVMIO, 0xa7, kvm_xcrs);
+    #[cfg(target_arch = "x86_64")]
+    ioctl_write_ptr!(kvm_set_nested_state, KVMIO, 0xbf, kvm_nested_state);
     ioctl_write_ptr!(kvm_get_reg, KVMIO, 0xab, kvm_one_reg);
     ioctl_write_ptr!(kvm_set_reg, KVMIO, 0xac, kvm_one_reg);
     #[cfg(target_arch = "aarch64")]
@@ -152,6 +154,15 @@ mod ioctl {
         kvm_memory_encrypt_op,
         request_code_readwrite!(KVMIO, 0xba, size_of::<libc::c_ulong>()),
         kvm_sev_cmd
+    );
+    // The argument is a `kvm_nested_state` header followed by a state of the
+    // size that its `size` field gives, so the buffer is larger than the
+    // header whose size the request code carries.
+    #[cfg(target_arch = "x86_64")]
+    ioctl_readwrite_bad!(
+        kvm_get_nested_state,
+        request_code_readwrite!(KVMIO, 0xbe, size_of::<kvm_nested_state>()),
+        nested::KvmNestedStateBuffer
     );
     #[cfg(target_arch = "x86_64")]
     /// # Safety
@@ -305,6 +316,10 @@ pub enum Error {
     SetTscOffset(#[source] nix::Error),
     #[error("Run")]
     Run(#[source] nix::Error),
+    #[error("failed to hold the cancellation signal pending")]
+    HoldSignal(#[source] io::Error),
+    #[error("SetSignalMask")]
+    SetSignalMask(#[source] nix::Error),
     #[error("RunMemoryFault(flags={flags:#x}, gpa={gpa:#x}, size={size:#x})")]
     RunMemoryFault {
         flags: u64,
@@ -333,6 +348,9 @@ pub enum Error {
     GetXsave(#[source] nix::Error),
     #[error("SetXsave")]
     SetXsave(#[source] nix::Error),
+    #[cfg(target_arch = "x86_64")]
+    #[error("SetNestedState")]
+    SetNestedState(#[source] nix::Error),
     #[error("GetDebugRegs")]
     GetDebugRegs(#[source] nix::Error),
     #[error("SetDebugRegs")]
@@ -378,6 +396,9 @@ pub enum Error {
     GetVcpuEvents(#[source] nix::Error),
     #[error("SetVcpuEvents")]
     SetVcpuEvents(#[source] nix::Error),
+    #[cfg(target_arch = "x86_64")]
+    #[error("GetNestedState")]
+    GetNestedState(#[source] nix::Error),
     #[error("TranslateGva")]
     TranslateGva(#[source] nix::Error),
     #[error("unknown exit {0:#x}")]
@@ -679,13 +700,9 @@ impl Kvm {
         // For that, include the `KVM_VM_TYPE_ARM_PROTECTED` flag.
         // Use 0 as the fallback machine type, which implies 40bit
         // IPA on ARM64, and on x86_64 is the only option.
-        #[cfg(target_arch = "aarch64")]
-        {
-            self.check_extension(KVM_CAP_ARM_VM_IPA_SIZE).unwrap_or(0)
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            0
+        cfg_select! {
+            target_arch = "aarch64" => self.check_extension(KVM_CAP_ARM_VM_IPA_SIZE).unwrap_or(0),
+            _ => 0,
         }
     }
 
@@ -1206,6 +1223,11 @@ impl Partition {
 
     /// Sets or clears a userspace memory slot.
     ///
+    /// KVM takes the address space of the slot from the upper 16 bits of
+    /// `slot`, and the slot's ID in that address space from the lower 16. On
+    /// x86, address space 1 is the one that a vCPU uses while in SMM, which is
+    /// empty unless a slot is set there.
+    ///
     /// # Safety
     ///
     /// If `size` is nonzero, `data..data + size` must be a valid userspace
@@ -1237,6 +1259,9 @@ impl Partition {
     }
 
     /// Sets or clears a userspace memory slot with optional guestmemfd backing.
+    ///
+    /// `slot` selects the address space as it does for
+    /// [`Self::set_user_memory_region`].
     ///
     /// # Safety
     ///
@@ -1557,6 +1582,29 @@ pub enum RoutingEntry {
 }
 
 pub struct Processor<'a>(&'a Partition, u32);
+
+#[cfg(target_arch = "x86_64")]
+// Architectural reset discards any prior L2 state. Only the CPU vendor
+// determines the inactive VMX/SVM header; no VMCS/VMCB payload survives.
+fn nested_state_at_reset(vmx: bool) -> kvm_nested_state {
+    let mut state = kvm_nested_state {
+        size: size_of::<kvm_nested_state>() as u32,
+        ..Default::default()
+    };
+    if vmx {
+        state.format = KVM_STATE_NESTED_FORMAT_VMX as u16;
+        // No VMXON region or current VMCS exists after reset.
+        state.hdr.vmx = kvm_vmx_nested_state_hdr {
+            vmxon_pa: u64::MAX,
+            vmcs12_pa: u64::MAX,
+            ..Default::default()
+        };
+    } else {
+        state.format = KVM_STATE_NESTED_FORMAT_SVM as u16;
+        state.flags = KVM_STATE_NESTED_GIF_SET as u16;
+    }
+    state
+}
 
 impl<'a> Processor<'a> {
     #[cfg(target_arch = "x86_64")]
@@ -1930,6 +1978,19 @@ impl<'a> Processor<'a> {
         Ok(())
     }
 
+    /// Leaves nested guest mode and resets VMX or SVM state.
+    #[cfg(target_arch = "x86_64")]
+    pub fn reset_nested_state(&self, vmx: bool) -> Result<()> {
+        let state = nested_state_at_reset(vmx);
+        // SAFETY: The reset state advertises only the initialized header's
+        // size and has no nested guest payload for KVM to read.
+        unsafe {
+            ioctl::kvm_set_nested_state(self.get().vcpu.as_raw_fd(), &state)
+                .map_err(Error::SetNestedState)?;
+        }
+        Ok(())
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub fn set_debug_regs(&self, regs: &DebugRegisters) -> Result<()> {
         let data = kvm_debugregs {
@@ -2046,6 +2107,31 @@ impl<'a> Processor<'a> {
                 .map_err(Error::GetVcpuEvents)?;
         }
         Ok(events)
+    }
+
+    /// Returns the flags and format that head the vCPU's nested state
+    /// (`KVM_GET_NESTED_STATE`, which needs `KVM_CAP_NESTED_STATE`: it fails
+    /// with `EINVAL` on a kernel without it).
+    ///
+    /// Besides the state of a nested guest, AMD's flags report the vCPU's
+    /// global interrupt flag, which no other KVM interface reports; see
+    /// [`NestedStateHeader::global_interrupt_flag`].
+    #[cfg(target_arch = "x86_64")]
+    pub fn nested_state_header(&self) -> Result<NestedStateHeader> {
+        // The buffer holds the largest state that KVM reports, a VMX state
+        // with its shadow VMCS, so that KVM does not fail with E2BIG: a VMX
+        // state that outgrows the buffer is not even given its header.
+        let mut state = nested::KvmNestedStateBuffer::empty();
+        // SAFETY: Calling IOCTL as documented, with a buffer whose `size`
+        // field is its size.
+        unsafe {
+            ioctl::kvm_get_nested_state(self.get().vcpu.as_raw_fd(), &mut state)
+                .map_err(Error::GetNestedState)?;
+        }
+        Ok(NestedStateHeader {
+            flags: state.flags,
+            format: state.format,
+        })
     }
 
     pub fn translate_gva(&self, gva: u64) -> Result<kvm_translation> {
@@ -2201,24 +2287,57 @@ impl<'a> VpRunner<'a> {
             // SAFETY: Calling IOCTL as documented, with no special requirements.
             let result = unsafe { ioctl::kvm_run(vp.vcpu.as_raw_fd(), 0) };
             CURRENT_KVM_RUN.with(|r| r.store(NO_KVM_RUN, Ordering::Relaxed));
-            match result {
-                Ok(_) => Ok(true),
-                Err(err) => match err {
-                    nix::errno::Errno::EINTR | nix::errno::Errno::EAGAIN => Ok(false),
-                    _ if self.run_data().exit_reason == KVM_EXIT_MEMORY_FAULT => {
-                        // SAFETY: KVM reported KVM_EXIT_MEMORY_FAULT, so this is the active union field.
-                        let memory_fault = unsafe { self.run_data().__bindgen_anon_1.memory_fault };
-                        Err(Error::RunMemoryFault {
-                            flags: memory_fault.flags,
-                            gpa: memory_fault.gpa,
-                            size: memory_fault.size,
-                            source: err,
-                        })
-                    }
-                    _ => Err(Error::Run(err)),
-                },
-            }
+            self.run_result(result)
         })
+    }
+
+    /// Returns whether the result of a `KVM_RUN` is an exit, or whether a
+    /// signal interrupted it.
+    fn run_result(&mut self, result: nix::Result<libc::c_int>) -> Result<bool> {
+        match result {
+            Ok(_) => Ok(true),
+            Err(err) => match err {
+                nix::errno::Errno::EINTR | nix::errno::Errno::EAGAIN => Ok(false),
+                _ if self.run_data().exit_reason == KVM_EXIT_MEMORY_FAULT => {
+                    // SAFETY: KVM reported KVM_EXIT_MEMORY_FAULT, so this is the active union field.
+                    let memory_fault = unsafe { self.run_data().__bindgen_anon_1.memory_fault };
+                    Err(Error::RunMemoryFault {
+                        flags: memory_fault.flags,
+                        gpa: memory_fault.gpa,
+                        size: memory_fault.size,
+                        source: err,
+                    })
+                }
+                _ => Err(Error::Run(err)),
+            },
+        }
+    }
+
+    /// Issues `KVM_RUN` with this thread's cancellation signal pending, which
+    /// makes KVM return before it enters the guest. Returns whether KVM
+    /// reported an exit, as [`Self::run_vp_once`] does.
+    fn run_vp_without_entering_guest(&mut self) -> Result<bool> {
+        let vcpu = self.get().vcpu.as_raw_fd();
+        let signal = libc::SIGRTMIN();
+        // Block the signal and queue one for this thread, so that it stays
+        // pending until KVM_RUN unblocks it.
+        let held = HeldSignal::new(signal).map_err(Error::HoldSignal)?;
+        let mask = KvmSignalMask::new(&held.previous, signal);
+        // SAFETY: calling IOCTL as documented, with a valid signal mask.
+        unsafe { ioctl::kvm_set_signal_mask(vcpu, mask.as_ptr()) }.map_err(Error::SetSignalMask)?;
+        let rdata = self.run_data();
+        rdata.immediate_exit = 0;
+        // KVM would otherwise report an open interrupt window as an exit.
+        let request_interrupt_window = std::mem::take(&mut rdata.request_interrupt_window);
+        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        let result = unsafe { ioctl::kvm_run(vcpu, 0) };
+        self.run_data().request_interrupt_window = request_interrupt_window;
+        // SAFETY: calling IOCTL as documented; a null mask makes KVM_RUN keep
+        // the thread's own mask again.
+        unsafe { ioctl::kvm_set_signal_mask(vcpu, std::ptr::null()) }
+            .map_err(Error::SetSignalMask)?;
+        drop(held);
+        self.run_result(result)
     }
 
     /// Completes the current exit without running the VP further.
@@ -2229,6 +2348,31 @@ impl<'a> VpRunner<'a> {
         self.run()
     }
 
+    /// Completes the current exit, if any, and has KVM deliver to the VP's
+    /// local APIC the interrupts that it has recorded but not injected, all
+    /// without running the VP.
+    ///
+    /// KVM records a LAPIC timer that expires while the VP is outside
+    /// `KVM_RUN` as pending, and sets its vector in the IRR only in the run
+    /// loop of the next `KVM_RUN`, so until then `KVM_GET_LAPIC` reports the
+    /// timer as expired but not its interrupt. Unlike
+    /// [`Self::complete_exit`], this runs that loop once, but with a signal
+    /// pending, which makes KVM return before entering the guest. KVM first
+    /// handles the VP's pending requests, some of which, such as an EOI for a
+    /// userspace I/O APIC, are exits: this returns such an exit for the caller
+    /// to handle, after which the caller calls this again. Otherwise KVM
+    /// delivers the interrupts, and this returns [`Exit::Interrupted`].
+    ///
+    /// KVM does not record an expiry of the VMX preemption timer, which it can
+    /// use for the LAPIC timer of a running VP, while the VP is outside guest
+    /// mode, so this does not deliver one.
+    pub fn deliver_pending_interrupts(&mut self) -> Result<Exit<'_>, Error> {
+        if !self.run_vp_without_entering_guest()? {
+            return Ok(Exit::Interrupted);
+        }
+        self.exit()
+    }
+
     /// Continues running the VP.
     ///
     /// Runs until an exit occurs or interrupted by a signal or a call to
@@ -2237,7 +2381,11 @@ impl<'a> VpRunner<'a> {
         if !self.run_vp_once()? {
             return Ok(Exit::Interrupted);
         }
+        self.exit()
+    }
 
+    /// Returns the exit that the last `KVM_RUN` reported.
+    fn exit(&mut self) -> Result<Exit<'_>, Error> {
         let exit = match self.run_data().exit_reason {
             #[cfg(target_arch = "x86_64")]
             KVM_EXIT_DEBUG => {
@@ -2588,11 +2736,117 @@ unsafe fn set_immediate_exit(rdata: *mut kvm_run) {
     }
 }
 
+/// A signal that the current thread blocks, with one instance queued for the
+/// thread, which stays pending until a `KVM_RUN` whose signal mask unblocks
+/// it. Dropping this takes that instance and restores the thread's mask.
+struct HeldSignal {
+    signal: libc::c_int,
+    /// The thread's signal mask before the signal was blocked.
+    previous: libc::sigset_t,
+}
+
+impl HeldSignal {
+    fn new(signal: libc::c_int) -> io::Result<Self> {
+        let set = signal_set(signal);
+        // SAFETY: an all-zero sigset_t is a valid value for the call to fill.
+        let mut previous = unsafe { std::mem::zeroed() };
+        // SAFETY: calling as documented, with valid signal sets.
+        let r = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut previous) };
+        if r != 0 {
+            return Err(io::Error::from_raw_os_error(r));
+        }
+        let held = Self { signal, previous };
+        Pthread::current().signal(signal)?;
+        Ok(held)
+    }
+}
+
+impl Drop for HeldSignal {
+    fn drop(&mut self) {
+        let set = signal_set(self.signal);
+        let timeout = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // Take one instance of the signal, the one that `new` queued: as a
+        // real-time signal, a cancellation signal sent meanwhile is queued as
+        // another one, which the handler receives once the mask is restored.
+        //
+        // SAFETY: calling as documented, with a valid signal set and timeout.
+        unsafe { libc::sigtimedwait(&set, std::ptr::null_mut(), &timeout) };
+        // SAFETY: calling as documented, with a valid signal set.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.previous, std::ptr::null_mut()) };
+    }
+}
+
+/// Returns the signal set that holds only `signal`.
+fn signal_set(signal: libc::c_int) -> libc::sigset_t {
+    // SAFETY: an all-zero sigset_t is a valid value for the calls to fill.
+    let mut set = unsafe { std::mem::zeroed() };
+    // SAFETY: calling as documented, with a valid signal set.
+    unsafe {
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, signal);
+    }
+    set
+}
+
+/// A `struct kvm_signal_mask` with the kernel's signal set, which holds 64
+/// signals on the architectures that this crate supports.
+#[repr(C)]
+struct KvmSignalMask {
+    len: u32,
+    sigset: [u8; 8],
+}
+
+impl KvmSignalMask {
+    /// Returns the signals of `set`, except `signal`.
+    fn new(set: &libc::sigset_t, signal: libc::c_int) -> Self {
+        let mut mask = 0u64;
+        for n in 1..=64 {
+            // SAFETY: calling as documented, with a valid signal set.
+            if n != signal && unsafe { libc::sigismember(set, n) } == 1 {
+                mask |= 1 << (n - 1);
+            }
+        }
+        Self {
+            len: 8,
+            sigset: mask.to_ne_bytes(),
+        }
+    }
+
+    fn as_ptr(&self) -> *const kvm_signal_mask {
+        std::ptr::from_ref(self).cast()
+    }
+}
+
 pub struct DebugRegisters {
     /// DR0-3.
     pub db: [u64; 4],
     pub dr6: u64,
     pub dr7: u64,
+}
+
+/// The flags and format that head a vCPU's nested state
+/// ([`Processor::nested_state_header`]).
+#[cfg(target_arch = "x86_64")]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct NestedStateHeader {
+    /// The `KVM_STATE_NESTED_*` flags.
+    pub flags: u16,
+    /// The vendor of the state, `KVM_STATE_NESTED_FORMAT_*`.
+    pub format: u16,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl NestedStateHeader {
+    /// Returns the vCPU's global interrupt flag (GIF), or `None` if the vCPU
+    /// has none, as on Intel (`KVM_STATE_NESTED_FORMAT_VMX`). Only AMD's state
+    /// reports it, in `KVM_STATE_NESTED_GIF_SET`.
+    pub fn global_interrupt_flag(&self) -> Option<bool> {
+        (u32::from(self.format) == KVM_STATE_NESTED_FORMAT_SVM)
+            .then(|| u32::from(self.flags) & KVM_STATE_NESTED_GIF_SET != 0)
+    }
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -2708,6 +2962,39 @@ mod tests {
             assert!(
                 matches!(range.validate(), Err(Error::InvalidMsrFilter(_))),
                 "{range:?}"
+            );
+        }
+    }
+
+    fn nested_state(format: u32, flags: u32) -> NestedStateHeader {
+        NestedStateHeader {
+            flags: flags.try_into().unwrap(),
+            format: format.try_into().unwrap(),
+        }
+    }
+
+    #[test]
+    fn only_amd_nested_state_reports_the_global_interrupt_flag() {
+        let svm = |flags| nested_state(KVM_STATE_NESTED_FORMAT_SVM, flags);
+        assert_eq!(svm(0).global_interrupt_flag(), Some(false));
+        assert_eq!(
+            svm(KVM_STATE_NESTED_GIF_SET).global_interrupt_flag(),
+            Some(true)
+        );
+        // The other flags, which describe a nested guest, say nothing about it.
+        let nested_guest = KVM_STATE_NESTED_GUEST_MODE | KVM_STATE_NESTED_RUN_PENDING;
+        assert_eq!(svm(nested_guest).global_interrupt_flag(), Some(false));
+        assert_eq!(
+            svm(nested_guest | KVM_STATE_NESTED_GIF_SET).global_interrupt_flag(),
+            Some(true)
+        );
+
+        // Intel has no such flag, and its flags are not AMD's.
+        for flags in [0, nested_guest, KVM_STATE_NESTED_GIF_SET] {
+            assert_eq!(
+                nested_state(KVM_STATE_NESTED_FORMAT_VMX, flags).global_interrupt_flag(),
+                None,
+                "flags {flags:#x}"
             );
         }
     }

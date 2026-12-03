@@ -213,11 +213,19 @@ impl AsyncRead for SocketSerialBackend {
         let Some(current) = &mut self.current else {
             return Poll::Ready(Ok(0));
         };
-        let r = ready!(Pin::new(current).poll_read(cx, buf));
-        if matches!(r, Ok(0)) {
-            self.current = None;
+        match ready!(Pin::new(current).poll_read(cx, buf)) {
+            Ok(0) => {}
+            Ok(n) => return Poll::Ready(Ok(n)),
+            Err(err) => {
+                tracing::warn!(
+                    error = &err as &dyn std::error::Error,
+                    "serial socket read failed, disconnecting"
+                );
+            }
         }
-        Poll::Ready(r)
+        self.current = None;
+        // SerialIo reports transport disconnects as EOF.
+        Poll::Ready(Ok(0))
     }
 }
 
@@ -232,6 +240,10 @@ impl AsyncWrite for SocketSerialBackend {
         };
         let result = ready!(Pin::new(current).poll_write(cx, buf));
         if result.is_err() {
+            // Return the error, even for a broken pipe, rather than report the
+            // bytes as written: a frontend that keeps guest output for the
+            // next client, such as a retaining virtio-console or the microVM
+            // portb console, keeps only what a write fails to send.
             self.current = None;
         }
         Poll::Ready(result)
@@ -260,11 +272,95 @@ impl AsyncWrite for SocketSerialBackend {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use futures::AsyncReadExt;
+    use futures::future::poll_fn;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use std::io::Write;
+    use std::net::SocketAddr;
+    use std::time::Duration;
     use test_with_tracing::test;
 
+    fn new_backend(driver: DefaultDriver) -> (SocketSerialBackend, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let backend =
+            SocketSerialBackend::new(Box::new(driver), OpenSocketSerialConfig::from(listener))
+                .unwrap();
+        (backend, address)
+    }
+
+    async fn connect_peer(backend: &mut SocketSerialBackend, address: SocketAddr) -> TcpStream {
+        let peer = TcpStream::connect(address).unwrap();
+        poll_fn(|cx| backend.poll_connect(cx)).await.unwrap();
+        assert!(backend.is_connected());
+        peer
+    }
+
+    fn reset_peer(peer: TcpStream) {
+        let peer = Socket::from(peer);
+        peer.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(peer);
+    }
+
+    #[async_test]
+    async fn read_returns_input_then_eof_and_accepts_replacement(driver: DefaultDriver) {
+        let (mut backend, address) = new_backend(driver);
+        let mut peer = connect_peer(&mut backend, address).await;
+        peer.write_all(b"input").unwrap();
+        drop(peer);
+
+        let mut buf = [0; 5];
+        backend.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"input");
+        assert_eq!(backend.read(&mut buf).await.unwrap(), 0);
+        assert!(!backend.is_connected());
+
+        let _replacement = connect_peer(&mut backend, address).await;
+    }
+
+    #[async_test]
+    async fn read_failure_returns_eof_and_accepts_replacement(driver: DefaultDriver) {
+        let (mut backend, address) = new_backend(driver);
+        let peer = connect_peer(&mut backend, address).await;
+        reset_peer(peer);
+
+        let mut buf = [0];
+        assert_eq!(backend.read(&mut buf).await.unwrap(), 0);
+        assert!(!backend.is_connected());
+        assert_eq!(backend.read(&mut buf).await.unwrap(), 0);
+
+        let _replacement = connect_peer(&mut backend, address).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn write_to_closed_unix_peer_fails_and_accepts_replacement(driver: DefaultDriver) {
+        use futures::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serial");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut backend =
+            SocketSerialBackend::new(Box::new(driver), OpenSocketSerialConfig::from(listener))
+                .unwrap();
+        let peer = UnixStream::connect(&path).unwrap();
+        poll_fn(|cx| backend.poll_connect(cx)).await.unwrap();
+        drop(peer);
+
+        let err = backend.write(b"output").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(!backend.is_connected());
+
+        let _replacement = UnixStream::connect(&path).unwrap();
+        poll_fn(|cx| backend.poll_connect(cx)).await.unwrap();
+        assert!(backend.is_connected());
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn unix_socket_reports_same_uid_peer() {
         let (left, _right) =

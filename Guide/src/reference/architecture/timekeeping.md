@@ -55,8 +55,11 @@ offsets and scales cannot be inferred from the counters' numeric values.
 stopped at zero. While running, its value is the VM time at the last start
 plus elapsed host monotonic time. Stopping captures a fixed value;
 starting again establishes a new host-time anchor without adding the
-stopped interval. Reset sets it to zero, and restore installs a saved VM
-time rather than an old host timestamp.
+stopped interval. A snapshot restore that advances the stopped time across
+its downtime instead names the host instant at which the guest's other
+clocks resumed, and the next start runs VM time from that instant. Reset
+sets it to zero, and restore installs a saved VM time rather than an old
+host timestamp.
 This measures elapsed time, not scheduled VP runtime: it advances while
 guest CPUs are idle or descheduled unless the keeper is stopped.
 
@@ -123,7 +126,7 @@ API is easiest to call.
 | --- | --- |
 | PIT | `chipset::pit` advances counting elements from elapsed `VmTime` and schedules wakeups for interrupt generation. |
 | ACPI PM timer | Software reads scale `VmTime` to 3.579545 MHz. With PM timer assist, the hypervisor handles reads using its own time source instead. |
-| CMOS RTC | Calendar registers use `LocalClock`; alarm, periodic, and update interrupt scheduling uses `VmTime`. |
+| CMOS RTC | Calendar registers use `LocalClock`; alarm, periodic, and update interrupt scheduling uses `VmTime`. Saved state keeps the interrupt deadlines. |
 | UEFI watchdog | `watchdog_core` receives a `VmTimeAccess`, so its deadline belongs to the software VM timeline. |
 | Software local APIC | `virt_support_apic` counts down using `VmTime`; backend-native APIC emulation instead has backend-owned timer state. |
 | Hyper-V synthetic timers | Deadlines use partition reference time. Native implementations belong to the hypervisor; `hv1_emulator::synic` evaluates them in software. |
@@ -160,6 +163,20 @@ created clock instances do not share guest-written offsets.
 
 RTC dates can advance during a pause while `VmTime`-based interrupt
 machinery is stopped. Periodic interrupt rates do not define wall time.
+
+A snapshot instead keeps the RTC's time at its VM-time cut. While stopped,
+the RTC holds the time that it read as it stopped and runs it with
+`VmTime`, so a save records the time at the cut; a restore, and the
+downtime that it advances, set the clock as the RTC starts, and a plain
+pause sets nothing. The saved state also keeps the alarm, periodic, and
+update deadlines in `VmTime` and the time of the last update cycle, so a
+restore keeps each interrupt's phase and the update-in-progress window.
+A restore rejects a deadline more than its timer's period after the
+restored VM time; a saved state without deadlines arms the enabled
+timers a period after the restore. A restore, or the downtime that it
+advances, also rejects a time beyond the calendar's years 0 to 9999 by
+more than the Linux host clock's range of about 292 years, so that the
+`SystemTimeClock` offset cannot overflow.
 
 On Arm, the UEFI time service exposes the supplied local clock through
 `GetTime`/`SetTime`. It retains timezone and daylight fields for readback
@@ -219,13 +236,13 @@ have different stop/start anchors.
 | Snapshot restore | Restores stopped software time and the state supported by each backend/device. A time-state setter must not implicitly thaw a supporting backend. |
 | VTL scrub | May reset and freeze a backing VTL clock. The partition unit thaws it before restarting VPs; this is not a freeze of every VTL. |
 
-The x86 `virt` saved-state model treats reference time, reference-page
-configuration, TSC, and APIC state as separate elements. Reference time
-is included only when Hyper-V enlightenments are enabled; lifecycle
-freezing cannot therefore be hidden in its setter. The
-`can_freeze_time` capability also governs whether advancing TSC/APIC
-and reference-time state can be compared during state validation. A
-reference-clock-only implementation is not sufficient to claim that
+The x86 `virt` model separates reference time/page, TSC, APIC, and TSC deadline.
+Deadline state requires guest/backend support and restores after APIC/TSC:
+zero disarms; absent state is not restored. Native MSHV/WHP and KVM support
+it, unlike software APICs. Reference time is included only when Hyper-V
+enlightenments are enabled; lifecycle freezing cannot be hidden in its setter.
+Lifecycle freeze is separate; `can_freeze_time` gates exact state comparison.
+A reference-clock-only implementation is not sufficient to claim that
 capability.
 
 Arm state coverage differs: the generic `virt` partition-state schema is
@@ -260,6 +277,12 @@ Creation freezes the partition before guest initialization; runtime
 freeze/thaw updates `TimeFreeze`. Guest reference-TSC-page exposure is
 capability-dependent and is currently disabled for MSHV SNP partitions.
 That restriction is separate from freezing the partition.
+
+For non-isolated VM reset, `virt_mshv` uses `MSHV_SCRUB_PARTITION` when the
+kernel implements it, then explicitly reasserts `TimeFreeze`. An `ENOTTY`
+response selects the existing state-by-state reset path; other scrub
+errors fail reset. Per-VP user-mode state is reset on both paths, while a
+successful scrub replaces bulk hypervisor-state writes.
 
 `virt_whp` offloads Hyper-V facilities when offload is enabled, the
 required WHP features are available, and a user-mode APIC is not selected.
@@ -297,6 +320,36 @@ while userspace has stopped running VPs. The backend currently exposes
 no `PartitionTimeControl`, and its x86 `can_freeze_time` is false.
 Rebasing reference time alone would not implement full counter and
 timer freeze semantics.
+
+KVM holds the expiry of a one-shot LAPIC timer that expires while its VP
+is outside `KVM_RUN` until the VP next runs, and its LAPIC state shows
+such a timer like one whose interrupt the guest took. `KVM_SET_LAPIC`
+fires both again, which only the first needs. So when a VP stops, the
+backend reads its timer's count and then has KVM deliver the interrupts
+that it holds without running the VP. If the timer had already expired
+at that read, the backend has KVM deliver again until the vector is set
+in IRR, for up to 20 ms, since KVM records an expiry only once its host
+timer fires. The saved state then has the vector of a timer that expired
+after the read pending in IRR, and an initial count of 0 for a timer
+whose interrupt the guest took. When the timer's unmasked LVT entry
+delivers a fixed interrupt to a valid vector that is pending in IRR,
+which then holds the interrupt, the backend gives KVM an initial count
+of 0, so that KVM does not fire the timer again, and the guest reads 0
+from the initial count register. An expiry that KVM records more than
+20 ms late is saved as taken. With the VMX preemption timer, KVM records
+no expiry while the VP is outside guest mode, so the backend saves a
+timer that had expired at the read as KVM reports it, and a restored
+timer that the guest already took an interrupt from fires once more.
+
+KVM also delivers the expiry of an unmasked timer in the delivery mode
+of its LVT entry, which a guest cannot set, since KVM masks its writes
+to the entry. So the backend refuses to restore a LAPIC state whose
+unmasked timer entry has a delivery mode other than Fixed. Five of the
+seven other modes would give the VP an INIT, a startup IPI, an NMI, or
+an SMI, or wake it from halt, none of which the saved state holds, and
+lowest priority and ExtINT, which KVM delivers as a fixed interrupt or
+ignores, are refused too, since no save holds them either. A masked
+entry delivers nothing, and is accepted.
 
 KVM's synthetic-timer snapshot path saves config/count MSRs, but cannot
 preserve timer adjustment or undelivered expiration-message state.

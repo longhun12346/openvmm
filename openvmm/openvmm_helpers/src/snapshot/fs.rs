@@ -4,12 +4,10 @@
 //! File-system helpers for snapshot artifacts, including their
 //! platform-specific implementations: private files and directories,
 //! no-replace renames and directory flushes, directory-relative artifact
-//! access and file generations, exact-file hard links, sparse-aware clone and
-//! copy with allocation accounting, and SHA-256 over file handles.
+//! access and file generations, exact-file hard links, and sparse-aware clone
+//! and copy with allocation accounting.
 
-use super::format::validate_sha256;
 use anyhow::Context;
-use sha2::Digest;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -72,39 +70,39 @@ pub(super) fn create_private_directory(path: &Path) -> std::io::Result<()> {
     return builder.create(path);
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// Renames the directory `source` to its sibling `destination` in one step,
+/// unless something exists at `destination`, which it leaves as it is. A plain
+/// rename would replace an empty directory that another process created there
+/// after publication last checked that the destination was absent.
 pub(super) fn rename_no_replace(source: &Path, destination: &Path) -> anyhow::Result<()> {
-    let source_parent = snapshot_parent(source);
-    let destination_parent = snapshot_parent(destination);
+    let parent = snapshot_parent(destination);
     anyhow::ensure!(
-        source_parent == destination_parent,
+        snapshot_parent(source) == parent,
         "snapshot staging and destination directories have different parents",
     );
-    let source_name = source
-        .file_name()
-        .context("snapshot staging path must name a directory")?;
-    let destination_name = destination
-        .file_name()
-        .context("snapshot destination must name a directory")?;
-    let parent = std::fs::File::open(destination_parent).with_context(|| {
-        format!(
-            "failed to open snapshot parent directory {}",
-            destination_parent.display()
-        )
-    })?;
-    nix::fcntl::renameat2(
-        &parent,
-        source_name,
-        &parent,
-        destination_name,
-        nix::fcntl::RenameFlags::RENAME_NOREPLACE,
-    )?;
-    Ok(())
-}
-
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-pub(super) fn rename_no_replace(source: &Path, destination: &Path) -> anyhow::Result<()> {
-    fs_err::rename(source, destination)?;
+    #[cfg(unix)]
+    {
+        let source_name = source
+            .file_name()
+            .context("snapshot staging path must name a directory")?;
+        let destination_name = destination
+            .file_name()
+            .context("snapshot destination must name a directory")?;
+        let directory = std::fs::File::open(parent).with_context(|| {
+            format!(
+                "failed to open snapshot parent directory {}",
+                parent.display()
+            )
+        })?;
+        pal::unix::fs::rename_no_replace_at(
+            &directory,
+            Path::new(source_name),
+            &directory,
+            Path::new(destination_name),
+        )?;
+    }
+    #[cfg(windows)]
+    pal::windows::fs::rename_no_replace(source, destination)?;
     Ok(())
 }
 
@@ -300,10 +298,10 @@ pub(super) fn verify_hard_link_identity(
             "automatic snapshot RAM hard link has the wrong file identity or EOF"
         );
     }
+    #[cfg(any(target_os = "linux", windows))]
+    return Ok(());
     #[cfg(not(any(target_os = "linux", windows)))]
     anyhow::bail!("exact-file hard-link identity checks are unsupported on this platform");
-
-    Ok(())
 }
 
 /// Sizes a newly created snapshot RAM backing.
@@ -385,6 +383,22 @@ pub(super) fn copy_exact(
     destination
         .sync_all()
         .with_context(|| format!("failed to flush {destination_description}"))?;
+    // RestoreVM maps a snapshot's memory.bin in place. On MSHV, a VM restored
+    // from a copy whose pages were still in the page cache stopped on a memory
+    // intercept that an interrupt's delivery caused, which cannot be emulated,
+    // and one restored after they were dropped did not.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = nix::fcntl::posix_fadvise(
+        &destination,
+        0,
+        0,
+        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+    ) {
+        tracing::warn!(
+            error = &error as &dyn std::error::Error,
+            "failed to drop the page cache of {destination_description}"
+        );
+    }
     let source_allocated_bytes = allocated_file_bytes(source_file, expected_length).ok();
     let allocated_bytes = allocated_file_bytes(&destination, expected_length).ok();
     tracing::info!(
@@ -756,20 +770,48 @@ impl OpenedSnapshotDirectory {
         })
     }
 
+    /// Opens the artifact `name` of this directory for reading, and refuses it
+    /// without waiting unless it is a regular file, as
+    /// [`accept_opened_regular_file`] describes.
     pub(super) fn open_regular_file(
         &self,
         name: &str,
         description: &str,
+    ) -> anyhow::Result<std::fs::File> {
+        self.open_regular_file_with_access(name, description, false)
+    }
+
+    /// Opens the artifact `name` of this directory for reading and writing, as
+    /// [`Self::open_regular_file`] opens it for reading. On Windows, the handle
+    /// denies other writers.
+    pub(super) fn open_regular_file_for_writing(
+        &self,
+        name: &str,
+        description: &str,
+    ) -> anyhow::Result<std::fs::File> {
+        self.open_regular_file_with_access(name, description, true)
+    }
+
+    fn open_regular_file_with_access(
+        &self,
+        name: &str,
+        description: &str,
+        writable: bool,
     ) -> anyhow::Result<std::fs::File> {
         #[cfg(target_os = "linux")]
         let file = {
             use nix::fcntl::OFlag;
             use nix::sys::stat::Mode;
 
+            let access = if writable {
+                OFlag::O_RDWR
+            } else {
+                OFlag::O_RDONLY
+            };
             let fd = nix::fcntl::openat(
                 &self.file,
                 name,
-                OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+                access | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
                 Mode::empty(),
             )
             .map_err(nix_error)
@@ -782,10 +824,17 @@ impl OpenedSnapshotDirectory {
             std::fs::File::from(fd)
         };
         #[cfg(windows)]
-        let file = pal::windows::fs::relative::open_relative_read_only(
-            &self.file,
-            std::ffi::OsStr::new(name),
-        )
+        let file = if writable {
+            pal::windows::fs::relative::open_relative_read_write(
+                &self.file,
+                std::ffi::OsStr::new(name),
+            )
+        } else {
+            pal::windows::fs::relative::open_relative_read_only(
+                &self.file,
+                std::ffi::OsStr::new(name),
+            )
+        }
         .with_context(|| {
             format!(
                 "failed to open {description} at {}",
@@ -793,9 +842,9 @@ impl OpenedSnapshotDirectory {
             )
         })?;
         #[cfg(not(any(target_os = "linux", windows)))]
-        let file = open_regular_file_impl(&self.path.join(name), description)?;
+        let file = open_regular_file_impl(&self.path.join(name), description, writable)?;
 
-        validate_opened_regular_file(&file, description, &self.display_path(name))?;
+        accept_opened_regular_file(&file, description, &self.display_path(name))?;
         Ok(file)
     }
 
@@ -829,11 +878,20 @@ impl OpenedSnapshotDirectory {
         artifact_name: &str,
     ) -> anyhow::Result<std::fs::File> {
         let file = self.open_regular_file(name, artifact_name)?;
-        let length = opened_file_generation(&file, artifact_name)?.length();
-        anyhow::ensure!(
-            length == expected_length,
-            "{artifact_name} size ({length} bytes) doesn't match manifest ({expected_length} bytes)",
-        );
+        ensure_manifest_length(&file, expected_length, artifact_name)?;
+        Ok(file)
+    }
+
+    /// Opens the artifact `name` of this directory for reading and writing, as
+    /// [`Self::open_file_with_length`] opens it for reading.
+    pub(super) fn open_file_with_length_for_writing(
+        &self,
+        name: &str,
+        expected_length: u64,
+        artifact_name: &str,
+    ) -> anyhow::Result<std::fs::File> {
+        let file = self.open_regular_file_for_writing(name, artifact_name)?;
+        ensure_manifest_length(&file, expected_length, artifact_name)?;
         Ok(file)
     }
 
@@ -944,16 +1002,20 @@ fn nix_error(error: nix::errno::Errno) -> std::io::Error {
 }
 
 pub(super) fn open_regular_file(path: &Path, description: &str) -> anyhow::Result<std::fs::File> {
-    open_regular_file_impl(path, description)
+    open_regular_file_impl(path, description, false)
 }
 
-fn open_regular_file_impl(path: &Path, description: &str) -> anyhow::Result<std::fs::File> {
+fn open_regular_file_impl(
+    path: &Path,
+    description: &str,
+    writable: bool,
+) -> anyhow::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.read(true);
+    options.read(true).write(writable);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -966,8 +1028,30 @@ fn open_regular_file_impl(path: &Path, description: &str) -> anyhow::Result<std:
     let file = options
         .open(path)
         .with_context(|| format!("failed to open {description} at {}", path.display()))?;
-    validate_opened_regular_file(&file, description, path)?;
+    accept_opened_regular_file(&file, description, path)?;
     Ok(file)
+}
+
+/// Refuses an opened artifact that is not a regular file and, on Unix, makes
+/// the handle of one that is blocking.
+///
+/// Artifacts open without following a final link, or on Windows a reparse
+/// point, and on Unix with `O_NONBLOCK`: an open of a FIFO without a writer,
+/// or of some devices, would otherwise wait until another process acted,
+/// before the type of the opened file could be checked here. Reads of a
+/// regular file ignore the flag, but its handle outlives this check, as a
+/// restore guard and as the descriptor that the VM worker maps as RAM, so it
+/// returns to the blocking mode of an open without the flag.
+fn accept_opened_regular_file(
+    file: &std::fs::File,
+    description: &str,
+    path: &Path,
+) -> anyhow::Result<()> {
+    validate_opened_regular_file(file, description, path)?;
+    #[cfg(unix)]
+    pal::unix::pipe::set_nonblocking(file, false)
+        .with_context(|| format!("failed to make opened {description} blocking"))?;
+    Ok(())
 }
 
 fn validate_opened_regular_file(
@@ -1012,6 +1096,13 @@ fn reject_windows_reparse_point(
     Ok(())
 }
 
+/// The generation of an opened file on Linux: its device, inode, length, and
+/// modification time. It leaves out the change time, which a change of the
+/// file's links, mode, or owner moves without changing its content. The source
+/// of a capture with automatic RAM removes its RAM file's temporary name as it
+/// tears down, after the commit, which moves the change time of the
+/// `memory.bin` that links the same file, and a restore that opened the
+/// snapshot before then must still find the generation that it opened.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct OpenedFileGeneration {
@@ -1020,8 +1111,6 @@ pub(super) struct OpenedFileGeneration {
     length: u64,
     modified_seconds: i64,
     modified_nanoseconds: i64,
-    changed_seconds: i64,
-    changed_nanoseconds: i64,
 }
 
 #[cfg(windows)]
@@ -1060,8 +1149,6 @@ pub(super) fn opened_file_generation(
         length: metadata.len(),
         modified_seconds: metadata.mtime(),
         modified_nanoseconds: metadata.mtime_nsec(),
-        changed_seconds: metadata.ctime(),
-        changed_nanoseconds: metadata.ctime_nsec(),
     })
 }
 
@@ -1122,77 +1209,19 @@ pub(super) fn read_bounded_open_file(
     Ok(bytes)
 }
 
-/// Computes SHA-256 over an exact-length regular file handle.
-pub fn file_sha256(
+/// Refuses an opened artifact whose length is not `expected_length`, the
+/// length that the manifest records for it.
+fn ensure_manifest_length(
     file: &std::fs::File,
-    expected_length: u64,
-    description: &str,
-) -> anyhow::Result<Vec<u8>> {
-    let mut file = file
-        .try_clone()
-        .with_context(|| format!("failed to duplicate {description} handle"))?;
-    file.seek(SeekFrom::Start(0))
-        .with_context(|| format!("failed to rewind {description}"))?;
-    let actual_length = file
-        .metadata()
-        .with_context(|| format!("failed to inspect {description}"))?
-        .len();
-    anyhow::ensure!(
-        actual_length == expected_length,
-        "{description} size ({actual_length} bytes) doesn't match expected ({expected_length} bytes)"
-    );
-    let mut digest = sha2::Sha256::new();
-    let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
-    let mut total = 0_u64;
-    loop {
-        let count = file
-            .read(&mut buffer)
-            .with_context(|| format!("failed to read {description}"))?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-        total = total
-            .checked_add(count as u64)
-            .context("file length overflowed u64 while hashing")?;
-        anyhow::ensure!(
-            total <= expected_length,
-            "{description} grew while it was being hashed"
-        );
-    }
-    anyhow::ensure!(
-        total == expected_length,
-        "{description} changed while it was being hashed"
-    );
-    Ok(digest.finalize().to_vec())
-}
-
-pub(super) fn verify_file_digest(
-    file: &std::fs::File,
-    expected_length: u64,
-    expected_digest: &[u8],
-    description: &str,
-) -> anyhow::Result<()> {
-    validate_sha256(expected_digest, description)?;
-    anyhow::ensure!(
-        file_sha256(file, expected_length, description)? == expected_digest,
-        "{description} SHA-256 digest mismatch"
-    );
-    Ok(())
-}
-
-pub(super) fn open_file_with_length(
-    path: &Path,
     expected_length: u64,
     artifact_name: &str,
-) -> anyhow::Result<std::fs::File> {
-    let file = open_regular_file(path, artifact_name)?;
-    let length = opened_file_generation(&file, artifact_name)?.length();
+) -> anyhow::Result<()> {
+    let length = opened_file_generation(file, artifact_name)?.length();
     anyhow::ensure!(
         length == expected_length,
         "{artifact_name} size ({length} bytes) doesn't match manifest ({expected_length} bytes)",
     );
-    Ok(file)
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1212,8 +1241,107 @@ pub(super) fn sync_directory(_path: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use nix::fcntl::FcntlArg;
+    use nix::fcntl::OFlag;
+
+    /// Runs `open` on another thread, which opens the FIFO at `fifo` while
+    /// nothing has the FIFO open for writing, and returns the error with which
+    /// `open` refused it.
+    ///
+    /// Fails if `open` waits for a writer, once it has given it one, so that a
+    /// test fails rather than hangs.
+    pub(in crate::snapshot) fn refusal_of_writerless_fifo(
+        fifo: &Path,
+        open: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    ) -> anyhow::Error {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn(move || sender.send(open()).unwrap());
+        let result = match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // An open for reading and writing does not wait, and gives the
+                // waiting open its writer.
+                let _writer = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(fifo)
+                    .unwrap();
+                opener.join().unwrap();
+                panic!("the open of {} waited for a writer", fifo.display());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(opener.join().unwrap_err())
+            }
+        };
+        opener.join().unwrap();
+        result.expect_err("a FIFO was opened as a regular file")
+    }
+
+    #[test]
+    fn artifact_opens_refuse_a_writerless_fifo_without_waiting() {
+        type Open = fn(&Path, &str) -> anyhow::Result<std::fs::File>;
+        let opens: [(&str, Open); 6] = [
+            ("open_regular_file in a directory", |dir, name| {
+                OpenedSnapshotDirectory::open(dir)?.open_regular_file(name, "artifact")
+            }),
+            (
+                "open_regular_file_for_writing in a directory",
+                |dir, name| {
+                    OpenedSnapshotDirectory::open(dir)?
+                        .open_regular_file_for_writing(name, "artifact")
+                },
+            ),
+            (
+                "open_regular_file_for_identity in a directory",
+                |dir, name| {
+                    OpenedSnapshotDirectory::open(dir)?
+                        .open_regular_file_for_identity(name, "artifact")
+                },
+            ),
+            ("open_file_with_length in a directory", |dir, name| {
+                OpenedSnapshotDirectory::open(dir)?.open_file_with_length(name, 0, "artifact")
+            }),
+            (
+                "open_file_with_length_for_writing in a directory",
+                |dir, name| {
+                    OpenedSnapshotDirectory::open(dir)?
+                        .open_file_with_length_for_writing(name, 0, "artifact")
+                },
+            ),
+            ("open_regular_file", |dir, name| {
+                open_regular_file(&dir.join(name), "artifact")
+            }),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo.bin");
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("regular.bin"), b"").unwrap();
+
+        for (opener, open) in opens {
+            let directory = dir.path().to_owned();
+            let error =
+                refusal_of_writerless_fifo(&fifo, move || open(&directory, "fifo.bin").map(drop));
+            assert!(
+                format!("{error:#}").contains("artifact is not a regular file"),
+                "{opener}: {error:#}"
+            );
+
+            // The handle of a regular file blocks, as that of an open without
+            // O_NONBLOCK does.
+            let file = open(dir.path(), "regular.bin").unwrap();
+            let flags = nix::fcntl::fcntl(&file, FcntlArg::F_GETFL).unwrap();
+            assert!(
+                !OFlag::from_bits_retain(flags).contains(OFlag::O_NONBLOCK),
+                "{opener}"
+            );
+        }
+    }
 
     #[test]
     fn sparse_copy_fallbacks_preserve_extents_and_clone_independence() {

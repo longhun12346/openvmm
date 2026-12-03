@@ -4,6 +4,7 @@
 pub(super) mod interrupt;
 
 use super::StalledIo;
+use super::core::QueueDoorbell;
 use super::core::TransportOps;
 use super::core::VirtioTransportCore;
 use super::task::ConfigReadCompletion;
@@ -33,6 +34,7 @@ use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::device_state::InputGateWait;
 use vmcore::interrupt::Interrupt;
 use vmcore::line_interrupt::LineInterrupt;
 
@@ -68,7 +70,7 @@ impl InterruptState {
         } else {
             self.status &= !bits;
         }
-        self.interrupt.set_level(self.status != 0);
+        self.delivery.set_level(&self.interrupt, self.status != 0);
     }
 }
 
@@ -92,10 +94,14 @@ impl TransportOps for MmioTransport {
         self.reset_interrupt_state();
     }
 
-    fn doorbell_region(&mut self) -> Option<(u64, u32)> {
+    fn queue_doorbell(&mut self, index: u16) -> Option<QueueDoorbell> {
         let base = (*self.fixed_mmio_region.1.start() & !0xfff)
             + VirtioMmioRegister::QUEUE_NOTIFY.0 as u64;
-        Some((base, 4))
+        Some(QueueDoorbell {
+            address: base,
+            value: Some(index.into()),
+            length: Some(4),
+        })
     }
 }
 
@@ -172,6 +178,20 @@ impl VirtioMmioDevice {
                 interrupt_ack: ack,
             },
         })
+    }
+
+    /// Restricts the DMA of the device to `ranges` of guest memory.
+    ///
+    /// The device refuses a queue whose rings, or a descriptor whose buffer,
+    /// does not lie wholly inside the ranges: it reads and writes none of it,
+    /// and the transport marks it as needing reset. The shared
+    /// interrupt-status word, which the transport updates, need not lie inside
+    /// the ranges. Call this before the guest starts the device.
+    pub fn restrict_dma(
+        &mut self,
+        ranges: impl IntoIterator<Item = std::ops::Range<u64>>,
+    ) -> Result<(), guestmem::RestrictError> {
+        self.core.restrict_dma(ranges)
     }
 
     /// Synchronous transport register read for tests.
@@ -396,19 +416,20 @@ impl VirtioMmioDevice {
 
 impl ChangeDeviceState for VirtioMmioDevice {
     fn start(&mut self) {
+        self.mmio.release_held_interrupt();
         self.core.start(&mut self.mmio);
     }
 
-    async fn start_fallible(&mut self) -> anyhow::Result<()> {
-        self.core.start_fallible(&mut self.mmio).await
+    async fn confirm_start(&mut self) -> anyhow::Result<()> {
+        self.core.confirm_start().await
     }
 
-    async fn quiesce_input(&mut self) -> anyhow::Result<()> {
-        self.core.quiesce_input().await
+    fn quiesce_input(&mut self) -> InputGateWait {
+        self.core.quiesce_input()
     }
 
-    async fn resume_input(&mut self) -> anyhow::Result<()> {
-        self.core.resume_input().await
+    fn resume_input(&mut self) -> InputGateWait {
+        self.core.resume_input()
     }
 
     async fn stop(&mut self) {
@@ -417,6 +438,10 @@ impl ChangeDeviceState for VirtioMmioDevice {
 
     async fn reset(&mut self) {
         self.core.reset(&mut self.mmio).await;
+    }
+
+    async fn teardown(self) {
+        self.core.teardown().await;
     }
 }
 
@@ -469,12 +494,12 @@ mod saved_state {
     }
 
     use super::*;
-    use vmcore::save_restore::SaveRestore;
+    use vmcore::save_restore::AsyncSaveRestore;
 
-    impl SaveRestore for VirtioMmioDevice {
+    impl AsyncSaveRestore for VirtioMmioDevice {
         type SavedState = state::SavedState;
 
-        fn save(&mut self) -> Result<Self::SavedState, vmcore::save_restore::SaveError> {
+        async fn save(&mut self) -> Result<Self::SavedState, vmcore::save_restore::SaveError> {
             Ok(state::SavedState {
                 common: self.core.save_common()?,
                 queues: (0..self.core.queues.len())
@@ -487,27 +512,27 @@ mod saved_state {
             })
         }
 
-        fn restore(
+        async fn restore(
             &mut self,
             state: Self::SavedState,
         ) -> Result<(), vmcore::save_restore::RestoreError> {
-            self.mmio.reset_interrupt_state();
             let saved_queue_count = state.queues.len();
             self.core.restore_common(
                 &mut self.mmio,
                 &state.common,
-                state.device_state,
+                &state.device_state,
                 state.queues.into_iter().map(|sq| (sq.common, 0)),
                 saved_queue_count,
             )?;
 
-            // Restore MMIO-specific interrupt state.
+            // Restore MMIO-specific interrupt state, holding the interrupt
+            // line until the device starts.
             {
                 let mut is = self.mmio.interrupt_state.lock();
                 is.restore_status(state.interrupt_status)?;
             }
 
-            Ok(())
+            self.core.restore_device_state(state.device_state).await
         }
     }
 }

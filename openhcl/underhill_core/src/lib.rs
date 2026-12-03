@@ -12,12 +12,12 @@ mod diag;
 mod dispatch;
 mod emuplat;
 mod get_tracing;
+mod hardware_reseal;
 mod hibernate;
 mod inspect_internal;
 mod inspect_proc;
 mod livedump;
 mod loader;
-#[cfg(feature = "product_policy")]
 mod measured_product_policy;
 mod nvme_manager;
 mod options;
@@ -424,10 +424,9 @@ async fn launch_workers(
                         listener,
                         req_chan: send,
                         vp_count,
-                        target_arch: if cfg!(guest_arch = "x86_64") {
-                            debug_worker_defs::TargetArch::X86_64
-                        } else {
-                            debug_worker_defs::TargetArch::Aarch64
+                        target_arch: cfg_select! {
+                            guest_arch = "x86_64" => debug_worker_defs::TargetArch::X86_64,
+                            guest_arch = "aarch64" => debug_worker_defs::TargetArch::Aarch64,
                         },
                     },
                 )
@@ -636,7 +635,13 @@ async fn run_control(
                         // FUTURE: consider supporting cancellation
                         driver
                             .spawn("diag-pause", async move {
-                                let was_paused = req.await.expect("failed to pause VM");
+                                let was_paused = match req.await.expect("failed to pause VM") {
+                                    Ok(was_paused) => was_paused,
+                                    Err(error) => {
+                                        rpc.complete(Err(error));
+                                        return;
+                                    }
+                                };
                                 rpc.handle_failable_sync(|_| {
                                     if !was_paused {
                                         Err(anyhow::anyhow!("VM is already paused"))

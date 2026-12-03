@@ -14,6 +14,7 @@ use super::state::validate_dormant_microvm_state;
 use super::state::validate_microvm_state;
 use crate::VirtioFs;
 use crate::virtio::VirtioFsDevice;
+use crate::virtio::VirtioFsDeviceOptions;
 use std::path::Path;
 use std::sync::Arc;
 use task_control::TaskControl;
@@ -28,6 +29,17 @@ use vmcore::vm_task::VmTaskDriverSource;
 struct DormantMicrovmFs;
 
 impl fuse::Fuse for DormantMicrovmFs {}
+
+/// The options of the fixed no-DAX microVM device shape.
+fn microvm_device_options(
+    notify_corruption: Option<Arc<dyn Fn() + Sync + Send>>,
+) -> VirtioFsDeviceOptions {
+    VirtioFsDeviceOptions {
+        shared_memory_size: 0,
+        notify_corruption,
+        num_request_queues: Some(MICROVM_REQUEST_QUEUES),
+    }
+}
 
 impl VirtioFsDevice {
     /// Creates the fixed no-DAX microVM virtio-fs device.
@@ -46,13 +58,11 @@ impl VirtioFsDevice {
             "microVM device profile does not match the HostFs attachment"
         );
         let attachment_id = profile.attachment_id().to_owned();
-        let mut device = Self::with_num_request_queues(
+        let mut device = Self::new(
             driver_source,
             profile.mount_tag(),
             fs.clone(),
-            0,
-            notify_corruption,
-            MICROVM_REQUEST_QUEUES,
+            microvm_device_options(notify_corruption),
         );
         device.microvm_attachment_id = Some(attachment_id);
         device.microvm_profile = Some(profile);
@@ -71,13 +81,11 @@ impl VirtioFsDevice {
         let mount_tag = microvm_mount_tag(&stable_id).ok_or_else(|| {
             anyhow::anyhow!("microVM virtio-fs attachment ID '{stable_id}' is not a fixed slot")
         })?;
-        let mut device = Self::with_num_request_queues(
+        let mut device = Self::new(
             driver_source,
             mount_tag,
             DormantMicrovmFs,
-            0,
-            notify_corruption,
-            MICROVM_REQUEST_QUEUES,
+            microvm_device_options(notify_corruption),
         );
         device.microvm_attachment_id = Some(stable_id);
         Ok(device)
@@ -161,7 +169,7 @@ pub(crate) fn validate_queue_features(
 }
 
 pub(crate) fn reset(device: &mut VirtioFsDevice) {
-    device.admission.resume();
+    // Request admission stays as it is: only resuming input reopens it.
     device.save_error = None;
 }
 
@@ -306,7 +314,7 @@ mod tests {
     use virtio::transport::VirtioMmioDevice;
     use vmcore::device_state::ChangeDeviceState;
     use vmcore::line_interrupt::LineInterrupt;
-    use vmcore::save_restore::SaveRestore;
+    use vmcore::save_restore::AsyncSaveRestore;
     use vmcore::vm_task::SingleDriverBackend;
 
     #[async_test]
@@ -439,6 +447,78 @@ mod tests {
     }
 
     #[async_test]
+    async fn microvm_dormant_state_restores_into_aggregate_attachment(driver: DefaultDriver) {
+        use crate::microvm::saved_state::SAVED_DIRECTORY_CHILD;
+        use crate::microvm::saved_state::SAVED_FILE_CHILD;
+        use crate::profile::microvm_file_identity;
+
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+        let mut source = VirtioFsDevice::new_microvm_dormant(
+            &driver_source,
+            MICROVM_ATTACHMENT_ID.to_owned(),
+            None,
+        )
+        .unwrap();
+        source.quiesce_input().await.unwrap();
+        let state = source.save_device().unwrap().unwrap();
+
+        // The slot that a capture left dormant takes an aggregate of a
+        // read-write directory and a read-only file, as a cold boot's would.
+        let work = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let settings = files.path().join("settings.json");
+        std::fs::write(&settings, b"{}").unwrap();
+        let mut destination = VirtioFsDevice::new_microvm_aggregate(
+            &driver_source,
+            MICROVM_ATTACHMENT_ID.to_owned(),
+            vec![
+                MicroVmAggregateChild::new(
+                    "work".to_owned(),
+                    microvm_root_identity(work.path()).unwrap(),
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .unwrap(),
+                MicroVmAggregateChild::new_file(
+                    "settings".to_owned(),
+                    microvm_file_identity(&settings).unwrap(),
+                    true,
+                )
+                .unwrap(),
+            ],
+            MicroVmOwnerMode::Vmm,
+            &[work.path(), settings.as_path()],
+            None,
+        )
+        .unwrap();
+        destination.restore_device(Some(state)).unwrap();
+
+        // From then on, the device saves the aggregate rather than the
+        // dormant slot.
+        destination.quiesce_input().await.unwrap();
+        let saved = destination
+            .save_device()
+            .unwrap()
+            .unwrap()
+            .parse::<SavedState>()
+            .unwrap();
+        assert!(!saved.dormant);
+        assert_eq!(
+            saved
+                .aggregate_children
+                .iter()
+                .map(|child| (child.name.as_str(), child.kind, child.access_mode))
+                .collect::<Vec<_>>(),
+            [
+                ("work", SAVED_DIRECTORY_CHILD, 2),
+                ("settings", SAVED_FILE_CHILD, 1),
+            ]
+        );
+    }
+
+    #[async_test]
     async fn microvm_active_state_rejects_dormant_destination(driver: DefaultDriver) {
         let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
         let root = tempfile::tempdir().unwrap();
@@ -484,7 +564,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn inactive_transport_restore_defers_microvm_hostfs_state(driver: DefaultDriver) {
+    async fn inactive_transport_restore_attaches_dormant_microvm_slot(driver: DefaultDriver) {
         let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
         let source_device = VirtioFsDevice::new_microvm_dormant(
             &driver_source,
@@ -504,16 +584,15 @@ mod tests {
         .unwrap();
         source.quiesce_input().await.unwrap();
         source.stop().await;
-        let saved = source.save().unwrap();
-        assert!(
-            saved
-                .device_state
-                .as_ref()
-                .unwrap()
-                .parse::<SavedState>()
-                .unwrap()
-                .dormant
-        );
+        let saved = source.save().await.unwrap();
+        let mut invalid_private = saved
+            .device_state
+            .as_ref()
+            .unwrap()
+            .parse::<SavedState>()
+            .unwrap();
+        assert!(invalid_private.dormant);
+        invalid_private.attachment_id = "wrong-attachment".to_owned();
 
         let root = tempfile::tempdir().unwrap();
         let destination_device = VirtioFsDevice::new_microvm_hostfs(
@@ -539,13 +618,15 @@ mod tests {
             0x1000,
         )
         .unwrap();
-        destination.restore(saved).unwrap();
-        destination.start_fallible().await.unwrap();
+        destination.restore(saved).await.unwrap();
+        destination.start();
         destination.quiesce_input().await.unwrap();
         destination.stop().await;
-        let mut staged = destination.save().unwrap();
+        // The restore bound the new attachment to the dormant slot, although
+        // no queue has started.
+        let mut restored = destination.save().await.unwrap();
         assert!(
-            staged
+            !restored
                 .device_state
                 .as_ref()
                 .unwrap()
@@ -554,31 +635,7 @@ mod tests {
                 .dormant
         );
 
-        destination.start_fallible().await.unwrap();
-        let mut config = [0; 4];
-        match destination.mmio_read(0x100, &mut config) {
-            IoResult::Defer(token) => token.read_future(&mut config).await.unwrap(),
-            other => panic!("expected deferred config read, got {other:?}"),
-        }
-        destination.stop().await;
-        let activated = destination.save().unwrap();
-        assert!(
-            !activated
-                .device_state
-                .unwrap()
-                .parse::<SavedState>()
-                .unwrap()
-                .dormant
-        );
-
-        let mut invalid_private = staged
-            .device_state
-            .as_ref()
-            .unwrap()
-            .parse::<SavedState>()
-            .unwrap();
-        invalid_private.attachment_id = "wrong-attachment".to_owned();
-        staged.device_state = Some(SavedStateBlob::new(invalid_private));
+        restored.device_state = Some(SavedStateBlob::new(invalid_private));
         let invalid_device = VirtioFsDevice::new_microvm_dormant(
             &driver_source,
             MICROVM_ATTACHMENT_ID.to_owned(),
@@ -595,6 +652,127 @@ mod tests {
             0x1000,
         )
         .unwrap();
-        assert!(invalid_destination.restore(staged).is_err());
+        assert!(invalid_destination.restore(restored).await.is_err());
+    }
+
+    /// Returns the microVM HostFs device of the host directory `root` behind
+    /// the virtio-mmio transport, which is not DRIVER_OK.
+    fn microvm_transport(driver: &DefaultDriver, root: &Path) -> VirtioMmioDevice {
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+        let device = VirtioFsDevice::new_microvm_hostfs(
+            &driver_source,
+            MICROVM_ATTACHMENT_ID.to_owned(),
+            microvm_root_identity(root).unwrap(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            MicroVmOwnerMode::Vmm,
+            root,
+            None,
+        )
+        .unwrap();
+        VirtioMmioDevice::new(
+            Box::new(device),
+            driver,
+            GuestMemory::empty(),
+            LineInterrupt::detached(),
+            None,
+            0,
+            0x1000,
+        )
+        .unwrap()
+    }
+
+    /// A guest that writes 0 to the status of the device while host input is
+    /// quiesced, as a vCPU can between a snapshot boundary's input gate and
+    /// the vCPU stop, resets the device but leaves its input quiesced, so the
+    /// capture's save succeeds.
+    #[async_test]
+    async fn guest_status_reset_keeps_input_quiesced_for_save(driver: DefaultDriver) {
+        let root = tempfile::tempdir().unwrap();
+        let mut transport = microvm_transport(&driver, root.path());
+        transport.quiesce_input().await.unwrap();
+
+        // The status register of the virtio-mmio transport (virtio 1.2,
+        // section 4.2.2).
+        assert!(matches!(
+            transport.mmio_write(0x70, &0u32.to_le_bytes()),
+            IoResult::Ok
+        ));
+        transport.stop().await;
+        transport.save().await.unwrap();
+    }
+
+    /// A reset of the VM while host input is quiesced, as during a gated
+    /// restore, leaves its input quiesced too: only resuming input releases
+    /// the gate.
+    #[async_test]
+    async fn vm_reset_keeps_input_quiesced_for_save(driver: DefaultDriver) {
+        let root = tempfile::tempdir().unwrap();
+        let mut transport = microvm_transport(&driver, root.path());
+        transport.quiesce_input().await.unwrap();
+        transport.stop().await;
+        transport.reset().await;
+
+        transport.start();
+        transport.stop().await;
+        transport.save().await.unwrap();
+    }
+
+    /// The restore of the transport reopens the host files of the handles
+    /// that the guest held open, so a file that is gone from the host fails
+    /// the restore itself, before any queue starts, rather than the start
+    /// that follows it.
+    #[async_test]
+    async fn transport_restore_fails_when_an_open_file_is_gone(driver: DefaultDriver) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("data"), b"data").unwrap();
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+        let device = VirtioFsDevice::new_microvm_hostfs(
+            &driver_source,
+            MICROVM_ATTACHMENT_ID.to_owned(),
+            microvm_root_identity(root.path()).unwrap(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            MicroVmOwnerMode::Vmm,
+            root.path(),
+            None,
+        )
+        .unwrap();
+        {
+            let fs = device.stateful_fs.as_ref().unwrap();
+            let (data, _) = fs
+                .get_inode(fuse::protocol::FUSE_ROOT_ID)
+                .unwrap()
+                .lookup_child(lx::LxStr::from_bytes(b"data"))
+                .unwrap();
+            let (data, _) = fs.insert_inode(data).unwrap();
+            fs.insert_file(data.open(lx::O_RDONLY).unwrap()).unwrap();
+        }
+        let mut source = VirtioMmioDevice::new(
+            Box::new(device),
+            &driver,
+            GuestMemory::empty(),
+            LineInterrupt::detached(),
+            None,
+            0,
+            0x1000,
+        )
+        .unwrap();
+        source.quiesce_input().await.unwrap();
+        source.stop().await;
+        let saved = source.save().await.unwrap();
+        source.teardown().await;
+
+        std::fs::remove_file(root.path().join("data")).unwrap();
+        let mut destination = microvm_transport(&driver, root.path());
+        let error = destination.restore(saved).await.unwrap_err();
+        assert!(
+            format!("{:#}", anyhow::Error::from(error)).contains("cannot be reopened"),
+            "the restore failed for another reason"
+        );
     }
 }

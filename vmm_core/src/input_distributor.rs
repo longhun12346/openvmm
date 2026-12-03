@@ -195,9 +195,8 @@ struct Inner {
 }
 
 impl StateUnit for Inner {
-    async fn start(&mut self) -> anyhow::Result<()> {
+    async fn start(&mut self) {
         self.running = true;
-        Ok(())
     }
 
     async fn stop(&mut self) {

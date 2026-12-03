@@ -6,22 +6,27 @@
 // UNSAFETY: Needed to define and implement the unsafe new_dyn_overlapped_file method.
 #![cfg_attr(any(windows, target_os = "linux"), expect(unsafe_code))]
 
-#[cfg(unix)]
-use crate::fd::FdReadyDriver;
-#[cfg(unix)]
-use crate::fd::PollFdReady;
-#[cfg(target_os = "linux")]
-use crate::io_uring::IoUringDriver;
-#[cfg(target_os = "macos")]
-use crate::process::macos::PollProcessWait;
-#[cfg(target_os = "macos")]
-use crate::process::macos::ProcessWaitDriver;
+cfg_select! {
+    unix => {
+        use crate::fd::FdReadyDriver;
+        use crate::fd::PollFdReady;
+        #[cfg(target_os = "linux")]
+        use crate::io_uring::IoUringDriver;
+        #[cfg(target_os = "macos")]
+        use crate::process::macos::PollProcessWait;
+        #[cfg(target_os = "macos")]
+        use crate::process::macos::ProcessWaitDriver;
+        use std::os::unix::prelude::*;
+    }
+    windows => {
+        use crate::sys::overlapped::IoOverlapped;
+        use crate::sys::overlapped::OverlappedIoDriver;
+        use std::os::windows::prelude::*;
+    }
+}
+
 use crate::socket::PollSocketReady;
 use crate::socket::SocketReadyDriver;
-#[cfg(windows)]
-use crate::sys::overlapped::IoOverlapped;
-#[cfg(windows)]
-use crate::sys::overlapped::OverlappedIoDriver;
 use crate::task::Spawn;
 use crate::timer::PollTimer;
 use crate::timer::TimerDriver;
@@ -30,10 +35,6 @@ use crate::wait::WaitDriver;
 use smallbox::SmallBox;
 use smallbox::space::S4;
 use std::io;
-#[cfg(unix)]
-use std::os::unix::prelude::*;
-#[cfg(windows)]
-use std::os::windows::prelude::*;
 use std::sync::Arc;
 
 /// A generic `Box`-like container of one of the polled types.
@@ -83,15 +84,24 @@ pub trait Driver: 'static + Send + Sync {
         handle: RawHandle,
     ) -> io::Result<PollImpl<dyn IoOverlapped>>;
 
-    /// Returns whether the given opcode is supported by the ring.
+    /// Returns whether the driver's io-uring supports the given opcode, setting
+    /// up the io-uring if the driver has not yet.
+    ///
+    /// Fails with the error that keeps the driver from providing an io-uring:
+    /// one of kind [`io::ErrorKind::Unsupported`] if the driver does not
+    /// support io-uring, or the error with which setting up its io-uring
+    /// failed, such as `ENOMEM` from `io_uring_setup`. A later call tries to
+    /// set it up again.
     #[cfg(target_os = "linux")]
-    fn io_uring_probe(&self, opcode: u8) -> bool;
+    fn io_uring_probe(&self, opcode: u8) -> io::Result<bool>;
 
     /// Submits an io-uring SQE for asynchronous execution.
     ///
     /// Returns a future that completes with the IO result. The future **aborts
     /// the process** if dropped while the IO is in flight, since there is no
-    /// way to synchronously cancel an in-flight io-uring operation.
+    /// way to synchronously cancel an in-flight io-uring operation. The future
+    /// fails with the error of [`Driver::io_uring_probe`] if the driver cannot
+    /// provide an io-uring.
     ///
     /// # Safety
     ///
@@ -199,11 +209,10 @@ where
         Ok(smallbox::smallbox!(self.new_wait(fd, read_size)?))
     }
 
-    fn io_uring_probe(&self, opcode: u8) -> bool {
+    fn io_uring_probe(&self, opcode: u8) -> io::Result<bool> {
         use crate::io_uring::IoUringSubmit as _;
 
-        self.io_uring_submitter()
-            .is_some_and(|submitter| submitter.probe(opcode))
+        Ok(self.io_uring_submitter()?.probe(opcode))
     }
 
     unsafe fn io_uring_submit(
@@ -214,12 +223,7 @@ where
 
         Box::pin(async move {
             // SAFETY: caller guarantees contract
-            unsafe {
-                self.io_uring_submitter()
-                    .ok_or(io::ErrorKind::Unsupported)?
-                    .submit(sqe)
-            }
-            .await
+            unsafe { self.io_uring_submitter()?.submit(sqe) }.await
         })
     }
 }
@@ -276,7 +280,7 @@ impl Driver for Box<dyn Driver> {
     }
 
     #[cfg(target_os = "linux")]
-    fn io_uring_probe(&self, opcode: u8) -> bool {
+    fn io_uring_probe(&self, opcode: u8) -> io::Result<bool> {
         self.as_ref().io_uring_probe(opcode)
     }
 
@@ -337,7 +341,7 @@ impl Driver for Arc<dyn Driver> {
     }
 
     #[cfg(target_os = "linux")]
-    fn io_uring_probe(&self, opcode: u8) -> bool {
+    fn io_uring_probe(&self, opcode: u8) -> io::Result<bool> {
         self.as_ref().io_uring_probe(opcode)
     }
 

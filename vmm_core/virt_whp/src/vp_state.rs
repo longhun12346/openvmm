@@ -62,7 +62,18 @@ impl WhpVpRef<'_> {
         T: HvRegisterState<R, N>,
     {
         let mut regs = T::default();
-        let names = regs.names().map(|name| hv_register_to_whp(name).unwrap());
+        let values = self.get_register_values(vtl, regs.names())?;
+        regs.set_values(values.into_iter());
+        Ok(regs)
+    }
+
+    /// Returns the values of the registers that `names` lists, in its order.
+    pub(crate) fn get_register_values<R: ToWhpRegister, const N: usize>(
+        &self,
+        vtl: Vtl,
+        names: &[R; N],
+    ) -> Result<[HvRegisterValue; N], Error> {
+        let names = names.map(|name| hv_register_to_whp(name).unwrap());
         let mut values = [HvRegisterValue::new_zeroed(); N];
         self.whp(vtl)
             .get_registers(&names, unsafe {
@@ -71,8 +82,7 @@ impl WhpVpRef<'_> {
                 )
             })
             .for_op("get registers")?;
-        regs.set_values(values.into_iter());
-        Ok(regs)
+        Ok(values)
     }
 }
 
@@ -203,7 +213,7 @@ mod x86 {
         }
 
         fn set_tsc_deadline(&mut self, value: &vp::TscDeadline) -> Result<(), Self::Error> {
-            self.run.vp.set_register_state(self.vtl, value)
+            self.write_tsc_deadline(value)
         }
 
         fn cet(&mut self) -> Result<vp::Cet, Self::Error> {
@@ -228,6 +238,70 @@ mod x86 {
 
         fn set_tsc_aux(&mut self, value: &vp::TscAux) -> Result<(), Self::Error> {
             self.run.vp.set_register_state(self.vtl, value)
+        }
+
+        fn spec_ctrl(&mut self) -> Result<vp::SpecCtrl, Self::Error> {
+            self.run.vp.get_register_state(self.vtl)
+        }
+
+        fn set_spec_ctrl(&mut self, value: &vp::SpecCtrl) -> Result<(), Self::Error> {
+            self.run.vp.set_register_state(self.vtl, value)
+        }
+
+        fn umwait_control(&mut self) -> Result<vp::UmwaitControl, Self::Error> {
+            self.run.vp.get_register_state(self.vtl)
+        }
+
+        fn set_umwait_control(&mut self, value: &vp::UmwaitControl) -> Result<(), Self::Error> {
+            self.run.vp.set_register_state(self.vtl, value)
+        }
+
+        fn debug_ctl(&mut self) -> Result<vp::DebugCtl, Self::Error> {
+            Err(Error::UnsupportedState("debug_ctl"))
+        }
+
+        fn set_debug_ctl(&mut self, _value: &vp::DebugCtl) -> Result<(), Self::Error> {
+            Err(Error::UnsupportedState("debug_ctl"))
+        }
+
+        fn misc_msrs(&mut self) -> Result<vp::MiscMsrs, Self::Error> {
+            Err(Error::UnsupportedState("misc_msrs"))
+        }
+
+        fn set_misc_msrs(&mut self, _value: &vp::MiscMsrs) -> Result<(), Self::Error> {
+            Err(Error::UnsupportedState("misc_msrs"))
+        }
+
+        fn machine_check(&mut self) -> Result<vp::MachineCheck, Self::Error> {
+            Err(Error::UnsupportedState("machine_check"))
+        }
+
+        fn set_machine_check(&mut self, _value: &vp::MachineCheck) -> Result<(), Self::Error> {
+            Err(Error::UnsupportedState("machine_check"))
+        }
+
+        fn bndcfgs(&mut self) -> Result<vp::Bndcfgs, Self::Error> {
+            self.run.vp.get_register_state(self.vtl)
+        }
+
+        fn set_bndcfgs(&mut self, value: &vp::Bndcfgs) -> Result<(), Self::Error> {
+            self.run.vp.set_register_state(self.vtl, value)
+        }
+
+        fn svm_msrs(&mut self) -> Result<vp::SvmMsrs, Self::Error> {
+            Err(Error::UnsupportedState("svm_msrs"))
+        }
+
+        fn set_svm_msrs(&mut self, _value: &vp::SvmMsrs) -> Result<(), Self::Error> {
+            Err(Error::UnsupportedState("svm_msrs"))
+        }
+
+        fn osvw(&mut self) -> Result<vp::Osvw, Self::Error> {
+            Err(Error::UnsupportedState("osvw"))
+        }
+
+        fn set_osvw(&mut self, _value: &vp::Osvw) -> Result<(), Self::Error> {
+            Err(Error::UnsupportedState("osvw"))
         }
 
         fn synic_msrs(&mut self) -> Result<vp::SyntheticMsrs, Self::Error> {

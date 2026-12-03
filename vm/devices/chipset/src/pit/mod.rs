@@ -224,30 +224,6 @@ impl Timer {
         let mode = self.state.op_mode();
         let bcd = self.state.control.bcd();
         while ticks > 0 {
-            if self.state.state == CountState::Active
-                && self.state.ce == self.state.cr
-                && matches!(mode, Mode::RateGenerator | Mode::SquareWave)
-            {
-                let reload = if bcd {
-                    u64::from(from_bcd(self.state.cr))
-                } else {
-                    u64::from(self.state.cr)
-                };
-                let period = if reload == 0 {
-                    if bcd { 10_000 } else { 0x1_0000 }
-                } else {
-                    reload
-                };
-                if ticks >= period {
-                    let out = self.state.out;
-                    self.set_out(!out);
-                    self.set_out(out);
-                    ticks %= period;
-                    if ticks == 0 {
-                        break;
-                    }
-                }
-            }
             match self.state.state {
                 CountState::Inactive | CountState::WaitingForGate => break,
                 CountState::Reloading => {
@@ -258,6 +234,41 @@ impl Timer {
                 CountState::Active => {
                     if !self.state.gate && mode.gate_stops_count() {
                         break;
+                    }
+                    if self.state.ce == self.state.cr
+                        && !self.state.null
+                        && matches!(mode, Mode::RateGenerator | Mode::SquareWave)
+                    {
+                        let reload = if bcd {
+                            u64::from(from_bcd(self.state.cr))
+                        } else {
+                            u64::from(self.state.cr)
+                        };
+                        if reload == 1 && mode == Mode::RateGenerator {
+                            // A count-one rate generator reloads every tick without
+                            // lowering OUT.
+                            break;
+                        }
+                        let period = if reload == 0 {
+                            if bcd { 10_000 } else { 0x1_0000 }
+                        } else if reload == 1 {
+                            // Mode 3 strips the odd bit before wrapping through the
+                            // counter range, taking one extra tick to return here.
+                            if bcd { 10_001 } else { 0x1_0001 }
+                        } else {
+                            reload
+                        };
+                        if ticks >= period {
+                            // Skip whole cycles, preserving phase and emitting one
+                            // representative pulse instead of replaying every transition.
+                            let out = self.state.out;
+                            self.set_out(!out);
+                            self.set_out(out);
+                            ticks %= period;
+                            if ticks == 0 {
+                                break;
+                            }
+                        }
                     }
                     // Counts per tick.
                     let per = match mode {
@@ -355,7 +366,9 @@ impl Timer {
             RwMode::LOW => self.state.cr = n,
             RwMode::HIGH => self.state.cr = n << 8,
             RwMode::LOW_HIGH => {
-                if let Some(low) = self.state.cr_low {
+                // The high byte completes the count and returns the write
+                // flip-flop to the low byte of the next count.
+                if let Some(low) = self.state.cr_low.take() {
                     self.state.cr = (n << 8) | (low as u16);
                 } else {
                     self.state.cr_low = Some(n as u8);
@@ -549,7 +562,12 @@ pub struct PitDevice {
     time_abi: bool,
 
     // Volatile state
+    /// The VM time of the last counted tick, rounded down to VM time's 100 ns
+    /// resolution.
     last: VmTime,
+    /// The nanoseconds, below 100, by which the last counted tick follows
+    /// `last`.
+    last_frac_ns: u32,
 }
 
 /// Channel 0 counts in a periodic mode, which the NVX time ABI forbids at
@@ -571,6 +589,7 @@ impl PitDevice {
                 Timer::new(false, None),
             ],
             last: vmtime.now(),
+            last_frac_ns: 0,
             vmtime,
             dram_refresh: false,
             time_abi: false,
@@ -602,11 +621,17 @@ impl PitDevice {
         //
         // N.B. if self.last were set to now, then each call to evaluate
         // would leak a portion of a tick, causing timers to expire late.
+        // Ticks generally fall between VM time's 100 ns steps, so the last
+        // counted tick lies `last_frac_ns` past `last`: dropping that part
+        // would count it again in the next call, causing timers to expire
+        // early, and the more so the more often the guest accesses the PIT.
         let delta = now.checked_sub(self.last).unwrap_or(Duration::ZERO);
-        let ticks = delta.as_nanos() as u64 / NANOS_PER_TICK;
-        self.last = self
-            .last
-            .wrapping_add(Duration::from_nanos(ticks * NANOS_PER_TICK));
+        let ticks =
+            (delta.as_nanos() as u64).saturating_sub(self.last_frac_ns.into()) / NANOS_PER_TICK;
+        let counted = u64::from(self.last_frac_ns) + ticks * NANOS_PER_TICK;
+        // `wrapping_add` adds the whole 100 ns steps of the counted time.
+        self.last = self.last.wrapping_add(Duration::from_nanos(counted));
+        self.last_frac_ns = (counted % 100) as u32;
         self.timers[0].evaluate(ticks);
         self.timers[1].evaluate(ticks);
         self.timers[2].evaluate(ticks);
@@ -618,10 +643,12 @@ impl PitDevice {
         if let Some(next) = self.timers[0].state.next_wakeup() {
             // Delay waking up if the next wakeup is too soon to avoid spinning.
             let next = next.max(20);
-            self.vmtime.set_timeout_if_before(
-                self.last
-                    .wrapping_add(Duration::from_nanos(next * NANOS_PER_TICK)),
-            );
+            // The timeout fires once VM time passes it, so rounding it down to
+            // VM time's 100 ns resolution still wakes up at or after the tick.
+            self.vmtime
+                .set_timeout_if_before(self.last.wrapping_add(Duration::from_nanos(
+                    u64::from(self.last_frac_ns) + next * NANOS_PER_TICK,
+                )));
         }
     }
 }
@@ -639,6 +666,7 @@ impl ChangeDeviceState for PitDevice {
             timer.reset();
         }
         self.last = self.vmtime.now();
+        self.last_frac_ns = 0;
     }
 }
 
@@ -815,6 +843,10 @@ mod save_restore {
             pub timers: [SavedTimerState; 3],
             #[mesh(2)]
             pub last: VmTime,
+            /// The nanoseconds, below 100, by which the last counted tick
+            /// follows `last`. A saved state without it restores with zero.
+            #[mesh(3)]
+            pub last_frac_ns: u32,
         }
     }
 
@@ -822,6 +854,10 @@ mod save_restore {
     enum PitDeviceRestoreError {
         #[error("last tick time is after current time")]
         InvalidLastTick,
+        #[error("last tick time fraction {0} ns is not below 100 ns")]
+        InvalidLastTickFraction(u32),
+        #[error("timer {timer} control word {control:#04x} has no read/write mode")]
+        NoReadWriteMode { timer: usize, control: u8 },
     }
 
     impl SaveRestore for PitDevice {
@@ -836,6 +872,7 @@ mod save_restore {
                 dram_refresh: _,
                 time_abi: _,
                 last,
+                last_frac_ns,
             } = self;
 
             Ok(state::SavedState {
@@ -876,11 +913,36 @@ mod save_restore {
                 }),
 
                 last: *last,
+                last_frac_ns: *last_frac_ns,
             })
         }
 
         fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
-            let state::SavedState { timers, last } = state;
+            let state::SavedState {
+                timers,
+                last,
+                last_frac_ns,
+            } = state;
+            if last_frac_ns >= 100 {
+                return Err(RestoreError::InvalidSavedState(
+                    PitDeviceRestoreError::InvalidLastTickFraction(last_frac_ns).into(),
+                ));
+            }
+
+            // Check every timer before changing any state. RW = 0 encodes the
+            // counter latch command, which `Timer::set_control` never stores
+            // and `Timer::read` and `Timer::write` cannot handle.
+            for (timer, saved) in timers.iter().enumerate() {
+                if ControlWord::from(saved.control).rw() == 0 {
+                    return Err(RestoreError::InvalidSavedState(
+                        PitDeviceRestoreError::NoReadWriteMode {
+                            timer,
+                            control: saved.control,
+                        }
+                        .into(),
+                    ));
+                }
+            }
 
             for (timer, state) in self.timers.iter_mut().zip(timers) {
                 let state::SavedTimerState {
@@ -921,7 +983,10 @@ mod save_restore {
             }
 
             self.last = last;
-            if last.is_after(self.vmtime.now()) {
+            self.last_frac_ns = last_frac_ns;
+            // The last tick, `last_frac_ns` past `last`, cannot follow now.
+            let now = self.vmtime.now();
+            if last.is_after(now) || (last == now && last_frac_ns != 0) {
                 return Err(RestoreError::InvalidSavedState(
                     PitDeviceRestoreError::InvalidLastTick.into(),
                 ));
@@ -938,15 +1003,28 @@ mod save_restore {
 mod tests {
     use super::ControlWord;
     use super::Mode;
+    use super::NANOS_PER_TICK;
+    use super::PIT_CONTROL_REGISTER;
+    use super::PIT_PORT61_REGISTER;
+    use super::PIT_TIMER_RANGE_START;
     use super::RwMode;
     use super::Timer;
     use super::to_bcd;
     use crate::pit::from_bcd;
+    use chipset_device::pio::PortIoIntercept;
+    use chipset_device::poll_device::PollDevice;
     use parking_lot::Mutex;
     use std::sync::Arc;
+    use std::task::Context;
+    use std::task::Waker;
     use test_with_tracing::test;
+    use vmcore::device_state::ChangeDeviceState;
     use vmcore::line_interrupt::LineInterrupt;
     use vmcore::line_interrupt::LineSetTarget;
+    use vmcore::line_interrupt::test_helpers::TestLineInterruptTarget;
+    use vmcore::save_restore::RestoreError;
+    use vmcore::save_restore::SaveRestore;
+    use vmcore::vmtime::VmTime;
 
     #[derive(Default)]
     struct RecordingTarget(Mutex<Vec<bool>>);
@@ -976,6 +1054,15 @@ mod tests {
         }
         timer.write(cr as u8);
         timer.write((cr >> 8) as u8);
+    }
+
+    fn set_low_byte_timer(timer: &mut Timer, mode: Mode, cr: u8) {
+        timer.set_control(
+            ControlWord::new()
+                .with_mode(mode as u8)
+                .with_rw(RwMode::LOW.0),
+        );
+        timer.write(cr);
     }
 
     fn check_invert(timer: &mut Timer, initial_out: bool, expected_next: u64) {
@@ -1060,7 +1147,156 @@ mod tests {
     }
 
     #[test]
-    fn elapsed_downtime_matches_incremental_pit_evaluation() {
+    fn low_high_access_takes_each_count_low_byte_first() {
+        // The high byte of a count returns the write flip-flop to the low
+        // byte, so each count that follows without a control word starts with
+        // its low byte, whatever the mode.
+        for mode in [
+            Mode::TerminalCount,
+            Mode::HardwareOneShot,
+            Mode::RateGenerator,
+            Mode::SquareWave,
+            Mode::SoftwareStrobe,
+            Mode::HardwareStrobe,
+        ] {
+            let mut timer = Timer::new(true, None);
+            set_timer(&mut timer, mode, 0x1234, false);
+            for count in [0x5678_u16, 0x9abc] {
+                let [low, high] = count.to_le_bytes();
+                timer.write(low);
+                timer.write(high);
+                assert_eq!(timer.state.cr, count, "{mode:?}");
+            }
+        }
+    }
+
+    /// A PIT that a test programs through its I/O ports, as a guest does, in
+    /// a VM time that stands still until `run_to` or `set_time` moves it.
+    struct GuestPit {
+        pit: super::PitDevice,
+        irq0: Arc<TestLineInterruptTarget>,
+        keeper: vmcore::vmtime::VmTimeKeeper,
+        pool: pal_async::DefaultPool,
+    }
+
+    impl GuestPit {
+        fn new() -> Self {
+            use vmcore::vmtime::VmTime;
+
+            let mut pool = pal_async::DefaultPool::new();
+            let driver = pool.driver();
+            let keeper = vmcore::vmtime::VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+            let source = pool.run_until(keeper.builder().build(&driver)).unwrap();
+            let irq0 = TestLineInterruptTarget::new_arc();
+            let pit = super::PitDevice::new(
+                LineInterrupt::new_with_target("pit", irq0.clone(), 0),
+                source.access("pit"),
+            );
+            Self {
+                pit,
+                irq0,
+                keeper,
+                pool,
+            }
+        }
+
+        fn write(&mut self, port: u16, data: u8) {
+            self.pit.io_write(port, &[data]).unwrap();
+        }
+
+        fn read(&mut self, port: u16) -> u8 {
+            let mut data = 0;
+            self.pit
+                .io_read(port, std::slice::from_mut(&mut data))
+                .unwrap();
+            data
+        }
+
+        /// Programs counter 0 to count `count` in `mode`, low then high byte.
+        fn program_counter0(&mut self, mode: Mode, count: u16) {
+            let control = ControlWord::new()
+                .with_mode(mode as u8)
+                .with_rw(RwMode::LOW_HIGH.0);
+            self.write(PIT_CONTROL_REGISTER, control.into());
+            for byte in count.to_le_bytes() {
+                self.write(PIT_TIMER_RANGE_START, byte);
+            }
+        }
+
+        /// Moves VM time to `ticks` PIT ticks after the start, rounded up to
+        /// VM time's 100 ns.
+        fn run_to(&mut self, ticks: u64) {
+            self.set_time((ticks * NANOS_PER_TICK).div_ceil(100));
+        }
+
+        /// Moves VM time to `time` 100 ns units after the start.
+        fn set_time(&mut self, time: u64) {
+            use vmcore::vmtime::SavedState;
+
+            let time = VmTime::from_100ns(time);
+            self.pool
+                .run_until(self.keeper.restore(SavedState::from_vmtime(time)));
+        }
+
+        /// Polls the PIT, as when its VM time wakeup fires.
+        fn poll(&mut self) {
+            self.pit
+                .poll_device(&mut Context::from_waker(Waker::noop()));
+        }
+
+        /// Latches counter 0, which brings the PIT up to VM time as every
+        /// port access does, and reads its count, low byte first.
+        fn latched_count(&mut self) -> u16 {
+            self.write(PIT_CONTROL_REGISTER, 0x00);
+            let mut count = [0; 2];
+            for byte in &mut count {
+                self.pit
+                    .io_read(PIT_TIMER_RANGE_START, std::slice::from_mut(byte))
+                    .unwrap();
+            }
+            u16::from_le_bytes(count)
+        }
+    }
+
+    #[test]
+    fn low_high_access_reloads_a_count_without_a_control_word() {
+        // Counter 0, low then high byte, mode 0: the count 0 (65536), then,
+        // without a control word, the count 16, which raises IRQ0 on the 17th
+        // tick, after the tick that loads it and its 16 counts.
+        let mut guest = GuestPit::new();
+        guest.write(PIT_CONTROL_REGISTER, 0x30);
+        for byte in [0x00, 0x00, 0x10, 0x00] {
+            guest.write(PIT_TIMER_RANGE_START, byte);
+        }
+
+        guest.run_to(16);
+        let count = guest.latched_count();
+        assert!(!guest.irq0.is_high(0), "count {count:#06x}");
+        guest.run_to(17);
+        let count = guest.latched_count();
+        assert!(guest.irq0.is_high(0), "count {count:#06x}");
+    }
+
+    #[test]
+    fn low_high_access_reprograms_a_running_rate_generator() {
+        // Counter 0, low then high byte, mode 2: the count 0x1234, then, while
+        // it counts and without a control word, the count 0x5678, which the
+        // counter loads at the end of the current period.
+        let mut guest = GuestPit::new();
+        guest.write(PIT_CONTROL_REGISTER, 0x34);
+        guest.write(PIT_TIMER_RANGE_START, 0x34);
+        guest.write(PIT_TIMER_RANGE_START, 0x12);
+        guest.run_to(1);
+        assert_eq!(guest.latched_count(), 0x1234);
+
+        guest.write(PIT_TIMER_RANGE_START, 0x78);
+        guest.write(PIT_TIMER_RANGE_START, 0x56);
+        guest.run_to(1 + 0x1234);
+        assert_eq!(guest.latched_count(), 0x5678);
+    }
+
+    #[test]
+    fn elapsed_interval_matches_incremental_pit_evaluation() {
         for mode in [
             Mode::TerminalCount,
             Mode::RateGenerator,
@@ -1082,7 +1318,7 @@ mod tests {
     }
 
     #[test]
-    fn elapsed_downtime_preserves_periodic_phase() {
+    fn elapsed_interval_preserves_periodic_phase() {
         let mut timer = Timer::new(true, None);
         set_timer(&mut timer, Mode::RateGenerator, 100, false);
 
@@ -1094,24 +1330,183 @@ mod tests {
     }
 
     #[test]
-    fn long_elapsed_downtime_fast_forwards_periodic_pit() {
+    fn long_elapsed_interval_fast_forwards_periodic_pit() {
         for mode in [Mode::RateGenerator, Mode::SquareWave] {
-            let mut elapsed = Timer::new(true, None);
-            let mut remainder = Timer::new(true, None);
-            set_timer(&mut elapsed, mode, 100, false);
-            set_timer(&mut remainder, mode, 100, false);
-            elapsed.evaluate(1);
-            remainder.evaluate(1);
+            for (count, bcd) in [
+                (100, false),
+                (1234, true),
+                (3, false),
+                (3, true),
+                (1001, false),
+                (1001, true),
+                (0, false),
+                (0, true),
+                (1, false),
+                (1, true),
+            ] {
+                let counter_range = if bcd { 10_000 } else { 0x1_0000 };
+                let period = if count == 0 {
+                    counter_range
+                } else if count == 1 && mode == Mode::SquareWave {
+                    counter_range + 1
+                } else {
+                    u64::from(count)
+                };
 
-            elapsed.evaluate(u64::MAX);
-            remainder.evaluate(u64::MAX % 100);
+                let mut elapsed = Timer::new(true, None);
+                let mut incremental = Timer::new(true, None);
+                set_timer(&mut elapsed, mode, count, bcd);
+                set_timer(&mut incremental, mode, count, bcd);
+                elapsed.evaluate(1);
+                incremental.evaluate(1);
 
-            assert_eq!(elapsed.state, remainder.state, "{mode:?}");
+                let phased_ticks = period * 2 + period / 3;
+                elapsed.evaluate(phased_ticks);
+                for _ in 0..phased_ticks {
+                    incremental.evaluate(1);
+                }
+                assert_eq!(
+                    elapsed.state, incremental.state,
+                    "{mode:?}, count={count}, bcd={bcd}"
+                );
+
+                let mut elapsed = Timer::new(true, None);
+                let mut remainder = Timer::new(true, None);
+                set_timer(&mut elapsed, mode, count, bcd);
+                set_timer(&mut remainder, mode, count, bcd);
+                elapsed.evaluate(1);
+                remainder.evaluate(1);
+
+                elapsed.evaluate(u64::MAX);
+                remainder.evaluate(u64::MAX % period);
+                assert_eq!(
+                    elapsed.state, remainder.state,
+                    "{mode:?}, count={count}, bcd={bcd}"
+                );
+            }
         }
     }
 
     #[test]
-    fn long_elapsed_downtime_coalesces_periodic_irq0_edges() {
+    fn periodic_fast_forward_matches_incremental_from_each_phase() {
+        for mode in [Mode::RateGenerator, Mode::SquareWave] {
+            for bcd in [false, true] {
+                for count in [2, 3, 100, 1001] {
+                    let period = u64::from(count);
+                    for phase in [0, 1, period / 2, period / 2 + 1, period - 1] {
+                        let mut initial = Timer::new(true, None);
+                        set_timer(&mut initial, mode, count, bcd);
+                        initial.evaluate(1);
+                        for _ in 0..phase {
+                            initial.evaluate(1);
+                        }
+
+                        for ticks in [
+                            period - 1,
+                            period,
+                            period + 1,
+                            period * 3 - 1,
+                            period * 3,
+                            period * 3 + 1,
+                        ] {
+                            let mut elapsed = Timer::new(true, None);
+                            let mut incremental = Timer::new(true, None);
+                            elapsed.state = initial.state;
+                            incremental.state = initial.state;
+
+                            elapsed.evaluate(ticks);
+                            for _ in 0..ticks {
+                                incremental.evaluate(1);
+                            }
+
+                            assert_eq!(
+                                elapsed.state, incremental.state,
+                                "{mode:?}, count={count}, bcd={bcd}, phase={phase}, ticks={ticks}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn count_one_rate_generator_does_not_emit_irq0_edges() {
+        for bcd in [false, true] {
+            let target = Arc::new(RecordingTarget::default());
+            let interrupt = LineInterrupt::new_with_target("pit", target.clone(), 0);
+            let mut timer = Timer::new(true, Some(interrupt));
+            set_timer(&mut timer, Mode::RateGenerator, 1, bcd);
+            timer.evaluate(1);
+            target.0.lock().clear();
+            let active_state = timer.state;
+
+            timer.evaluate(u64::MAX);
+
+            assert_eq!(timer.state, active_state, "bcd={bcd}");
+            assert!(target.0.lock().is_empty(), "bcd={bcd}");
+        }
+    }
+
+    #[test]
+    fn reprogrammed_periodic_count_loads_before_fast_forward() {
+        for mode in [Mode::RateGenerator, Mode::SquareWave] {
+            let mut elapsed = Timer::new(true, None);
+            let mut incremental = Timer::new(true, None);
+            set_low_byte_timer(&mut elapsed, mode, 100);
+            set_low_byte_timer(&mut incremental, mode, 100);
+            elapsed.evaluate(1);
+            incremental.evaluate(1);
+            elapsed.write(100);
+            incremental.write(100);
+
+            elapsed.evaluate(100);
+            for _ in 0..100 {
+                incremental.evaluate(1);
+            }
+
+            assert_eq!(elapsed.state, incremental.state, "{mode:?}");
+            assert!(!elapsed.state.null, "{mode:?}");
+        }
+
+        let target = Arc::new(RecordingTarget::default());
+        let interrupt = LineInterrupt::new_with_target("pit", target.clone(), 0);
+        let mut timer = Timer::new(true, Some(interrupt));
+        set_low_byte_timer(&mut timer, Mode::RateGenerator, 4);
+        timer.evaluate(4);
+        timer.write(1);
+        target.0.lock().clear();
+        assert!(timer.state.null);
+        assert!(!timer.state.out);
+
+        timer.evaluate(u64::MAX);
+
+        assert!(!timer.state.null);
+        assert!(timer.state.out);
+        assert_eq!(*target.0.lock(), [true]);
+    }
+
+    #[test]
+    fn low_gate_pauses_periodic_fast_forward() {
+        for mode in [Mode::RateGenerator, Mode::SquareWave] {
+            let target = Arc::new(RecordingTarget::default());
+            let interrupt = LineInterrupt::new_with_target("pit", target.clone(), 0);
+            let mut timer = Timer::new(true, Some(interrupt));
+            set_timer(&mut timer, mode, 100, false);
+            timer.evaluate(1);
+            timer.set_gate(false);
+            target.0.lock().clear();
+            let paused_state = timer.state;
+
+            timer.evaluate(u64::MAX);
+
+            assert_eq!(timer.state, paused_state, "{mode:?}");
+            assert!(target.0.lock().is_empty(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn long_elapsed_interval_coalesces_periodic_irq0_edges() {
         let target = Arc::new(RecordingTarget::default());
         let interrupt = LineInterrupt::new_with_target("pit", target.clone(), 0);
         let mut timer = Timer::new(true, Some(interrupt));
@@ -1176,5 +1571,259 @@ mod tests {
 
         device(true).restore(saved).unwrap();
         drop(keeper);
+    }
+
+    #[test]
+    fn reads_at_one_vm_time_see_one_count() {
+        let mut guest = GuestPit::new();
+        guest.program_counter0(Mode::RateGenerator, 0x50);
+
+        // By 2.5 us, two ticks have elapsed: the first loads the count, and
+        // the second, at 1676 ns, between two 100 ns steps of VM time,
+        // decrements it.
+        guest.set_time(25);
+        assert_eq!(guest.latched_count(), 0x4f);
+        assert_eq!(guest.latched_count(), 0x4f);
+    }
+
+    #[test]
+    fn restored_pit_counts_from_the_saved_tick() {
+        let mut guest = GuestPit::new();
+        guest.program_counter0(Mode::RateGenerator, 0x50);
+        guest.set_time(25);
+        assert_eq!(guest.latched_count(), 0x4f);
+
+        let saved = mesh::payload::encode(guest.pit.save().unwrap());
+        let mut restored = GuestPit::new();
+        restored.set_time(25);
+        restored
+            .pit
+            .restore(mesh::payload::decode(&saved).unwrap())
+            .unwrap();
+        assert_eq!(restored.latched_count(), 0x4f);
+
+        // A tick every 838 ns from VM time zero: the first loads the count,
+        // and each later one decrements it, reloading it after one.
+        for time in 26..=1000 {
+            guest.set_time(time);
+            restored.set_time(time);
+            let count = 0x50 - ((time * 100 / 838 - 1) % 0x50) as u16;
+            assert_eq!(restored.latched_count(), count, "restored PIT at {time}");
+            assert_eq!(guest.latched_count(), count, "saved PIT at {time}");
+        }
+    }
+
+    #[test]
+    fn restore_rejects_an_invalid_last_tick_time() {
+        let mut guest = GuestPit::new();
+        // Count two ticks, up to 1676 ns.
+        guest.set_time(25);
+        guest.read(PIT_PORT61_REGISTER);
+
+        // The last tick lies at `last` plus a fraction below 100 ns, and not
+        // after the current time.
+        for (last, last_frac_ns, valid) in [
+            (16, 99, true),
+            (16, 100, false),
+            (25, 0, true),
+            (25, 1, false),
+        ] {
+            let mut saved = guest.pit.save().unwrap();
+            saved.last = VmTime::from_100ns(last);
+            saved.last_frac_ns = last_frac_ns;
+            assert_eq!(
+                guest.pit.restore(saved).is_ok(),
+                valid,
+                "last {last}, last_frac_ns {last_frac_ns}"
+            );
+        }
+    }
+
+    #[test]
+    fn polling_does_not_speed_up_the_pit() {
+        let mut polled = GuestPit::new();
+        let mut idle = GuestPit::new();
+        polled.program_counter0(Mode::RateGenerator, 0xffff);
+        idle.program_counter0(Mode::RateGenerator, 0xffff);
+
+        // Evaluate the PIT every 900 ns for 90 ms, as an access to its ports
+        // or to port 0x61 does.
+        for step in 1..=100_000 {
+            polled.pit.evaluate(VmTime::from_100ns(step * 9));
+        }
+
+        // 90 ms is 107,398 ticks: the first loads the count, and the other
+        // 107,397 count it down 41,862 past one period of 65,535.
+        polled.set_time(900_000);
+        idle.set_time(900_000);
+        assert_eq!(idle.latched_count(), 23_673);
+        assert_eq!(polled.latched_count(), 23_673);
+    }
+
+    #[test]
+    fn reset_pit_counts_ticks_from_the_reset() {
+        let mut guest = GuestPit::new();
+        // Count two ticks, up to 1676 ns.
+        guest.set_time(25);
+        guest.read(PIT_PORT61_REGISTER);
+
+        guest.pool.run_until(guest.pit.reset());
+        guest.program_counter0(Mode::RateGenerator, 0x50);
+        // 1.7 us after the reset, two ticks have elapsed.
+        guest.set_time(42);
+        assert_eq!(guest.latched_count(), 0x4f);
+    }
+
+    #[test]
+    fn wakeup_raises_irq0_once_the_output_changes() {
+        let mut guest = GuestPit::new();
+        // Programming counter 0 at 2.5 us counts two ticks, up to 1676 ns. The
+        // third tick loads the count, and the 22nd, at 18,436 ns, between two
+        // 100 ns steps of VM time, ends it and raises the output.
+        guest.set_time(25);
+        guest.program_counter0(Mode::TerminalCount, 19);
+        for time in 26..=185 {
+            guest.set_time(time);
+            guest.poll();
+            assert_eq!(guest.irq0.is_high(0), time == 185, "IRQ 0 at {time}");
+        }
+    }
+
+    /// Returns the PIT's saved state, encoded, to compare whole PITs.
+    fn encoded_state(guest: &mut GuestPit) -> Vec<u8> {
+        mesh::payload::encode(guest.pit.save().unwrap())
+    }
+
+    /// Reads the counter's port, writes 1 to it, and reads it again, and
+    /// returns the bytes read.
+    fn access_counter(guest: &mut GuestPit, counter: u16) -> [u8; 2] {
+        let port = PIT_TIMER_RANGE_START + counter;
+        let first = guest.read(port);
+        guest.write(port, 1);
+        [first, guest.read(port)]
+    }
+
+    /// RW = 0 in an 8254 control word is the counter latch command, which
+    /// latches a counter's count without programming the counter, so no
+    /// counter holds a control word with RW = 0, and `Timer::read` and
+    /// `Timer::write` handle only RW = 1, 2, and 3. Restoring a saved state in
+    /// which a counter's control word has RW = 0, whatever its other bits,
+    /// fails as invalid saved state before it changes the PIT, which then
+    /// reads and writes the counter as a PIT that never restored does.
+    #[test]
+    fn restore_rejects_rw0_control_word_without_changing_state() {
+        // The cases reset and reuse three PITs rather than create PITs for
+        // each: a dropped `GuestPit` leaves some of its files open on Linux,
+        // where PITs for every case would exhaust a process's default limit of
+        // 1024 open files.
+        //
+        // A fresh PIT, at VM time 0, whose saved state each case changes.
+        let mut fresh = GuestPit::new();
+        // Two PITs at 0.1 s, which each case resets and, when `programmed`,
+        // programs so that each of their counters holds state other than a
+        // fresh PIT's, so that installing any part of the saved state shows.
+        let mut guest = GuestPit::new();
+        let mut unrestored = GuestPit::new();
+        guest.set_time(1_000_000);
+        unrestored.set_time(1_000_000);
+        let prepare = |guest: &mut GuestPit, programmed: bool| {
+            guest.pool.run_until(guest.pit.reset());
+            if programmed {
+                for (port, data) in [
+                    // Counter 0: LSB then MSB, mode 2, binary.
+                    (PIT_CONTROL_REGISTER, 0x34),
+                    (PIT_TIMER_RANGE_START, 0x34),
+                    (PIT_TIMER_RANGE_START, 0x12),
+                    // Counter 1: LSB only, mode 3, BCD.
+                    (PIT_CONTROL_REGISTER, 0x57),
+                    (PIT_TIMER_RANGE_START + 1, 0x50),
+                    // Counter 2: gate high, then MSB only, mode 1, binary.
+                    (PIT_PORT61_REGISTER, 0x01),
+                    (PIT_CONTROL_REGISTER, 0xa2),
+                    (PIT_TIMER_RANGE_START + 2, 0x20),
+                ] {
+                    guest.write(port, data);
+                }
+            }
+        };
+
+        for programmed in [false, true] {
+            for counter in 0..3 {
+                for control in (0..=u8::MAX).filter(|control| control & 0x30 == 0) {
+                    let case = format!(
+                        "programmed {programmed}, counter {counter}, control word {control:#04x}"
+                    );
+                    // The fresh PIT's saved state, in which the counter's
+                    // control word has RW = 0, with a fraction of its last tick
+                    // that the reset PITs lack, so that installing it shows too.
+                    let mut saved = fresh.pit.save().unwrap();
+                    saved.timers[usize::from(counter)].control = control;
+                    saved.last_frac_ns = 50;
+
+                    prepare(&mut guest, programmed);
+                    prepare(&mut unrestored, programmed);
+                    let result = guest.pit.restore(saved);
+                    assert!(
+                        matches!(result, Err(RestoreError::InvalidSavedState(_))),
+                        "{case}: {result:?}"
+                    );
+
+                    assert_eq!(
+                        encoded_state(&mut guest),
+                        encoded_state(&mut unrestored),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        access_counter(&mut guest, counter),
+                        access_counter(&mut unrestored, counter),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        encoded_state(&mut guest),
+                        encoded_state(&mut unrestored),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every control word that a counter holds once programmed, with RW = 1,
+    /// 2, or 3, any mode, including 6 and 7, which the 8254 takes as modes 2
+    /// and 3, and either count format, survives a save and restore, after
+    /// which the restored PIT reads and writes the counter as the saved one
+    /// does.
+    #[test]
+    fn restore_accepts_every_programmable_control_word() {
+        // Each case resets and reuses the two PITs, as the test above explains,
+        // which leaves them as fresh PITs.
+        let mut saved = GuestPit::new();
+        let mut restored = GuestPit::new();
+        for counter in 0..3u8 {
+            for rw in 1..=3u8 {
+                for mode in 0..8u8 {
+                    for bcd in 0..2u8 {
+                        let control = (counter << 6) | (rw << 4) | (mode << 1) | bcd;
+                        saved.pool.run_until(saved.pit.reset());
+                        restored.pool.run_until(restored.pit.reset());
+                        saved.write(PIT_CONTROL_REGISTER, control);
+
+                        if let Err(err) = restored.pit.restore(saved.pit.save().unwrap()) {
+                            panic!("control word {control:#04x}: {err:?}");
+                        }
+                        assert_eq!(
+                            encoded_state(&mut restored),
+                            encoded_state(&mut saved),
+                            "control word {control:#04x}"
+                        );
+                        assert_eq!(
+                            access_counter(&mut restored, counter.into()),
+                            access_counter(&mut saved, counter.into()),
+                            "control word {control:#04x}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

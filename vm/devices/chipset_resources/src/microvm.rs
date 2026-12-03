@@ -27,8 +27,6 @@ pub struct MicrovmSnapshotBoundaryRequest {
     pub release_write: mesh::OneshotSender<()>,
     /// Completes after the deferred PMIO write has completed.
     pub write_completed: mesh::OneshotReceiver<()>,
-    /// Maximum time allowed to gate host input before stopping vCPUs.
-    pub input_gate_timeout: std::time::Duration,
     /// Completed only after the final transaction outcome is known.
     pub transaction_complete: mesh::rpc::Rpc<(), ()>,
 }
@@ -44,30 +42,30 @@ pub enum MicrovmPortbDrain {
     Close,
 }
 
-/// The microVM bidirectional portb console at ports `0xe9` and `0xea`, with
-/// the NVX time ABI time-sample window at `0xeb`.
+/// The microVM portb byte channel at ports `0xe9` and `0xea`, with the NVX
+/// time ABI time-sample window at `0xeb`. It takes no host input.
 #[derive(MeshPayload)]
 pub struct MicrovmPortbHandle {
-    /// Host serial endpoint used for raw input and output.
+    /// Host serial endpoint of the raw guest output, which portb never reads.
     pub io: Resource<SerialBackendHandle>,
     /// Fresh generation ID for this microVM instance.
     pub generation_id: [u8; 16],
     /// Requests to deliver accepted output before a snapshot capture or before
     /// terminating the VM process.
     pub output_drain: Option<mesh::Receiver<mesh::rpc::FailableRpc<MicrovmPortbDrain, ()>>>,
-    /// NVX time ABI v1 configuration: restore packet version 4 and the time
-    /// samples at port `0xeb`.
+    /// NVX time ABI configuration: the restore packet and the time samples
+    /// at port `0xeb`, whose host fields the platform's
+    /// [`TimeSampleSourceKind`](crate::microvm_time::TimeSampleSourceKind)
+    /// provides.
     pub time_abi: MicrovmPortbTimeAbi,
 }
 
-/// NVX time ABI v1 configuration of the portb device.
+/// NVX time ABI configuration of the portb device.
 #[derive(MeshPayload)]
 pub struct MicrovmPortbTimeAbi {
     /// The generation counter of this VM process.
     pub generation: u32,
-    /// Test hook: milliseconds added to every host UTC reading.
-    pub utc_offset_ms: i64,
-    /// Test hook: microseconds of delay before latching a UTC reading.
+    /// Test hook: microseconds of delay before latching a time sample.
     pub sample_delay_us: u32,
     /// Whether a test hook is active.
     pub test_hooks: bool,
@@ -75,7 +73,7 @@ pub struct MicrovmPortbTimeAbi {
     pub restore: Option<MicrovmRestorePacketSource>,
 }
 
-/// The parts of a restore packet version 4.
+/// The parts of a restore packet.
 #[derive(MeshPayload)]
 pub struct MicrovmRestorePacketSource {
     /// The fields the controller knows before the worker starts.
@@ -104,8 +102,6 @@ impl ResourceId<ChipsetDeviceHandleKind> for MicrovmShutdownHandle {
 pub struct MicrovmSnapshotRequestHandle {
     /// Optional worker-local boundary coordination target.
     pub notify: Option<mesh::Sender<MicrovmSnapshotBoundaryRequest>>,
-    /// Maximum time allowed to gate host input before stopping vCPUs.
-    pub input_gate_timeout: std::time::Duration,
 }
 
 impl ResourceId<ChipsetDeviceHandleKind> for MicrovmSnapshotRequestHandle {

@@ -4,6 +4,8 @@
 //! Virtual processor state management.
 
 mod boundary;
+#[cfg(guest_arch = "x86_64")]
+mod init_sipi;
 mod prefix;
 #[cfg(guest_arch = "x86_64")]
 mod time_abi;
@@ -86,6 +88,11 @@ trait ControlVp: ProtobufSaveRestore {
     /// Checks the stopped vCPU's LAPIC timer for the time ABI.
     #[cfg(guest_arch = "x86_64")]
     fn check_one_shot_timer(&mut self) -> anyhow::Result<()>;
+
+    /// Checks that the stopped vCPU has no INIT or SIPI that it has not
+    /// accepted yet.
+    #[cfg(guest_arch = "x86_64")]
+    fn check_no_pending_init_sipi(&mut self) -> anyhow::Result<()>;
 
     /// Advances the stopped vCPU's one-shot LAPIC timer for the time ABI.
     #[cfg(guest_arch = "x86_64")]
@@ -194,6 +201,11 @@ where
     }
 
     #[cfg(guest_arch = "x86_64")]
+    fn check_no_pending_init_sipi(&mut self) -> anyhow::Result<()> {
+        init_sipi::check_no_pending_init_sipi(self.vp)
+    }
+
+    #[cfg(guest_arch = "x86_64")]
     fn advance_lapic_timer(&mut self, advance: time_abi::LapicAdvance) -> anyhow::Result<()> {
         advance.apply(self.vp)
     }
@@ -259,13 +271,14 @@ where
 
         // Set MTRRs and PAT on all VPs.
         #[cfg(guest_arch = "x86_64")]
-        access
-            .set_mtrrs(mtrrs)
-            .map_err(|err| RegisterSetError("mtrrs", err.into()))?;
-        #[cfg(guest_arch = "x86_64")]
-        access
-            .set_pat(pat)
-            .map_err(|err| RegisterSetError("pat", err.into()))?;
+        {
+            access
+                .set_mtrrs(mtrrs)
+                .map_err(|err| RegisterSetError("mtrrs", err.into()))?;
+            access
+                .set_pat(pat)
+                .map_err(|err| RegisterSetError("pat", err.into()))?;
+        }
 
         Ok(())
     }
@@ -275,34 +288,34 @@ where
         self
     }
 
-    #[cfg(all(guest_arch = "x86_64", feature = "dump"))]
+    #[cfg(feature = "dump")]
     fn get_dump_vp_state(&mut self, vtl: Vtl) -> anyhow::Result<hyperv_dump::VpState> {
         let mut access = self.vp.access_state(vtl);
         let registers = access.registers().context("failed to get registers")?;
-        let debug_registers = access
-            .debug_regs()
-            .context("failed to get debug registers")?;
-        let xsave = access.xsave().context("failed to get xsave state")?;
-        let xcr0 = access.xcr().context("failed to get xcr0")?;
-        Ok(hyperv_dump::VpState::X64(hyperv_dump::X64VpState {
-            registers,
-            debug_registers,
-            xsave,
-            xcr0,
-        }))
-    }
-
-    #[cfg(all(guest_arch = "aarch64", feature = "dump"))]
-    fn get_dump_vp_state(&mut self, vtl: Vtl) -> anyhow::Result<hyperv_dump::VpState> {
-        let mut access = self.vp.access_state(vtl);
-        let registers = access.registers().context("failed to get registers")?;
-        let system_registers = access
-            .system_registers()
-            .context("failed to get system registers")?;
-        Ok(hyperv_dump::VpState::Aarch64(hyperv_dump::Aarch64VpState {
-            registers,
-            system_registers: Some(system_registers),
-        }))
+        cfg_select! {
+            guest_arch = "x86_64" => {{
+                let debug_registers = access
+                    .debug_regs()
+                    .context("failed to get debug registers")?;
+                let xsave = access.xsave().context("failed to get xsave state")?;
+                let xcr0 = access.xcr().context("failed to get xcr0")?;
+                Ok(hyperv_dump::VpState::X64(hyperv_dump::X64VpState {
+                    registers,
+                    debug_registers,
+                    xsave,
+                    xcr0,
+                }))
+            }}
+            guest_arch = "aarch64" => {{
+                let system_registers = access
+                    .system_registers()
+                    .context("failed to get system registers")?;
+                Ok(hyperv_dump::VpState::Aarch64(hyperv_dump::Aarch64VpState {
+                    registers,
+                    system_registers: Some(system_registers),
+                }))
+            }}
+        }
     }
 }
 
@@ -946,7 +959,7 @@ impl VpSet {
                     .call(|x| VpEvent::State(StateEvent::Save(x)), ())
                     .await
                     .map_err(|err| SaveError::Other(RunnerGoneError(err).into()))
-                    .and_then(|x| x)
+                    .flatten()
                     .map_err(|err| SaveError::ChildError(format!("vp{index}"), Box::new(err)))?;
                 Ok((VpIndex::new(index as u32), data))
             })
@@ -972,7 +985,7 @@ impl VpSet {
                         .call(|x| VpEvent::State(StateEvent::Restore(x)), data)
                         .await
                         .map_err(|err| RestoreError::Other(RunnerGoneError(err).into()))
-                        .and_then(|x| x)
+                        .flatten()
                         .map_err(|err| {
                             RestoreError::ChildError(
                                 format!("vp{}", vp_index.index()),
@@ -1036,30 +1049,6 @@ impl VpSet {
             .await?;
 
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use test_with_tracing::test;
-
-    #[test]
-    fn restores_halt_latch_only_on_a_stopped_clear_destination() {
-        let (halt, _recv) = Halt::new();
-        let halt = Arc::new(halt);
-        let mut vps = VpSet::new([None, None, None], halt.clone(), 0);
-
-        vps.restore_halt(true).unwrap();
-        assert!(halt.is_halted());
-        assert!(vps.restore_halt(false).is_err());
-
-        halt.clear_halt();
-        vps.restore_halt(false).unwrap();
-        assert!(!halt.is_halted());
-
-        vps.started = true;
-        assert!(vps.restore_halt(true).is_err());
     }
 }
 
@@ -1198,6 +1187,8 @@ enum StateEvent {
     Scrub(mesh::rpc::FailableRpc<Vtl, ()>),
     #[cfg(guest_arch = "x86_64")]
     CheckTimers(mesh::rpc::FailableRpc<(), ()>),
+    #[cfg(guest_arch = "x86_64")]
+    CheckInitSipi(mesh::rpc::FailableRpc<(), ()>),
     #[cfg(guest_arch = "x86_64")]
     AdvanceLapic(mesh::rpc::FailableRpc<time_abi::LapicAdvance, ()>),
     #[cfg(feature = "dump")]
@@ -1400,7 +1391,8 @@ impl VpRunner {
                                 }
                                 Ok(StopReason::Cancel) => {
                                     tracing::debug!("run cancelled internally");
-                                    cancelled_by_user = Some(false);
+                                    // An internal cancellation must not override an explicit request.
+                                    cancelled_by_user.get_or_insert(false);
                                 }
                                 Err(halt_reason) => {
                                     tracing::debug!("VP halted");
@@ -1449,6 +1441,10 @@ impl RunnerInner {
             #[cfg(guest_arch = "x86_64")]
             StateEvent::CheckTimers(rpc) => {
                 rpc.handle_failable_sync(|()| vp.check_one_shot_timer())
+            }
+            #[cfg(guest_arch = "x86_64")]
+            StateEvent::CheckInitSipi(rpc) => {
+                rpc.handle_failable_sync(|()| vp.check_no_pending_init_sipi())
             }
             #[cfg(guest_arch = "x86_64")]
             StateEvent::AdvanceLapic(rpc) => {
@@ -1732,4 +1728,239 @@ pub fn block_on_vp<F: Future>(partition: Arc<dyn RequestYield>, vp: VpIndex, fut
         let mut cx = Context::from_waker(&waker);
         fut.poll_unpin(&mut cx)
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    struct TestVp {
+        completed: mesh::OneshotReceiver<()>,
+    }
+
+    impl ProtobufSaveRestore for TestVp {
+        fn save(&mut self) -> Result<SavedStateBlob, SaveError> {
+            unreachable!("unexpected state save")
+        }
+
+        fn restore(&mut self, _: SavedStateBlob) -> Result<(), RestoreError> {
+            unreachable!("unexpected state restore")
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl ControlVp for TestVp {
+        async fn run_vp(
+            &mut self,
+            _: &[Option<GuestMemory>; NUM_VTLS],
+            mut stop: StopVp<'_>,
+        ) -> Result<StopReason, HaltReason> {
+            match stop.until_stop(&mut self.completed).await {
+                Ok(completed) => {
+                    completed.unwrap();
+                    Ok(StopReason::Cancel)
+                }
+                Err(stopped) => Ok(StopReason::OnRequest(stopped)),
+            }
+        }
+
+        fn inspect_vp(&mut self, _: &[Option<GuestMemory>; NUM_VTLS], _: inspect::Request<'_>) {
+            unreachable!("unexpected VP inspection")
+        }
+
+        fn set_initial_regs(
+            &mut self,
+            _: Vtl,
+            _: &InitialRegs,
+            _: RegistersToSet,
+        ) -> Result<(), RegisterSetError> {
+            unreachable!("unexpected register initialization")
+        }
+
+        fn reset(&mut self) -> anyhow::Result<()> {
+            unreachable!("unexpected VP reset")
+        }
+
+        fn scrub(&mut self, _: Vtl) -> anyhow::Result<()> {
+            unreachable!("unexpected VP scrub")
+        }
+
+        #[cfg(guest_arch = "x86_64")]
+        fn check_one_shot_timer(&mut self) -> anyhow::Result<()> {
+            unreachable!("unexpected LAPIC timer check")
+        }
+
+        #[cfg(guest_arch = "x86_64")]
+        fn check_no_pending_init_sipi(&mut self) -> anyhow::Result<()> {
+            unreachable!("unexpected INIT and SIPI check")
+        }
+
+        #[cfg(guest_arch = "x86_64")]
+        fn advance_lapic_timer(&mut self, _: time_abi::LapicAdvance) -> anyhow::Result<()> {
+            unreachable!("unexpected LAPIC timer advance")
+        }
+
+        #[cfg(feature = "gdb")]
+        fn debug(&mut self) -> &mut dyn DebugVp {
+            unreachable!("unexpected VP debugging")
+        }
+
+        #[cfg(feature = "dump")]
+        fn get_dump_vp_state(&mut self, _: Vtl) -> anyhow::Result<hyperv_dump::VpState> {
+            unreachable!("unexpected VP dump")
+        }
+    }
+
+    fn run_cancellation(internal: bool, external: bool) -> RunCancelled {
+        let (control_send, recv) = mesh::channel();
+        let (done_send, _done_recv) = mesh::oneshot();
+        let (cancel_send, cancel_recv) = mesh::channel();
+        let (halt, _halt_recv) = Halt::new();
+        let mut runner = VpRunner {
+            recv,
+            _done: done_send,
+            cancel_send,
+            cancel_recv,
+            inner: RunnerInner {
+                vp: VpIndex::new(0),
+                inner: Arc::new(Inner {
+                    halt: Arc::new(halt),
+                    vtl_guest_memory: [None, None, None],
+                }),
+                state: VpState::Stopped,
+            },
+        };
+        control_send.send(VpEvent::Start);
+        let mut canceller = runner.canceller();
+        let (completed_send, completed) = mesh::oneshot();
+        let mut vp = TestVp { completed };
+        let mut run = pin!(runner.run_inner(&mut vp));
+        assert!(run.as_mut().now_or_never().is_none());
+
+        if internal {
+            completed_send.send(());
+        }
+        if external {
+            canceller.cancel();
+        }
+        run.now_or_never().unwrap().unwrap_err()
+    }
+
+    #[test]
+    fn explicit_cancellation_wins_over_internal_cancellation() {
+        assert!(run_cancellation(true, true).is_user_cancelled());
+    }
+
+    #[test]
+    fn internal_cancellation_without_explicit_request() {
+        assert!(!run_cancellation(true, false).is_user_cancelled());
+    }
+
+    #[test]
+    fn explicit_cancellation_stops_pending_run() {
+        assert!(run_cancellation(false, true).is_user_cancelled());
+    }
+
+    #[test]
+    fn restores_halt_latch_only_on_a_stopped_clear_destination() {
+        let (halt, _recv) = Halt::new();
+        let halt = Arc::new(halt);
+        let mut vps = VpSet::new([None, None, None], halt.clone(), 0);
+
+        vps.restore_halt(true).unwrap();
+        assert!(halt.is_halted());
+        assert!(vps.restore_halt(false).is_err());
+
+        halt.clear_halt();
+        vps.restore_halt(false).unwrap();
+        assert!(!halt.is_halted());
+
+        vps.started = true;
+        assert!(vps.restore_halt(true).is_err());
+    }
+
+    /// A VP set of `count` VPs, with the runners whose receivers get the VPs'
+    /// events.
+    #[cfg(guest_arch = "x86_64")]
+    fn vp_set(count: u32) -> (VpSet, Vec<VpRunner>) {
+        let (halt, _halt_recv) = Halt::new();
+        let mut vps = VpSet::new([None, None, None], Arc::new(halt), count as usize);
+        let runners = (0..count)
+            .map(|index| {
+                vps.add(TargetVpInfo {
+                    base: vm_topology::processor::VpInfo {
+                        vp_index: VpIndex::new(index),
+                        vnode: 0,
+                    },
+                    apic_id: index,
+                })
+            })
+            .collect();
+        (vps, runners)
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn init_sipi_check_fails_while_the_vps_run_without_asking_them() {
+        let (mut vps, mut runners) = vp_set(2);
+        vps.start();
+        assert!(
+            vps.check_no_pending_init_sipi()
+                .now_or_never()
+                .unwrap()
+                .is_err()
+        );
+        assert!(vps.started);
+        for runner in &mut runners {
+            assert!(matches!(runner.recv.try_recv(), Ok(VpEvent::Start)));
+            assert!(runner.recv.try_recv().is_err());
+        }
+    }
+
+    /// The INIT and SIPI check asks every VP, and fails when one VP refuses,
+    /// naming that VP.
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn init_sipi_check_asks_every_vp_and_names_the_one_that_refuses() {
+        for refusing in [None, Some(0), Some(2)] {
+            let (mut vps, mut runners) = vp_set(3);
+            let mut check = Box::pin(vps.check_no_pending_init_sipi());
+            assert!(check.as_mut().now_or_never().is_none());
+            for (index, runner) in runners.iter_mut().enumerate() {
+                let Ok(VpEvent::State(StateEvent::CheckInitSipi(rpc))) = runner.recv.try_recv()
+                else {
+                    panic!("vp{index} was not asked to check for an INIT or a SIPI");
+                };
+                rpc.complete(if refusing == Some(index) {
+                    Err(mesh::error::RemoteError::new(anyhow::anyhow!("pending")))
+                } else {
+                    Ok(())
+                });
+            }
+            let result = check.as_mut().now_or_never().unwrap();
+            drop(check);
+            match refusing {
+                None => result.unwrap(),
+                Some(index) => assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!("vp{index} pending INIT or SIPI")
+                ),
+            }
+            assert!(!vps.started);
+        }
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn init_sipi_check_fails_when_a_runner_is_gone() {
+        let (mut vps, runners) = vp_set(2);
+        drop(runners);
+        assert!(
+            vps.check_no_pending_init_sipi()
+                .now_or_never()
+                .unwrap()
+                .is_err()
+        );
+    }
 }

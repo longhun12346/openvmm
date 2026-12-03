@@ -44,6 +44,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+pal_async.workspace = true
 test_with_tracing.workspace = true
 
 [build-dependencies]

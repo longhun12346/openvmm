@@ -467,7 +467,7 @@ async fn gateway_tcp_reaches_host_ipv6_loopback(driver: DefaultDriver) {
 /// loopback, whose answers come from the gateway (#560).
 #[pal_async::async_test]
 async fn gateway_udp_replies_come_from_the_ipv6_gateway(driver: DefaultDriver) {
-    match std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)) {
+    match UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)) {
         Ok(_) => {}
         Err(err)
             if matches!(

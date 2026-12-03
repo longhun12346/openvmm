@@ -3,8 +3,6 @@
 
 //! Windows security API wrappers.
 
-pub mod user_sid;
-
 use std::ffi::c_void;
 use std::fmt::Debug;
 use std::io::ErrorKind;
@@ -13,6 +11,7 @@ use std::ops::Deref;
 use std::os::windows::prelude::*;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::ptr::null;
 use std::ptr::null_mut;
 use std::str::FromStr;
 use widestring::U16CStr;
@@ -28,15 +27,27 @@ use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptor
 use windows_sys::Win32::Security::Authorization::SDDL_REVISION_1;
 use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::DeriveCapabilitySidsFromName;
+use windows_sys::Win32::Security::DuplicateTokenEx;
 use windows_sys::Win32::Security::GROUP_SECURITY_INFORMATION;
+use windows_sys::Win32::Security::GetLengthSid;
+use windows_sys::Win32::Security::GetTokenInformation;
+use windows_sys::Win32::Security::ImpersonateSelf;
 use windows_sys::Win32::Security::LABEL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
 use windows_sys::Win32::Security::PSID;
+use windows_sys::Win32::Security::RevertToSelf;
 use windows_sys::Win32::Security::SACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
 use windows_sys::Win32::Security::SID_AND_ATTRIBUTES;
+use windows_sys::Win32::Security::SecurityImpersonation;
+use windows_sys::Win32::Security::TOKEN_DUPLICATE;
+use windows_sys::Win32::Security::TOKEN_IMPERSONATE;
+use windows_sys::Win32::Security::TOKEN_QUERY;
+use windows_sys::Win32::Security::TOKEN_USER;
+use windows_sys::Win32::Security::TokenImpersonation;
+use windows_sys::Win32::Security::TokenUser;
 use windows_sys::Win32::Storage::FileSystem::CREATE_NEW;
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::Storage::FileSystem::CreateFileW;
@@ -45,8 +56,68 @@ use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::System::SystemServices::SE_GROUP_ENABLED;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::OpenProcess;
+use windows_sys::Win32::System::Threading::OpenProcessToken;
+use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+use windows_sys::Win32::System::Threading::SetThreadToken;
 
 const MAX_SUBAUTHORITY_COUNT: usize = 15;
+
+/// Reverts the current thread to its process security context when dropped.
+///
+/// The guard is thread-bound and must remain within a synchronous scope. It
+/// does not restore a previous impersonation token, so impersonation scopes
+/// must not be nested.
+///
+/// # Panics
+///
+/// Panics if reverting impersonation fails, since continuing under the wrong
+/// security context is unsafe.
+#[must_use = "dropping the guard immediately reverts impersonation"]
+pub struct RevertToSelfGuard {
+    _not_send: PhantomData<*const ()>,
+}
+
+impl RevertToSelfGuard {
+    /// Impersonates `token` on the current thread until the guard is dropped.
+    pub fn impersonate(token: impl AsHandle) -> std::io::Result<Self> {
+        // SAFETY: A null thread selects the current thread, and the borrowed
+        // token handle remains valid for the duration of the call.
+        if unsafe { SetThreadToken(null_mut(), token.as_handle().as_raw_handle()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            _not_send: PhantomData,
+        })
+    }
+
+    /// Impersonates a private copy of the process token on the current thread.
+    ///
+    /// This allows adjusting thread-local privileges without changing the
+    /// process token.
+    pub fn impersonate_self() -> std::io::Result<Self> {
+        // SAFETY: Calling Win32 API as documented.
+        if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            _not_send: PhantomData,
+        })
+    }
+}
+
+impl Drop for RevertToSelfGuard {
+    fn drop(&mut self) {
+        // SAFETY: Calling Win32 API as documented.
+        if unsafe { RevertToSelf() } == 0 {
+            panic!(
+                "failed to revert thread impersonation: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
 
 /// A Windows SID.
 #[derive(Clone, Copy)]
@@ -356,6 +427,44 @@ impl<'a> SidAndAttributes<'a> {
     }
 }
 
+/// Opens the current process's primary token with `access` (a combination of
+/// `TOKEN_*` access rights).
+pub fn open_process_token(access: u32) -> std::io::Result<OwnedHandle> {
+    let mut token = null_mut();
+    // SAFETY: The output pointer is valid, and a successful call returns a new
+    // handle owned by this process.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), access, &mut token) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(token))
+    }
+}
+
+/// Creates an impersonation token, owned by this process, from `token`, with
+/// `TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_DUPLICATE` access.
+///
+/// Fails if `token` is not an access token or lacks `TOKEN_DUPLICATE` access.
+pub fn duplicate_impersonation_token(token: BorrowedHandle<'_>) -> std::io::Result<OwnedHandle> {
+    let mut duplicate = null_mut();
+    // SAFETY: DuplicateTokenEx does not take ownership of `token`. On success,
+    // `duplicate` is a new handle owned by this process.
+    unsafe {
+        if DuplicateTokenEx(
+            token.as_raw_handle(),
+            TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_DUPLICATE,
+            null(),
+            SecurityImpersonation,
+            TokenImpersonation,
+            &mut duplicate,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(duplicate))
+    }
+}
+
 /// Creates an app container token for `sid` with `capabilities`.
 pub fn create_app_container_token<'a, I, T>(
     sid: &Sid,
@@ -389,13 +498,23 @@ where
     }
 }
 
+/// Encodes `path` for the Win32 creation functions, in the form that
+/// [`extended_length_path`](super::fs::extended_length_path) returns, which
+/// they take whatever its length.
+fn secure_create_path(path: &Path) -> std::io::Result<U16CString> {
+    let path = super::fs::extended_length_path(path)?;
+    U16CString::from_os_str(path.as_os_str())
+        .map_err(|error| std::io::Error::new(ErrorKind::InvalidInput, error))
+}
+
 /// Creates a directory with `security_descriptor` applied atomically.
+///
+/// `path` may exceed the legacy Win32 `MAX_PATH` limit.
 pub fn create_directory_with_security(
     path: &Path,
     security_descriptor: &SecurityDescriptor,
 ) -> std::io::Result<()> {
-    let path = U16CString::from_os_str(path.as_os_str())
-        .map_err(|error| std::io::Error::new(ErrorKind::InvalidInput, error))?;
+    let path = secure_create_path(path)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: security_descriptor.as_ptr(),
@@ -410,12 +529,13 @@ pub fn create_directory_with_security(
 }
 
 /// Exclusively creates a regular file with `security_descriptor` applied atomically.
+///
+/// `path` may exceed the legacy Win32 `MAX_PATH` limit.
 pub fn create_file_with_security(
     path: &Path,
     security_descriptor: &SecurityDescriptor,
 ) -> std::io::Result<std::fs::File> {
-    let path = U16CString::from_os_str(path.as_os_str())
-        .map_err(|error| std::io::Error::new(ErrorKind::InvalidInput, error))?;
+    let path = secure_create_path(path)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: security_descriptor.as_ptr(),
@@ -441,6 +561,99 @@ pub fn create_file_with_security(
     Ok(unsafe { std::fs::File::from_raw_handle(handle) })
 }
 
+impl MaximumSid {
+    /// Returns the binary SID length encoded by this value.
+    pub fn byte_len(&self) -> usize {
+        8 + usize::from(self.sub_authority_count) * size_of::<u32>()
+    }
+
+    /// Returns a zero-padded fixed representation and its meaningful length.
+    pub fn to_fixed_bytes(self) -> ([u8; 68], u8) {
+        let length = self.byte_len();
+        assert!(length <= 68);
+        let mut bytes = [0; 68];
+        // SAFETY: `MaximumSid` is a 68-byte repr(C) value and `length` was
+        // derived from its validated subauthority count.
+        unsafe {
+            bytes[..length].copy_from_slice(std::slice::from_raw_parts(
+                std::ptr::from_ref(&self).cast::<u8>(),
+                length,
+            ));
+        }
+        (bytes, length as u8)
+    }
+}
+
+fn process_user_sid_from_handle(process: HANDLE) -> std::io::Result<MaximumSid> {
+    // SAFETY: the process handle is valid for TOKEN_QUERY and all output
+    // buffers remain live for the documented calls.
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+
+        let mut required = 0;
+        let _ = GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            null_mut(),
+            0,
+            &mut required,
+        );
+        if required < size_of::<TOKEN_USER>() as u32 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // TOKEN_USER contains a pointer, so its backing storage must have
+        // pointer alignment before it is dereferenced below.
+        let mut buffer = vec![0usize; (required as usize).div_ceil(size_of::<usize>())];
+        if GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            required,
+            &mut required,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let token_user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        let length = GetLengthSid(token_user.User.Sid) as usize;
+        if !(8..=size_of::<MaximumSid>()).contains(&length) {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "process token contains an invalid user SID",
+            ));
+        }
+        let mut sid = MaximumSid::new([0; 6], [0; MAX_SUBAUTHORITY_COUNT]);
+        std::ptr::copy_nonoverlapping(
+            token_user.User.Sid.cast::<u8>(),
+            std::ptr::from_mut(&mut sid).cast::<u8>(),
+            length,
+        );
+        Ok(sid)
+    }
+}
+
+/// Returns the current process user SID.
+pub fn current_process_user_sid() -> std::io::Result<MaximumSid> {
+    process_user_sid_from_handle(unsafe { GetCurrentProcess() })
+}
+
+/// Returns the user SID for a local process.
+pub fn process_user_sid(process_id: u32) -> std::io::Result<MaximumSid> {
+    // SAFETY: OpenProcess is called with a query-only access mask and a
+    // concrete process identifier supplied by the named-pipe subsystem.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
+    if process.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the successful OpenProcess result is uniquely owned here.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    process_user_sid_from_handle(process.as_raw_handle())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,15 +664,61 @@ mod tests {
     use std::io::Read;
     use std::io::Seek;
     use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::ffi::OsStringExt;
+    use std::path::Component;
     use std::path::PathBuf;
+    use std::path::Prefix;
     use test_with_tracing::test;
     use widestring::U16CStr;
+    use windows_sys::Win32::Foundation::ERROR_NO_TOKEN;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
     use windows_sys::Win32::Security::Authorization::SDDL_REVISION_1;
     use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
     use windows_sys::Win32::Security::GetFileSecurityW;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::Threading::OpenThreadToken;
+
+    fn thread_token() -> io::Result<OwnedHandle> {
+        let mut token = null_mut();
+        // SAFETY: The output pointer is valid, and a successful call returns a
+        // new handle owned by this process.
+        unsafe {
+            if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(OwnedHandle::from_raw_handle(token))
+        }
+    }
+
+    #[test]
+    fn impersonate_self_reverts_on_success_and_error() {
+        for fail in [false, true] {
+            assert_eq!(
+                thread_token().unwrap_err().raw_os_error(),
+                Some(ERROR_NO_TOKEN as i32)
+            );
+            let result = (|| -> io::Result<()> {
+                let _guard = RevertToSelfGuard::impersonate_self().unwrap();
+                thread_token().unwrap();
+                if fail {
+                    return Err(io::Error::from(ErrorKind::PermissionDenied));
+                }
+                Ok(())
+            })();
+            if fail {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(
+                thread_token().unwrap_err().raw_os_error(),
+                Some(ERROR_NO_TOKEN as i32)
+            );
+        }
+    }
 
     struct TestDirectory(PathBuf);
 
@@ -495,9 +754,12 @@ mod tests {
         "D:P(A;;FA;;;WD)".parse().unwrap()
     }
 
+    fn utf16_len(path: &Path) -> usize {
+        path.as_os_str().encode_wide().count()
+    }
+
     fn dacl_sddl(path: &Path) -> io::Result<String> {
-        let path = U16CString::from_os_str(path.as_os_str())
-            .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
+        let path = secure_create_path(path)?;
         let mut required = 0;
         unsafe {
             GetFileSecurityW(
@@ -588,6 +850,153 @@ mod tests {
     }
 
     #[test]
+    fn secure_create_path_encodes_long_paths() {
+        fn encode(path: &str) -> String {
+            String::from_utf16(secure_create_path(Path::new(path)).unwrap().as_slice()).unwrap()
+        }
+        let name = |length| "a".repeat(length);
+
+        // Disk paths keep their form below 248 UTF-16 code units.
+        let short = format!(r"C:\{}", name(244));
+        let long = format!(r"C:\{}", name(245));
+        assert_eq!(encode(&short), short);
+        assert_eq!(encode(&long), format!(r"\\?\{long}"));
+
+        // UNC paths replace their leading separators.
+        let short = format!(r"\\server\share\{}", name(232));
+        let long = format!(r"\\server\share\{}", name(233));
+        assert_eq!(encode(&short), short);
+        assert_eq!(encode(&long), format!(r"\\?\UNC\{}", &long[2..]));
+
+        // Separators, `.`, `..`, and relative paths are resolved first.
+        assert_eq!(
+            encode(&format!("C:/{}/./child/../leaf", name(300))),
+            format!(r"\\?\C:\{}\leaf", name(300))
+        );
+        let relative = std::env::current_dir().unwrap().join(name(300));
+        assert_eq!(encode(&name(300)), encode(relative.to_str().unwrap()));
+
+        // Verbatim, NT, and device paths are already in their final form, and
+        // Win32 reports its own error for an empty path.
+        for path in [
+            format!(r"\\?\C:\{}", name(300)),
+            format!(r"\\?\UNC\server\share\{}", name(300)),
+            format!(r"\??\C:\{}", name(300)),
+            format!(r"\\.\C:\{}", name(300)),
+            String::new(),
+        ] {
+            assert_eq!(encode(&path), path);
+        }
+
+        assert_eq!(
+            secure_create_path(Path::new(&format!("C:\\{}\0b", name(300))))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn secure_creation_supports_long_paths() {
+        let root = TestDirectory::new();
+        let descriptor = protected_descriptor();
+        let expected = descriptor.to_sddl().unwrap();
+
+        // Straddle the 248-unit limit of legacy Win32 directory paths.
+        for length in [247, 248] {
+            let name_length = length - utf16_len(&root.0) - 1;
+            let directory = root.join("d".repeat(name_length));
+            let file = root.join("f".repeat(name_length));
+            assert_eq!(utf16_len(&directory), length);
+            create_directory_with_security(&directory, &descriptor).unwrap();
+            create_file_with_security(&file, &descriptor).unwrap();
+            assert_eq!(dacl_sddl(&directory).unwrap(), expected);
+            assert_eq!(dacl_sddl(&file).unwrap(), expected);
+        }
+
+        // Exceed the legacy limits of both directory and file paths.
+        let mut parent = root.join("long");
+        while utf16_len(&parent) <= 320 {
+            parent.push("long-path-component");
+        }
+        fs::create_dir_all(&parent).unwrap();
+        let mut verbatim_parent = OsString::from(r"\\?\");
+        verbatim_parent.push(&parent);
+        let verbatim_parent = PathBuf::from(verbatim_parent);
+        assert!(matches!(
+            verbatim_parent.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
+        ));
+
+        let cases = [
+            (parent.clone(), "ordinary"),
+            (parent.join("child").join(".."), "resolved"),
+            (verbatim_parent, "verbatim"),
+            (parent.clone(), "astral-\u{1F600}"),
+        ];
+        let mut names = Vec::new();
+        for (requested_parent, case) in cases {
+            let directory_name = format!("{case}-directory");
+            let file_name = format!("{case}-file");
+            let requested_directory = requested_parent.join(&directory_name);
+            let requested_file = requested_parent.join(&file_name);
+
+            create_directory_with_security(&requested_directory, &descriptor).unwrap();
+            let mut file = create_file_with_security(&requested_file, &descriptor).unwrap();
+            file.write_all(case.as_bytes()).unwrap();
+            drop(file);
+
+            let directory = parent.join(&directory_name);
+            let file = parent.join(&file_name);
+            assert!(fs::metadata(&directory).unwrap().is_dir(), "{case}");
+            assert_eq!(fs::read(&file).unwrap(), case.as_bytes(), "{case}");
+            assert_eq!(dacl_sddl(&directory).unwrap(), expected, "{case}");
+            assert_eq!(dacl_sddl(&file).unwrap(), expected, "{case}");
+
+            assert_eq!(
+                create_directory_with_security(&requested_directory, &descriptor)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::AlreadyExists,
+                "{case}"
+            );
+            assert_eq!(
+                create_file_with_security(&requested_file, &descriptor)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::AlreadyExists,
+                "{case}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), case.as_bytes(), "{case}");
+            names.extend([OsString::from(directory_name), OsString::from(file_name)]);
+        }
+
+        // Every object has its exact UTF-16 name, and `child` was never created.
+        let mut created: Vec<_> = fs::read_dir(&parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        created.sort();
+        names.sort();
+        assert_eq!(created, names);
+    }
+
+    #[test]
+    fn nt_paths_keep_their_form() {
+        let root = TestDirectory::new();
+        let descriptor = protected_descriptor();
+        let mut nt_root = OsString::from(r"\??\");
+        nt_root.push(&root.0);
+        let nt_root = PathBuf::from(nt_root);
+
+        create_directory_with_security(&nt_root.join("directory"), &descriptor).unwrap();
+        create_file_with_security(&nt_root.join("file"), &descriptor).unwrap();
+
+        assert!(fs::metadata(root.join("directory")).unwrap().is_dir());
+        assert!(fs::metadata(root.join("file")).unwrap().is_file());
+    }
+
+    #[test]
     fn created_file_is_read_write_and_fully_shared() {
         let root = TestDirectory::new();
         let descriptor = protected_descriptor();
@@ -634,5 +1043,14 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn current_process_sid_has_a_bounded_binary_identity() {
+        let sid = current_process_user_sid().unwrap();
+        let (bytes, length) = sid.to_fixed_bytes();
+        assert!((8..=68).contains(&length));
+        assert_eq!(bytes[0], 1);
+        assert!(sid.to_string_sid().starts_with("S-1-"));
     }
 }

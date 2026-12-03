@@ -76,7 +76,7 @@ fn gateway_loopback_can_be_denied_with_one_proxy_exception() {
 
 #[pal_async::async_test]
 async fn gateway_proxy_exception_rejects_udp(driver: DefaultDriver) {
-    let listener = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let proxy_port = listener.local_addr().unwrap().port();
     let mut params = ConsommeParams::new().unwrap();

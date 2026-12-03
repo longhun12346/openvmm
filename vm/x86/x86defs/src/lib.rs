@@ -209,6 +209,18 @@ pub struct MiscEnable {
     _reserved: u64,
 }
 
+/// The value of `X86X_IA32_MSR_MISC_ENABLE` that the Microsoft hypervisor
+/// presents, and that a VP of a backend that lets the guest write the MSR starts
+/// with and returns to at reset.
+pub const MISC_ENABLE_DEFAULT: MiscEnable = MiscEnable::new()
+    .with_fast_string(true)
+    .with_tm1(true)
+    .with_bts_unavailable(true)
+    .with_pebs_unavailable(true)
+    .with_enhanced_speedstep(true)
+    .with_mwait(true)
+    .with_xtpr_disable(true);
+
 pub const X86X_MSR_TSC: u32 = 0x10;
 pub const X86X_MSR_TSC_DEADLINE: u32 = 0x6e0;
 pub const X86X_IA32_MSR_PLATFORM_ID: u32 = 0x17;
@@ -228,6 +240,7 @@ pub const X86X_MSR_SYSENTER_ESP: u32 = 0x175;
 pub const X86X_MSR_SYSENTER_EIP: u32 = 0x176;
 pub const X86X_MSR_MCG_CAP: u32 = 0x179;
 pub const X86X_MSR_MCG_STATUS: u32 = 0x17a;
+pub const X86X_MSR_MCG_CTL: u32 = 0x17b;
 
 /// [`X86X_MSR_MCG_CAP`] (MSR 0x179): global machine-check capability register.
 ///
@@ -267,6 +280,8 @@ pub struct McgCap {
 }
 
 pub const X86X_IA32_MSR_MISC_ENABLE: u32 = 0x1a0;
+pub const X86X_MSR_DEBUGCTL: u32 = 0x1d9;
+pub const X86X_MSR_POWER_CTL: u32 = 0x1fc;
 pub const X86X_MSR_MTRR_PHYSBASE0: u32 = 0x200;
 pub const X86X_MSR_MTRR_FIX64K_00000: u32 = 0x0250;
 pub const X86X_MSR_MTRR_FIX16K_80000: u32 = 0x0258;
@@ -280,8 +295,15 @@ pub const X86X_MSR_MTRR_FIX4K_E8000: u32 = 0x026D;
 pub const X86X_MSR_MTRR_FIX4K_F0000: u32 = 0x026E;
 pub const X86X_MSR_MTRR_FIX4K_F8000: u32 = 0x026F;
 pub const X86X_MSR_CR_PAT: u32 = 0x277;
+/// `IA32_MC0_CTL2`, the first of the CMCI control registers, one per bank.
+pub const X86X_MSR_MC0_CTL2: u32 = 0x280;
 pub const X86X_MSR_MTRR_DEF_TYPE: u32 = 0x2ff;
+/// `IA32_MC0_CTL`, the first of the machine-check bank registers: each bank
+/// has four, `CTL`, `STATUS`, `ADDR`, and `MISC`, in that order.
+pub const X86X_MSR_MC0_CTL: u32 = 0x400;
 
+/// `IA32_BNDCFGS`, MPX's supervisor-mode configuration.
+pub const X86X_MSR_BNDCFGS: u32 = 0xd90;
 pub const X86X_MSR_XSS: u32 = 0xda0;
 
 pub const X86X_IA32_MSR_RAPL_POWER_UNIT: u32 = 0x606;
@@ -326,6 +348,8 @@ pub const X86X_AMD_MSR_HW_CFG: u32 = 0xC0010015;
 pub const X86X_AMD_MSR_NB_CFG: u32 = 0xC001001F;
 pub const X86X_AMD_MSR_VM_CR: u32 = 0xC0010114;
 pub const X86X_AMD_MSR_IGNNE: u32 = 0xC0010115;
+/// `VM_HSAVE_PA`, the physical address of SVM's host save area.
+pub const X86X_AMD_MSR_VM_HSAVE_PA: u32 = 0xC0010117;
 pub const X86X_AMD_MSR_GHCB: u32 = 0xC0010130;
 pub const X86X_AMD_MSR_SEV: u32 = 0xC0010131;
 pub const X86X_AMD_MSR_SECURE_AVIC_CONTROL: u32 = 0xc0010138;
@@ -414,6 +438,22 @@ pub struct IdtEntry64 {
     pub offset_high: u32,
     pub reserved: u32,
 }
+
+/// The 10-byte operand of `LGDT`, `LIDT`, `SGDT`, and `SIDT` in 64-bit mode
+/// (Intel SDM Vol. 3A, 3.5.1 and 6.10).
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct DescriptorTableRegister {
+    /// The size of the table in bytes, minus one.
+    pub limit: u16,
+    /// The linear address of the table.
+    pub base: u64,
+}
+
+/// The [`IdtAttributes::gate_type`] of a 64-bit interrupt gate.
+pub const X64_IDT_GATE_TYPE_INTERRUPT: u8 = 0xe;
+/// The [`IdtAttributes::gate_type`] of a 64-bit trap gate.
+pub const X64_IDT_GATE_TYPE_TRAP: u8 = 0xf;
 
 #[bitfield(u16)]
 #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]

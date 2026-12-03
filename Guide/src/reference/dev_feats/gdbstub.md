@@ -20,6 +20,10 @@ debug worker. e.g., `--gdb 9001`
 
 To pause the VM until the debugger has been attached, pass `--paused` at startup.
 
+Attaching a debugger to a paused VM, or interrupting it, does not change the
+VM's saved state, since the VM does not run. Interrupting a running VM halts
+it, and a snapshot taken while it is halted keeps that halt.
+
 ### OpenHCL
 
 1. Pass the `OPENHCL_GDBSTUB=1` `OPENHCL_GDBSTUB_PORT=<gdbstub port>` parameters to enable gdbstub. e.g., `Set-VmFirmwareParameters -Name UhVM -CommandLine OPENHCL_GDBSTUB=1 OPENHCL_GDBSTUB_PORT=5900`.
@@ -114,6 +118,15 @@ e.g., single stepping
 You may find [this blog post](https://blog.mattjustice.com/2018/08/24/gdb-for-windbg-users/)
 useful, as it includes a table of common `gdb` commands along with their WinDbg
 counterparts.
+
+Detaching GDB, or losing its connection, ends the debugging session: the
+hardware breakpoints and single-stepping that GDB set are cleared, and OpenVMM
+handles the VM's halts, such as a guest power-off or reset, which go to the
+debugger while one is attached. GDB removes the software breakpoints that it
+writes into guest memory when it detaches, but not when it loses its connection
+while the VM runs. A VM that the debugger stopped stays halted, and OpenVMM
+reports that halt like any other; `clear-halt` in the interactive console
+resumes it.
 
 ## Connecting via WinDbg
 

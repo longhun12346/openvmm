@@ -21,8 +21,11 @@ use net_backend_resources::mac_address::MacAddress;
 use std::fmt::Write as _;
 use vmotherboard::options::BaseChipsetManifest;
 
-/// The persisted microVM ABI version.
-pub const MICROVM_ABI_VERSION_2: u32 = 2;
+/// The persisted microVM ABI version: the version of the machine, its fixed
+/// devices, their exact feature masks, MMIO windows, and interrupts, which a
+/// microVM snapshot records. Restore refuses a snapshot of any other version
+/// before it compares the devices.
+pub const MICROVM_ABI_VERSION: u32 = 1;
 /// Linux memory-block granularity used for microVM restore-time expansion.
 pub const MICROVM_MEMORY_BLOCK_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -43,6 +46,8 @@ pub const MICROVM_CONSOLE_COMMAND_LINE: &str = "earlycon=xe9 console=hvc1 reboot
 pub const MICROVM_COMMAND_LINE_MAX_SIZE: usize = 2048;
 /// Fixed distro virtio-blk MMIO base.
 pub const MICROVM_VIRTIO_BLK_MMIO_BASE: u64 = 0xd000_3000;
+/// Fixed scratch virtio-blk MMIO base.
+pub const MICROVM_VIRTIO_SCRATCH_BLK_MMIO_BASE: u64 = 0xd000_6000;
 /// Reserved microVM virtio-net MMIO base.
 pub const MICROVM_VIRTIO_NET_MMIO_BASE: u64 = 0xd000_0000;
 /// Reserved MMIO base of the microVM virtio-fs slot.
@@ -53,31 +58,72 @@ pub const MICROVM_VIRTIO_CONSOLE_MMIO_BASE: u64 = 0xd000_2000;
 pub const MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE: u64 = 0xd000_7000;
 /// Fixed microVM virtio transport window length.
 pub const MICROVM_VIRTIO_MMIO_LEN: u64 = 0x1000;
-/// Fixed distro virtio-blk interrupt.
-pub const MICROVM_VIRTIO_BLK_IRQ: u32 = 4;
-/// Fixed virtio-blk interrupt for the runtime lower layer.
-///
-/// IRQ 8 is exclusively owned by the microVM RTC.
-pub const MICROVM_VIRTIO_RUNTIME_BLK_IRQ: u32 = 12;
-/// Fixed virtio-blk interrupt for the custom lower layer.
-pub const MICROVM_VIRTIO_CUSTOM_BLK_IRQ: u32 = 9;
-/// Fixed virtio-blk interrupt for the writable scratch layer.
-pub const MICROVM_VIRTIO_SCRATCH_BLK_IRQ: u32 = 11;
-/// Fixed microVM virtio-console interrupt.
-pub const MICROVM_VIRTIO_CONSOLE_IRQ: u32 = 7;
-/// Fixed microVM control virtio-console interrupt.
-pub const MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ: u32 = 3;
-/// Fixed interrupt of the microVM virtio-fs slot.
-pub const MICROVM_VIRTIO_FS_IRQ: u32 = 6;
-/// Fixed microVM virtio-net interrupt on KVM.
-pub const MICROVM_VIRTIO_NET_KVM_IRQ: u32 = 10;
-/// Fixed microVM virtio-net interrupt on WHP.
-pub const MICROVM_VIRTIO_NET_WHP_IRQ: u32 = 5;
+/// The IOAPIC input of the first virtio-mmio window, the first input past the
+/// 16 ISA IRQs, which the PIC does not see: the window at
+/// `0xd0000000 + n * 0x1000` interrupts on input `16 + n`, on every backend.
+pub const MICROVM_VIRTIO_IRQ_BASE: u32 = 16;
+/// Fixed distro virtio-blk interrupt: the input of window 3.
+pub const MICROVM_VIRTIO_BLK_IRQ: u32 = 19;
+/// Fixed virtio-blk interrupt for the writable scratch layer: the input of
+/// window 6.
+pub const MICROVM_VIRTIO_SCRATCH_BLK_IRQ: u32 = 22;
+/// Fixed microVM virtio-console interrupt: the input of window 2.
+pub const MICROVM_VIRTIO_CONSOLE_IRQ: u32 = 18;
+/// Fixed microVM control virtio-console interrupt: the input of window 7.
+pub const MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ: u32 = 23;
+/// Fixed interrupt of the microVM virtio-fs slot: the input of window 1.
+pub const MICROVM_VIRTIO_FS_IRQ: u32 = 17;
+/// Fixed microVM virtio-net interrupt: the input of window 0.
+pub const MICROVM_VIRTIO_NET_IRQ: u32 = 16;
+// The virtio 1.2 feature bits that the exact microVM feature masks name. The
+// masks leave out `VIRTIO_F_ACCESS_PLATFORM` (bit 33), which the virtio
+// transport offers every device, since the microVM has no IOMMU to translate a
+// device's DMA, and the console size, `VIRTIO_CONSOLE_F_SIZE` (bit 0), which
+// the virtio-console device offers with a size of 0 columns and 0 rows.
+/// Indirect descriptors.
+const VIRTIO_F_INDIRECT_DESC: u64 = 1 << 28;
+/// Event-index notification suppression.
+const VIRTIO_F_EVENT_IDX: u64 = 1 << 29;
+/// A virtio 1.0 device.
+const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+/// The NIC's MAC address.
+const VIRTIO_NET_F_MAC: u64 = 1 << 5;
+/// A per-request segment limit.
+const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
+/// A read-only block device.
+const VIRTIO_BLK_F_RO: u64 = 1 << 5;
+/// The block device's logical block size.
+const VIRTIO_BLK_F_BLK_SIZE: u64 = 1 << 6;
+/// A write-back cache with explicit flush.
+const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
+/// The block device's topology.
+const VIRTIO_BLK_F_TOPOLOGY: u64 = 1 << 10;
+/// The ring features of every microVM virtio device but the NIC: split
+/// virtqueues with indirect descriptors and event-index notification
+/// suppression, of a virtio 1.0 device.
+const MICROVM_VIRTIO_SPLIT_RING_FEATURES: u64 =
+    VIRTIO_F_INDIRECT_DESC | VIRTIO_F_EVENT_IDX | VIRTIO_F_VERSION_1;
 /// Exact microVM virtio-net feature mask: MAC and virtio version 1.
-pub const MICROVM_VIRTIO_NET_FEATURES: u64 = (1 << 5) | (1 << 32);
+pub const MICROVM_VIRTIO_NET_FEATURES: u64 = VIRTIO_NET_F_MAC | VIRTIO_F_VERSION_1;
 /// Exact microVM virtio-fs feature mask: indirect descriptors, event index,
-/// virtio version 1, and access-platform.
-pub const MICROVM_VIRTIO_FS_FEATURES: u64 = (1 << 28) | (1 << 29) | (1 << 32) | (1 << 33);
+/// and virtio version 1.
+pub const MICROVM_VIRTIO_FS_FEATURES: u64 = MICROVM_VIRTIO_SPLIT_RING_FEATURES;
+/// Exact feature mask of both microVM virtio consoles, the boot console and
+/// the control console: indirect descriptors, event index, and virtio version
+/// 1.
+pub const MICROVM_VIRTIO_CONSOLE_FEATURES: u64 = MICROVM_VIRTIO_SPLIT_RING_FEATURES;
+/// Exact feature mask of the writable `scratch` virtio-blk role: the segment
+/// limit, block size, flush, topology, indirect descriptors, event index, and
+/// virtio version 1.
+pub const MICROVM_VIRTIO_SCRATCH_BLK_FEATURES: u64 = VIRTIO_BLK_F_SEG_MAX
+    | VIRTIO_BLK_F_BLK_SIZE
+    | VIRTIO_BLK_F_FLUSH
+    | VIRTIO_BLK_F_TOPOLOGY
+    | MICROVM_VIRTIO_SPLIT_RING_FEATURES;
+/// Exact feature mask of the read-only `distro` virtio-blk role: the
+/// `scratch` role's features, and read-only.
+pub const MICROVM_VIRTIO_DISTRO_BLK_FEATURES: u64 =
+    MICROVM_VIRTIO_SCRATCH_BLK_FEATURES | VIRTIO_BLK_F_RO;
 /// MicroVM client console reconnect timeout.
 pub const MICROVM_CONSOLE_RECONNECT_TIMEOUT_MS: u64 = 5_000;
 /// Resource identity of the microVM control virtio-console device.
@@ -93,14 +139,17 @@ pub const MICROVM_INGRESS_COMMAND_LINE_TOKEN: &str = "virtnet_ingress=allow";
 /// host loopback; see [`net_backend_resources::ingress`].
 pub const MICROVM_HOST_LOOPBACK_INGRESS_COMMAND_LINE_TOKEN: &str = "virtnet_ingress=host-loopback";
 /// MicroVM virtio MMIO reservations in stable device order.
-pub const MICROVM_VIRTIO_MMIO_BASES: [u64; 8] = [
+///
+/// Each slot keeps its place whether or not the slots before it are present.
+/// The windows at `0xd0004000` and `0xd0005000` are unassigned, as are their
+/// IOAPIC inputs 20 and 21 and the shared-status words at offsets `0x10` and
+/// `0x14`.
+pub const MICROVM_VIRTIO_MMIO_BASES: [u64; 6] = [
     MICROVM_VIRTIO_NET_MMIO_BASE,
     MICROVM_VIRTIO_FS_MMIO_BASE,
     MICROVM_VIRTIO_CONSOLE_MMIO_BASE,
     MICROVM_VIRTIO_BLK_MMIO_BASE,
-    0xd000_4000,
-    0xd000_5000,
-    0xd000_6000,
+    MICROVM_VIRTIO_SCRATCH_BLK_MMIO_BASE,
     MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE,
 ];
 
@@ -136,12 +185,10 @@ pub const MICROVM_FILESYSTEM_SLOTS: [MicrovmFilesystemSlot; 1] = [MicrovmFilesys
     mmio_base: MICROVM_VIRTIO_FS_MMIO_BASE,
     irq: MICROVM_VIRTIO_FS_IRQ,
 }];
-/// Fixed sandbox virtio-blk MMIO slots in layer order.
-pub const MICROVM_VIRTIO_SANDBOX_BLOCK_MMIO_BASES: [u64; 4] = [
+/// Fixed sandbox virtio-blk MMIO slots in role order.
+pub const MICROVM_VIRTIO_SANDBOX_BLOCK_MMIO_BASES: [u64; 2] = [
     MICROVM_VIRTIO_BLK_MMIO_BASE,
-    0xd000_4000,
-    0xd000_5000,
-    0xd000_6000,
+    MICROVM_VIRTIO_SCRATCH_BLK_MMIO_BASE,
 ];
 /// Guest-physical base of the shared virtio interrupt-status page.
 pub const MICROVM_SHARED_STATUS_PAGE_GPA: u64 = 0x3_0000;
@@ -155,10 +202,6 @@ pub const MICROVM_VIRTIO_FS_STATUS_OFFSET: u64 = 0x04;
 pub const MICROVM_VIRTIO_CONSOLE_STATUS_OFFSET: u64 = 0x08;
 /// Shared-status offset for the distro virtio-blk slot.
 pub const MICROVM_VIRTIO_DISTRO_BLK_STATUS_OFFSET: u64 = 0x0c;
-/// Shared-status offset for the runtime virtio-blk slot.
-pub const MICROVM_VIRTIO_RUNTIME_BLK_STATUS_OFFSET: u64 = 0x10;
-/// Shared-status offset for the custom virtio-blk slot.
-pub const MICROVM_VIRTIO_CUSTOM_BLK_STATUS_OFFSET: u64 = 0x14;
 /// Shared-status offset for the scratch virtio-blk slot.
 pub const MICROVM_VIRTIO_SCRATCH_BLK_STATUS_OFFSET: u64 = 0x18;
 /// Shared-status offset for the dedicated control virtio-console.
@@ -171,26 +214,39 @@ pub const fn microvm_virtio_status_gpa(mmio_base: u64) -> Option<u64> {
         MICROVM_VIRTIO_FS_MMIO_BASE => MICROVM_VIRTIO_FS_STATUS_OFFSET,
         MICROVM_VIRTIO_CONSOLE_MMIO_BASE => MICROVM_VIRTIO_CONSOLE_STATUS_OFFSET,
         MICROVM_VIRTIO_BLK_MMIO_BASE => MICROVM_VIRTIO_DISTRO_BLK_STATUS_OFFSET,
-        0xd000_4000 => MICROVM_VIRTIO_RUNTIME_BLK_STATUS_OFFSET,
-        0xd000_5000 => MICROVM_VIRTIO_CUSTOM_BLK_STATUS_OFFSET,
-        0xd000_6000 => MICROVM_VIRTIO_SCRATCH_BLK_STATUS_OFFSET,
+        MICROVM_VIRTIO_SCRATCH_BLK_MMIO_BASE => MICROVM_VIRTIO_SCRATCH_BLK_STATUS_OFFSET,
         MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE => MICROVM_VIRTIO_CONTROL_CONSOLE_STATUS_OFFSET,
         _ => return None,
     };
     Some(MICROVM_SHARED_STATUS_PAGE_GPA + offset)
 }
+
+/// Returns the edge-triggered interrupt, the IOAPIC input, of a fixed
+/// virtio-mmio slot.
+pub const fn microvm_virtio_irq(mmio_base: u64) -> Option<u32> {
+    Some(match mmio_base {
+        MICROVM_VIRTIO_NET_MMIO_BASE => MICROVM_VIRTIO_NET_IRQ,
+        MICROVM_VIRTIO_FS_MMIO_BASE => MICROVM_VIRTIO_FS_IRQ,
+        MICROVM_VIRTIO_CONSOLE_MMIO_BASE => MICROVM_VIRTIO_CONSOLE_IRQ,
+        MICROVM_VIRTIO_BLK_MMIO_BASE => MICROVM_VIRTIO_BLK_IRQ,
+        MICROVM_VIRTIO_SCRATCH_BLK_MMIO_BASE => MICROVM_VIRTIO_SCRATCH_BLK_IRQ,
+        MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE => MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ,
+        _ => return None,
+    })
+}
 /// The microVM publishes no level-triggered virtio IRQs in its MP table.
 pub const MICROVM_LEVEL_TRIGGERED_IRQS: [u32; 0] = [];
+/// The inputs of the microVM's IOAPIC, the generic IOAPIC of its chipset,
+/// every one of which its MP table routes: the first 16 carry the ISA IRQs,
+/// which the PIC also sees, and the IOAPIC alone sees inputs 16 through 23,
+/// which the virtio-mmio slots use.
+pub const MICROVM_IOAPIC_INPUTS: u8 = chipset_resources::ioapic::IOAPIC_NUM_ENTRIES;
 
 /// The stable role of a microVM sandbox block device.
 #[derive(MeshPayload, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MicrovmSandboxBlockRole {
-    /// The lowest, widest-shared read-only layer.
+    /// The read-only base operating-system layer.
     Distro,
-    /// The read-only runtime layer above the distro layer.
-    Runtime,
-    /// The optional read-only customer layer above the runtime layer.
-    Custom,
     /// The writable overlayfs upper and work directories.
     Scratch,
 }
@@ -200,8 +256,6 @@ impl MicrovmSandboxBlockRole {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Distro => "distro",
-            Self::Runtime => "runtime",
-            Self::Custom => "custom",
             Self::Scratch => "scratch",
         }
     }
@@ -215,8 +269,6 @@ impl MicrovmSandboxBlockRole {
     pub const fn irq(self) -> u32 {
         match self {
             Self::Distro => MICROVM_VIRTIO_BLK_IRQ,
-            Self::Runtime => MICROVM_VIRTIO_RUNTIME_BLK_IRQ,
-            Self::Custom => MICROVM_VIRTIO_CUSTOM_BLK_IRQ,
             Self::Scratch => MICROVM_VIRTIO_SCRATCH_BLK_IRQ,
         }
     }
@@ -229,38 +281,17 @@ impl MicrovmSandboxBlockRole {
     const fn index(self) -> usize {
         match self {
             Self::Distro => 0,
-            Self::Runtime => 1,
-            Self::Custom => 2,
-            Self::Scratch => 3,
+            Self::Scratch => 1,
         }
     }
 }
 
-/// Returns the fixed virtio-blk feature mask for a sandbox role.
+/// Returns the exact virtio-blk feature mask of a sandbox role.
 pub const fn microvm_sandbox_block_features(role: MicrovmSandboxBlockRole) -> u64 {
-    const RING_INDIRECT_DESC: u64 = 1 << 28;
-    const RING_EVENT_IDX: u64 = 1 << 29;
-    const VERSION_1: u64 = 1 << 32;
-    const ACCESS_PLATFORM: u64 = 1 << 33;
-    const BLK_SEG_MAX: u64 = 1 << 2;
-    const BLK_READ_ONLY: u64 = 1 << 5;
-    const BLK_SIZE: u64 = 1 << 6;
-    const BLK_FLUSH: u64 = 1 << 9;
-    const BLK_TOPOLOGY: u64 = 1 << 10;
-
-    RING_INDIRECT_DESC
-        | RING_EVENT_IDX
-        | VERSION_1
-        | ACCESS_PLATFORM
-        | BLK_SEG_MAX
-        | BLK_SIZE
-        | BLK_FLUSH
-        | BLK_TOPOLOGY
-        | if role.is_read_only() {
-            BLK_READ_ONLY
-        } else {
-            0
-        }
+    match role {
+        MicrovmSandboxBlockRole::Distro => MICROVM_VIRTIO_DISTRO_BLK_FEATURES,
+        MicrovmSandboxBlockRole::Scratch => MICROVM_VIRTIO_SCRATCH_BLK_FEATURES,
+    }
 }
 
 /// The immutable role and access mode of a microVM sandbox block device.
@@ -307,8 +338,7 @@ pub struct MicrovmNetworkConfig {
     pub guest_mac: MacAddress,
     pub gateway_mac: MacAddress,
     /// IPv6 identity of the dual-stack NIC, derived from the IPv4 identity.
-    /// A snapshot whose network predates IPv6 restores without one.
-    pub ipv6: Option<MicrovmIpv6Config>,
+    pub ipv6: MicrovmIpv6Config,
 }
 
 /// Unique local prefix that embeds a microVM's IPv4 identity in its IPv6
@@ -976,21 +1006,11 @@ impl MicrovmNetworkConfig {
     pub fn is_gateway(&self, address: std::net::IpAddr) -> bool {
         match address {
             std::net::IpAddr::V4(address) => address == self.derived_gateway_ipv4,
-            std::net::IpAddr::V6(address) => self
-                .ipv6
-                .is_some_and(|ipv6| address == ipv6.derived_gateway_ipv6),
+            std::net::IpAddr::V6(address) => address == self.ipv6.derived_gateway_ipv6,
         }
     }
 
-    /// Returns this identity without its IPv6 identity, as a snapshot whose
-    /// network predates IPv6 records it.
-    pub fn without_ipv6(mut self) -> Self {
-        self.ipv6 = None;
-        self
-    }
-
-    /// Binds `mode` to this identity: the IPv4 identity and, on a dual-stack
-    /// NIC, the IPv6 identity.
+    /// Binds `mode` to this identity: its IPv4 and IPv6 identities.
     pub fn bind_egress_policy(
         &self,
         mode: net_backend_resources::egress::EgressPolicyMode,
@@ -1005,14 +1025,11 @@ impl MicrovmNetworkConfig {
             self.derived_gateway_ipv4,
             mode,
         )?;
-        match self.ipv6 {
-            Some(ipv6) => policy.with_ipv6(
-                ipv6.guest_ipv6,
-                ipv6.prefix_length,
-                ipv6.derived_gateway_ipv6,
-            ),
-            None => Ok(policy),
-        }
+        policy.with_ipv6(
+            self.ipv6.guest_ipv6,
+            self.ipv6.prefix_length,
+            self.ipv6.derived_gateway_ipv6,
+        )
     }
 
     /// Returns the pinned NVX guest-bootstrap command-line tokens.
@@ -1036,12 +1053,10 @@ impl MicrovmNetworkConfig {
         ingress: Option<MicrovmIngress>,
     ) -> String {
         let dns = gateway_dns.map_or_else(String::new, |server| format!(" virtnet_dns={server}"));
-        let ipv6 = self.ipv6.map_or_else(String::new, |ipv6| {
-            format!(
-                " virtnet_ip6={}/{} virtnet_gw6={}",
-                ipv6.guest_ipv6, ipv6.prefix_length, ipv6.derived_gateway_ipv6
-            )
-        });
+        let ipv6 = format!(
+            " virtnet_ip6={}/{} virtnet_gw6={}",
+            self.ipv6.guest_ipv6, self.ipv6.prefix_length, self.ipv6.derived_gateway_ipv6
+        );
         let ingress = ingress.map_or_else(String::new, |ingress| {
             format!(" {}", ingress.command_line_token())
         });
@@ -1081,6 +1096,11 @@ pub enum InvalidMicrovmNetworkConfig {
     GatewayCollision(std::net::Ipv4Addr),
 }
 
+/// IPv4 prefix lengths of a microVM network identity: those that
+/// [`MicrovmNetworkConfig`]'s `FromStr` accepts, and those that
+/// [`validate_machine_config`] accepts in an identity that no parser checked.
+const MICROVM_NETWORK_PREFIX_LENGTHS: std::ops::RangeInclusive<u8> = 1..=30;
+
 impl std::str::FromStr for MicrovmNetworkConfig {
     type Err = InvalidMicrovmNetworkConfig;
 
@@ -1095,7 +1115,7 @@ impl std::str::FromStr for MicrovmNetworkConfig {
         let prefix_length = prefix
             .parse::<u8>()
             .map_err(|_| InvalidMicrovmNetworkConfig::InvalidPrefix(prefix.to_owned()))?;
-        if !(1..=30).contains(&prefix_length) {
+        if !MICROVM_NETWORK_PREFIX_LENGTHS.contains(&prefix_length) {
             return Err(InvalidMicrovmNetworkConfig::PrefixOutOfRange(prefix_length));
         }
 
@@ -1122,26 +1142,8 @@ impl std::str::FromStr for MicrovmNetworkConfig {
             derived_gateway_ipv4,
             guest_mac: Self::derive_mac(guest_ipv4),
             gateway_mac: Self::derive_mac(derived_gateway_ipv4),
-            ipv6: Some(MicrovmIpv6Config::embedding(
-                guest_ipv4,
-                prefix_length,
-                derived_gateway_ipv4,
-            )),
+            ipv6: MicrovmIpv6Config::embedding(guest_ipv4, prefix_length, derived_gateway_ipv4),
         })
-    }
-}
-
-/// Returns the pinned virtio-net IRQ for the selected microVM backend.
-pub fn microvm_virtio_net_irq(hypervisor_id: Option<&str>) -> anyhow::Result<u32> {
-    match hypervisor_id {
-        Some("kvm" | "mshv") => Ok(MICROVM_VIRTIO_NET_KVM_IRQ),
-        Some("whp") => Ok(MICROVM_VIRTIO_NET_WHP_IRQ),
-        Some(other) => anyhow::bail!("microVM virtio-net does not support hypervisor '{other}'"),
-        None if cfg!(target_os = "linux") => Ok(MICROVM_VIRTIO_NET_KVM_IRQ),
-        None if cfg!(windows) => Ok(MICROVM_VIRTIO_NET_WHP_IRQ),
-        None => {
-            anyhow::bail!("microVM virtio-net requires an explicit KVM, MSHV, or WHP hypervisor")
-        }
     }
 }
 
@@ -1177,6 +1179,34 @@ fn validate_microvm_virtio_reservations() -> anyhow::Result<()> {
         );
         previous_status_gpa = Some(status_gpa);
     }
+    validate_microvm_virtio_irqs(
+        bases
+            .iter()
+            .map(|&mmio_base| (mmio_base, microvm_virtio_irq(mmio_base))),
+    )
+}
+
+/// Checks that each slot of `slots`, a window base and its interrupt in
+/// window order, interrupts on an IOAPIC input of its own past the ISA IRQs,
+/// which neither the PIC nor a chipset device shares.
+fn validate_microvm_virtio_irqs(
+    slots: impl IntoIterator<Item = (u64, Option<u32>)>,
+) -> anyhow::Result<()> {
+    let mut previous_irq = None;
+    for (mmio_base, irq) in slots {
+        let irq = irq.ok_or_else(|| {
+            anyhow::anyhow!("microVM virtio MMIO slot {mmio_base:#x} has no interrupt")
+        })?;
+        anyhow::ensure!(
+            (MICROVM_VIRTIO_IRQ_BASE..u32::from(MICROVM_IOAPIC_INPUTS)).contains(&irq),
+            "microVM interrupt {irq} of slot {mmio_base:#x} is not an IOAPIC input past the ISA IRQs"
+        );
+        anyhow::ensure!(
+            previous_irq.is_none_or(|previous| previous < irq),
+            "microVM virtio interrupts are duplicated or out of order"
+        );
+        previous_irq = Some(irq);
+    }
     Ok(())
 }
 
@@ -1201,7 +1231,7 @@ fn validate_microvm_sandbox_blocks(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         blocks.len() <= MICROVM_VIRTIO_SANDBOX_BLOCK_MMIO_BASES.len(),
-        "microVM permits at most three read-only layers and one writable scratch device"
+        "microVM permits at most one read-only distro layer and one writable scratch device"
     );
     for (index, block) in blocks.iter().enumerate() {
         anyhow::ensure!(
@@ -1239,35 +1269,19 @@ fn validate_microvm_sandbox_blocks(
     Ok(())
 }
 
-/// Returns the number of virtio-fs slots present when the slot is reserved as
-/// `first_slot` and `attached` filesystems occupy it.
-pub fn microvm_filesystem_slot_count(first_slot: bool, attached: usize) -> anyhow::Result<usize> {
-    anyhow::ensure!(
-        attached == 0 || first_slot,
-        "microVM filesystem policy requires the fixed virtio-fs slot"
-    );
-    anyhow::ensure!(
-        attached <= MICROVM_FILESYSTEM_SLOTS.len(),
-        InvalidMicrovmFilesystemConfig::TooManyFilesystems
-    );
-    Ok(if first_slot { attached.max(1) } else { 0 })
-}
-
 /// Appends sandbox virtio devices in fixed-address order.
 ///
-/// `filesystem_slot` reserves the virtio-fs slot, and `filesystems`, at most
-/// one, occupies it. `network` carries the NIC's identity, its interrupt, the
-/// gateway address, if any, that the guest names as its DNS server, and the
-/// ingress, if any, for which the guest announces its listeners.
+/// The virtio-fs slot is always present, and `filesystems`, at most one,
+/// occupies it. `network` carries the NIC's identity, the gateway
+/// address, if any, that the guest names as its DNS server, and the ingress,
+/// if any, for which the guest announces its listeners.
 pub fn append_microvm_virtio_discovery(
     cmdline: &mut String,
     network: Option<(
         &MicrovmNetworkConfig,
-        u32,
         Option<std::net::IpAddr>,
         Option<MicrovmIngress>,
     )>,
-    filesystem_slot: bool,
     filesystems: &[MicrovmFilesystemConfig],
     has_console: bool,
     has_control_console: bool,
@@ -1284,27 +1298,20 @@ pub fn append_microvm_virtio_discovery(
         }),
         "microVM command line already contains virtio-mmio discovery"
     );
-    let filesystem_slots = microvm_filesystem_slot_count(filesystem_slot, filesystems.len())?;
     validate_microvm_filesystems(filesystems)?;
 
     use std::fmt::Write as _;
-    if let Some((_, irq, _, _)) = network {
-        anyhow::ensure!(
-            matches!(irq, MICROVM_VIRTIO_NET_KVM_IRQ | MICROVM_VIRTIO_NET_WHP_IRQ),
-            "microVM virtio-net IRQ {irq} is not part of the fixed machine contract"
-        );
+    if network.is_some() {
         write!(
             cmdline,
-            " virtio_mmio.device={MICROVM_VIRTIO_MMIO_LEN:#x}@{MICROVM_VIRTIO_NET_MMIO_BASE:#x}:{irq}"
+            " virtio_mmio.device={MICROVM_VIRTIO_MMIO_LEN:#x}@{MICROVM_VIRTIO_NET_MMIO_BASE:#x}:{MICROVM_VIRTIO_NET_IRQ}"
         )?;
     }
-    if filesystem_slots > 0 {
-        write!(
-            cmdline,
-            " {}",
-            MICROVM_FILESYSTEM_SLOTS[0].discovery_token()
-        )?;
-    }
+    write!(
+        cmdline,
+        " {}",
+        MICROVM_FILESYSTEM_SLOTS[0].discovery_token()
+    )?;
     if has_console {
         write!(
             cmdline,
@@ -1329,7 +1336,7 @@ pub fn append_microvm_virtio_discovery(
             " virtio_mmio.device={MICROVM_VIRTIO_MMIO_LEN:#x}@{MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE:#x}:{MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ} {MICROVM_CONTROL_TTY_COMMAND_LINE}"
         )?;
     }
-    if let Some((network, _, gateway_dns, ingress)) = network {
+    if let Some((network, gateway_dns, ingress)) = network {
         write!(
             cmdline,
             " {}",
@@ -1431,10 +1438,40 @@ fn microvm_command_line_ingress(
     }
 }
 
-fn validate_microvm_command_line(
-    config: &Config,
-    hypervisor_id: Option<&str>,
-) -> anyhow::Result<()> {
+/// Checks that a network identity's IPv4 prefix is one that the CLI parser
+/// accepts, /1 to /30. An identity decoded from a mesh message is not checked
+/// by [`MicrovmNetworkConfig`]'s `FromStr`, and the command-line check derives
+/// its netmask, which overflows for a prefix of 0 or above 32.
+fn validate_microvm_network_prefix(network: &MicrovmNetworkConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        MICROVM_NETWORK_PREFIX_LENGTHS.contains(&network.prefix_length),
+        "microVM static network prefix /{} is outside the supported range /1 through /30",
+        network.prefix_length
+    );
+    Ok(())
+}
+
+/// Checks that a network identity is the one that [`MicrovmNetworkConfig`]'s
+/// `FromStr` builds from its IPv4 address and prefix, as the CLI and the
+/// snapshot restore do: a prefix from /1 to /30, an address that is not its
+/// subnet's network, broadcast, or gateway address, and the gateway, MAC
+/// addresses, and IPv6 identity that the address and prefix derive. An
+/// identity decoded from a mesh message is not checked by `FromStr`, and the
+/// command-line check builds the guest's network tokens from its fields.
+fn validate_microvm_network_identity(network: &MicrovmNetworkConfig) -> anyhow::Result<()> {
+    validate_microvm_network_prefix(network)?;
+    let spec = format!("{}/{}", network.guest_ipv4, network.prefix_length);
+    let derived = spec.parse::<MicrovmNetworkConfig>().map_err(|error| {
+        anyhow::anyhow!("microVM static network identity {spec} is invalid: {error}")
+    })?;
+    anyhow::ensure!(
+        *network == derived,
+        "microVM static network identity is not the one that {spec} derives"
+    );
+    Ok(())
+}
+
+fn validate_microvm_command_line(config: &Config) -> anyhow::Result<()> {
     let MachineProfile::Microvm = config.machine_profile else {
         unreachable!("microVM command-line validation requires the microVM profile");
     };
@@ -1528,13 +1565,7 @@ fn validate_microvm_command_line(
         let expected = match prefix {
             "virtio_mmio.device=" => config.virtio_devices.len(),
             "virtnet_ip=" | "virtnet_mask=" | "virtnet_gw=" => usize::from(has_network),
-            "virtnet_ip6=" | "virtnet_gw6=" => usize::from(
-                config
-                    .microvm
-                    .network
-                    .as_ref()
-                    .is_some_and(|network| network.ipv6.is_some()),
-            ),
+            "virtnet_ip6=" | "virtnet_gw6=" => usize::from(has_network),
             "virtfs_dir=" | "virtfs_tag=" | "virtfs_mode=" => bootstrapped.len(),
             "virtfs_aggregate=" => bootstrapped
                 .iter()
@@ -1551,9 +1582,8 @@ fn validate_microvm_command_line(
     let ingress = microvm_command_line_ingress(config.microvm.network.as_ref(), &tokens)?;
     let mut expected_discovery = Vec::new();
     if has_network {
-        let irq = microvm_virtio_net_irq(hypervisor_id)?;
         expected_discovery.push(format!(
-            "virtio_mmio.device={MICROVM_VIRTIO_MMIO_LEN:#x}@{MICROVM_VIRTIO_NET_MMIO_BASE:#x}:{irq}"
+            "virtio_mmio.device={MICROVM_VIRTIO_MMIO_LEN:#x}@{MICROVM_VIRTIO_NET_MMIO_BASE:#x}:{MICROVM_VIRTIO_NET_IRQ}"
         ));
     }
     if filesystem_count > 0 {
@@ -1600,15 +1630,27 @@ fn validate_microvm_command_line(
             );
         }
     }
-    if !expected_discovery.is_empty() {
-        anyhow::ensure!(
-            tokens.ends_with(
-                &expected_discovery
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-            ),
-            "microVM virtio discovery tokens are not in fixed-address order"
+    check_microvm_discovery_tokens(&tokens, &expected_discovery)
+}
+
+/// Checks that the command line's `tokens` end with `expected`, the discovery
+/// tokens of the machine's devices in fixed-address order, and names the
+/// first token that differs, whether it is out of order or places its device
+/// elsewhere, such as on the interrupt of another contract.
+fn check_microvm_discovery_tokens(tokens: &[&str], expected: &[String]) -> anyhow::Result<()> {
+    let tail = &tokens[tokens.len().saturating_sub(expected.len())..];
+    anyhow::ensure!(
+        tail.len() == expected.len(),
+        "microVM command line lacks virtio discovery tokens"
+    );
+    if let Some((found, expected)) = tail
+        .iter()
+        .zip(expected)
+        .find(|(found, expected)| **found != expected.as_str())
+    {
+        anyhow::bail!(
+            "microVM virtio discovery tokens are not this machine's in fixed-address order: \
+             found `{found}` where `{expected}` belongs"
         );
     }
     Ok(())
@@ -1816,8 +1858,8 @@ pub struct MicrovmConfig {
     pub snapshot_memory_ranges: Vec<MemoryRange>,
     /// Fresh private GPA ranges selected for this restore launch.
     pub restore_memory_ranges: Vec<MemoryRange>,
-    /// The NVX time ABI v1 parameters. Every microVM uses the time ABI, so
-    /// the microVM profile requires them.
+    /// The NVX time ABI parameters. Every microVM uses the time ABI, so the
+    /// microVM profile requires them.
     pub time_abi: Option<crate::time_abi::TimeAbiParameters>,
 }
 
@@ -1895,6 +1937,26 @@ fn validate_machine_load_mode(
     }
 }
 
+/// Checks that every snapshot and restore RAM range is one that
+/// [`MemoryRange::new`] accepts: 4-KiB-aligned, and not ending before it
+/// starts. A range decoded from a mesh message skips that constructor's
+/// checks, and the worker's load merges adjacent ranges with it, which panics
+/// when a merged range is malformed, and otherwise backs RAM with the ranges as
+/// they are.
+fn validate_microvm_snapshot_memory_ranges(config: &MicrovmConfig) -> anyhow::Result<()> {
+    for range in config
+        .snapshot_memory_ranges
+        .iter()
+        .chain(&config.restore_memory_ranges)
+    {
+        anyhow::ensure!(
+            MemoryRange::try_new(range.start()..range.end()).is_ok(),
+            "microVM snapshot RAM range {range} is not 4-KiB-aligned or ends before it starts"
+        );
+    }
+    Ok(())
+}
+
 /// Validates the microVM machine contract. Standard-machine configurations are unchanged.
 pub fn validate_machine_config(config: &Config, hypervisor_id: Option<&str>) -> anyhow::Result<()> {
     let MachineProfile::Microvm = config.machine_profile else {
@@ -1925,7 +1987,10 @@ pub fn validate_machine_config(config: &Config, hypervisor_id: Option<&str>) -> 
     };
 
     validate_microvm_virtio_reservations()?;
-    validate_microvm_command_line(config, hypervisor_id)?;
+    if let Some(network) = &config.microvm.network {
+        validate_microvm_network_identity(network)?;
+    }
+    validate_microvm_command_line(config)?;
     validate_machine_load_mode(config.machine_profile, &config.load_mode)?;
     anyhow::ensure!(
         config.microvm.time_abi.is_some(),
@@ -1978,6 +2043,7 @@ pub fn validate_machine_config(config: &Config, hypervisor_id: Option<&str>) -> 
             "microVM snapshot RAM ranges require a RAM capacity"
         );
     }
+    validate_microvm_snapshot_memory_ranges(&config.microvm)?;
     anyhow::ensure!(
         !config.hypervisor.with_hv
             && config.hypervisor.with_vtl2.is_none()
@@ -2244,7 +2310,7 @@ mod tests {
         validate_microvm_control_console_command_line(&tokens, false).unwrap();
 
         let mut cmdline = cmdline;
-        append_microvm_virtio_discovery(&mut cmdline, None, false, &[], true, false, &[]).unwrap();
+        append_microvm_virtio_discovery(&mut cmdline, None, &[], true, false, &[]).unwrap();
 
         assert!(build_microvm_control_command_line(&user_args, true).is_err());
     }
@@ -2264,10 +2330,7 @@ mod tests {
 
         let mut cmdline = MICROVM_CONSOLE_COMMAND_LINE.to_owned();
         cmdline.push_str(" virtio-mmio.device=0x1000@0xc0000000:1");
-        assert!(
-            append_microvm_virtio_discovery(&mut cmdline, None, false, &[], true, true, &[])
-                .is_err()
-        );
+        assert!(append_microvm_virtio_discovery(&mut cmdline, None, &[], true, true, &[]).is_err());
     }
 
     #[test]
@@ -2372,8 +2435,7 @@ mod tests {
         let discover = |cmdline: &mut String| {
             append_microvm_virtio_discovery(
                 cmdline,
-                Some((&network, MICROVM_VIRTIO_NET_KVM_IRQ, None, None)),
-                false,
+                Some((&network, None, None)),
                 &[],
                 false,
                 false,
@@ -2407,6 +2469,416 @@ mod tests {
         assert_eq!(network.profile.as_str(), "portable");
     }
 
+    /// Devices of configurations that are validated but never built.
+    #[derive(MeshPayload)]
+    struct TestVirtioNet;
+    #[derive(MeshPayload)]
+    struct TestVirtioFs;
+
+    impl vm_resource::ResourceId<vm_resource::kind::VirtioDeviceHandle> for TestVirtioNet {
+        const ID: &'static str = "virtio-net";
+    }
+
+    impl vm_resource::ResourceId<vm_resource::kind::VirtioDeviceHandle> for TestVirtioFs {
+        const ID: &'static str = "virtiofs";
+    }
+
+    /// Returns a microVM configuration with `network`, its virtio-net device,
+    /// the filesystem slot's virtio-fs device, and the command line that the
+    /// controller builds for them.
+    fn microvm_config_with_network(network: &MicrovmNetworkConfig) -> Config {
+        let mut load_mode = linux_load_mode(
+            LinuxDirectBootMode::MpTable,
+            LinuxIsolationConfig::None,
+            false,
+            SmbiosConfig::default(),
+        );
+        let LoadMode::Linux { cmdline, .. } = &mut load_mode else {
+            unreachable!("linux_load_mode returns a Linux load mode");
+        };
+        append_microvm_virtio_discovery(
+            cmdline,
+            Some((network, None, None)),
+            &[],
+            false,
+            false,
+            &[],
+        )
+        .unwrap();
+        Config {
+            load_mode,
+            floppy_disks: Vec::new(),
+            ide_disks: Vec::new(),
+            pcie_root_complexes: Vec::new(),
+            pcie_ecam_below_4gb: false,
+            pcie_devices: Vec::new(),
+            pcie_switches: Vec::new(),
+            pcie_generic_initiators: Vec::new(),
+            vpci_devices: Vec::new(),
+            numa: crate::config::NumaTopology {
+                nodes: Vec::new(),
+                distances: Vec::new(),
+            },
+            processor_topology: crate::config::ProcessorTopologyConfig {
+                proc_count: 1,
+                vps_per_socket: None,
+                enable_smt: None,
+                arch: None,
+            },
+            hypervisor: Default::default(),
+            chipset: BaseChipsetManifest::empty(),
+            vmbus: None,
+            vtl2_vmbus: None,
+            #[cfg(windows)]
+            kernel_vmnics: Vec::new(),
+            input: mesh::Receiver::new(),
+            framebuffer: None,
+            vga_firmware: None,
+            vtl2_gfx: false,
+            virtio_devices: vec![
+                (VirtioBus::Mmio, vm_resource::Resource::new(TestVirtioNet)),
+                (VirtioBus::Mmio, vm_resource::Resource::new(TestVirtioFs)),
+            ],
+            #[cfg(windows)]
+            vpci_resources: Vec::new(),
+            vmgs: None,
+            firmware_event_send: None,
+            debugger_rpc: None,
+            vmbus_devices: Vec::new(),
+            chipset_devices: Vec::new(),
+            pci_chipset_devices: Vec::new(),
+            isa_dma_controller: None,
+            chipset_capabilities: vmotherboard::options::VmChipsetCapabilities {
+                with_ioapic: false,
+                with_pic: false,
+                with_pit: false,
+                with_generic_isa_dma: false,
+                with_psp: false,
+                with_guest_watchdog: false,
+                acpi_power_button_gsi: None,
+                with_i440bx_host_pci_bridge: false,
+                dt_com_ports: [false; 4],
+                dt_pl011_uarts: false,
+            },
+            layout: vmm_core_defs::LayoutConfig {
+                chipset_low_mmio_size: 0,
+                chipset_high_mmio_size: 0,
+                vtl2_chipset_mmio_size: 0,
+            },
+            rtc_delta_milliseconds: 0,
+            machine_profile: MachineProfile::Microvm,
+            microvm: MicrovmConfig {
+                network: Some(network.clone()),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_network_prefix_outside_1_to_30_is_rejected_before_the_command_line() {
+        // A launch message that no parser checked can carry any prefix.
+        let parsed: MicrovmNetworkConfig = "10.0.0.2/24".parse().unwrap();
+        let with_prefix = |prefix_length| MicrovmNetworkConfig {
+            prefix_length,
+            ..parsed.clone()
+        };
+        let mut configs = Vec::new();
+        // A /31 or /32 identity has a netmask, so the command line built for
+        // it passes the command-line check.
+        for prefix_length in [31, 32] {
+            let config = microvm_config_with_network(&with_prefix(prefix_length));
+            validate_microvm_command_line(&config).unwrap();
+            configs.push((prefix_length, config));
+        }
+        // Deriving the netmask of a /0 or of a prefix above 32 overflows,
+        // which panics in a debug build, so these keep the /24 command line.
+        for prefix_length in [0, 33, 255] {
+            let mut config = microvm_config_with_network(&parsed);
+            config.microvm.network = Some(with_prefix(prefix_length));
+            configs.push((prefix_length, config));
+        }
+        for (prefix_length, config) in configs {
+            assert_eq!(
+                validate_machine_config(&config, None)
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "microVM static network prefix /{prefix_length} is outside the supported range /1 through /30"
+                ),
+            );
+        }
+        for prefix_length in 1..=30 {
+            let network: MicrovmNetworkConfig =
+                format!("10.0.0.2/{prefix_length}").parse().unwrap();
+            validate_microvm_network_prefix(&network).unwrap();
+            validate_microvm_command_line(&microvm_config_with_network(&network)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_network_identity_that_its_address_and_prefix_do_not_derive_is_rejected() {
+        // `valid_microvm_config`'s configuration with `network` and the
+        // command line that the controller builds for it, which the
+        // command-line check accepts whatever the identity.
+        let config_with = |network: MicrovmNetworkConfig| {
+            let mut config = valid_microvm_config();
+            config.load_mode = microvm_config_with_network(&network).load_mode;
+            config.microvm.network = Some(network);
+            validate_microvm_command_line(&config).unwrap();
+            config
+        };
+
+        // A launch message that no parser checked can carry any identity.
+        let parsed: MicrovmNetworkConfig = "10.0.0.2/24".parse().unwrap();
+        let with_address = |address: &str, reason: &str| {
+            (
+                MicrovmNetworkConfig {
+                    guest_ipv4: address.parse().unwrap(),
+                    ..parsed.clone()
+                },
+                format!("microVM static network identity {address}/24 is invalid: {reason}"),
+            )
+        };
+        let not_derived = |network| {
+            (
+                network,
+                "microVM static network identity is not the one that 10.0.0.2/24 derives"
+                    .to_owned(),
+            )
+        };
+        let with_ipv6 = |ipv6| MicrovmNetworkConfig {
+            ipv6,
+            ..parsed.clone()
+        };
+        let other_mac = MacAddress::new([0x52, 0x54, 0x00, 0x00, 0x00, 0x03]);
+        let mut cases = vec![
+            with_address(
+                "10.0.0.0",
+                "guest IPv4 address 10.0.0.0 is the subnet network address",
+            ),
+            with_address(
+                "10.0.0.255",
+                "guest IPv4 address 10.0.0.255 is the subnet broadcast address",
+            ),
+            with_address(
+                "10.0.0.1",
+                "guest IPv4 address 10.0.0.1 collides with the derived gateway",
+            ),
+            not_derived(MicrovmNetworkConfig {
+                derived_gateway_ipv4: "10.0.0.254".parse().unwrap(),
+                ..parsed.clone()
+            }),
+            not_derived(MicrovmNetworkConfig {
+                guest_mac: other_mac,
+                ..parsed.clone()
+            }),
+            not_derived(MicrovmNetworkConfig {
+                gateway_mac: other_mac,
+                ..parsed.clone()
+            }),
+            not_derived(with_ipv6(MicrovmIpv6Config {
+                guest_ipv6: "fd00::a00:3".parse().unwrap(),
+                ..parsed.ipv6
+            })),
+            not_derived(with_ipv6(MicrovmIpv6Config {
+                derived_gateway_ipv6: "fd00::a00:fe".parse().unwrap(),
+                ..parsed.ipv6
+            })),
+        ];
+        // /24 derives /120. The others include prefixes that a guest could
+        // configure, up to /128, and ones that no IPv6 address can carry.
+        for prefix_length in [0, 96, 119, 121, 126, 127, 128, 129, 255] {
+            cases.push(not_derived(with_ipv6(MicrovmIpv6Config {
+                prefix_length,
+                ..parsed.ipv6
+            })));
+        }
+        for (network, error) in cases {
+            assert_eq!(
+                validate_machine_config(&config_with(network), None)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+        }
+
+        // Every identity that the parser builds passes.
+        for spec in (1..=30)
+            .map(|prefix_length| format!("10.0.0.2/{prefix_length}"))
+            .chain(["192.168.5.37/28".to_owned(), "172.16.0.9/12".to_owned()])
+        {
+            validate_machine_config(&config_with(spec.parse().unwrap()), None).unwrap();
+        }
+    }
+
+    /// Chipset devices of configurations that are validated but never built,
+    /// with the resource IDs of the microVM's chipset-device inventory.
+    #[derive(MeshPayload)]
+    struct TestIoApic;
+    #[derive(MeshPayload)]
+    struct TestPortb;
+    #[derive(MeshPayload)]
+    struct TestShutdown;
+    #[derive(MeshPayload)]
+    struct TestSnapshotRequest;
+    #[derive(MeshPayload)]
+    struct TestPic;
+    #[derive(MeshPayload)]
+    struct TestPit;
+
+    impl vm_resource::ResourceId<vm_resource::kind::ChipsetDeviceHandleKind> for TestIoApic {
+        const ID: &'static str = "generic-ioapic";
+    }
+
+    impl vm_resource::ResourceId<vm_resource::kind::ChipsetDeviceHandleKind> for TestPortb {
+        const ID: &'static str = "microvm-portb";
+    }
+
+    impl vm_resource::ResourceId<vm_resource::kind::ChipsetDeviceHandleKind> for TestShutdown {
+        const ID: &'static str = "microvm-shutdown";
+    }
+
+    impl vm_resource::ResourceId<vm_resource::kind::ChipsetDeviceHandleKind> for TestSnapshotRequest {
+        const ID: &'static str = "microvm-snapshot-request";
+    }
+
+    impl vm_resource::ResourceId<vm_resource::kind::ChipsetDeviceHandleKind> for TestPic {
+        const ID: &'static str = "pic";
+    }
+
+    impl vm_resource::ResourceId<vm_resource::kind::ChipsetDeviceHandleKind> for TestPit {
+        const ID: &'static str = "pit";
+    }
+
+    /// Returns a microVM configuration that [`validate_machine_config`]
+    /// accepts: [`microvm_config_with_network`]'s, with the fixed topology of
+    /// one vCPU, the time ABI, the fixed chipset and RAM split, and two RAM
+    /// blocks in a capacity of two blocks.
+    fn valid_microvm_config() -> Config {
+        let mut config = microvm_config_with_network(&"10.0.0.2/24".parse().unwrap());
+        config.processor_topology = crate::config::ProcessorTopologyConfig {
+            proc_count: 1,
+            vps_per_socket: Some(1),
+            enable_smt: Some(false),
+            arch: Some(ArchTopologyConfig::X86(X86TopologyConfig {
+                apic_id_offset: 0,
+                x2apic: X2ApicConfig::Unsupported,
+            })),
+        };
+        config.numa.nodes = vec![crate::config::NumaNode {
+            mem: Some(crate::config::MemoryConfig {
+                mem_size: 2 * MICROVM_MEMORY_BLOCK_SIZE_BYTES,
+                prefetch_memory: false,
+                private_memory: false,
+                transparent_hugepages: false,
+                hugepages: false,
+                hugepage_size: None,
+                host_numa_node: None,
+            }),
+            vps: crate::config::VpAssignment::FromTopology,
+        }];
+        config.microvm.memory_capacity = Some(2 * MICROVM_MEMORY_BLOCK_SIZE_BYTES);
+        config.microvm.time_abi = Some(crate::time_abi::TimeAbiParameters {
+            cpu_profile: "auto".to_owned(),
+            generation: 0,
+            hooks: Default::default(),
+        });
+        config.chipset = BaseChipsetManifest {
+            with_generic_cmos_rtc: true,
+            ..BaseChipsetManifest::empty()
+        };
+        config.chipset_capabilities.with_ioapic = true;
+        config.chipset_capabilities.with_pic = true;
+        config.chipset_capabilities.with_pit = true;
+        let device = |name: &str, resource| vmotherboard::ChipsetDeviceHandle {
+            name: name.to_owned(),
+            resource,
+        };
+        config.chipset_devices = vec![
+            device("ioapic", vm_resource::Resource::new(TestIoApic)),
+            device("microvm-portb", vm_resource::Resource::new(TestPortb)),
+            device("microvm-shutdown", vm_resource::Resource::new(TestShutdown)),
+            device(
+                "microvm-snapshot-request",
+                vm_resource::Resource::new(TestSnapshotRequest),
+            ),
+            device("pic", vm_resource::Resource::new(TestPic)),
+            device("pit", vm_resource::Resource::new(TestPit)),
+        ];
+        config.layout.chipset_low_mmio_size = 1024 * 1024 * 1024;
+        config
+    }
+
+    /// Returns the `MemoryRange` that a mesh message carrying `start` and
+    /// `end` decodes to, which no constructor checked.
+    fn decoded_memory_range(start: u64, end: u64) -> MemoryRange {
+        /// `MemoryRange`'s Protobuf representation.
+        #[derive(mesh::payload::Protobuf)]
+        struct EncodedMemoryRange {
+            #[mesh(1)]
+            start: u64,
+            #[mesh(2)]
+            end: u64,
+        }
+
+        let range: MemoryRange =
+            mesh::payload::decode(&mesh::payload::encode(EncodedMemoryRange { start, end }))
+                .unwrap();
+        assert_eq!((range.start(), range.end()), (start, end));
+        range
+    }
+
+    #[test]
+    fn a_snapshot_ram_range_that_memory_range_refuses_is_rejected() {
+        let block = MICROVM_MEMORY_BLOCK_SIZE_BYTES;
+        let first = MemoryRange::new(0..block);
+        let second = MemoryRange::new(block..2 * block);
+        // The controller builds every range with `MemoryRange::new`: here, a
+        // restore that expands a snapshot of the first block into the second.
+        let mut config = valid_microvm_config();
+        config.microvm.snapshot_memory_ranges = vec![first];
+        config.microvm.restore_memory_ranges = vec![second];
+        validate_machine_config(&config, None).unwrap();
+
+        // A launch message that the controller did not build can carry any
+        // range. The worker's load merges adjacent ranges with
+        // `MemoryRange::new`.
+        let page = MemoryRange::new(0..0x1000);
+        let unaligned_end = decoded_memory_range(0x1000, 0x1800);
+        let low = decoded_memory_range(0, block - 0x800);
+        let high = decoded_memory_range(block - 0x800, block);
+        let mut cases = vec![
+            // Merged into 0..0x1800, which `MemoryRange::new` refuses, so the
+            // load panics.
+            (vec![page, unaligned_end], vec![], unaligned_end),
+            (vec![page], vec![unaligned_end], unaligned_end),
+            // Merged into the RAM layout's two blocks, so the load backs RAM
+            // with the ranges as they are.
+            (vec![low, high], vec![second], low),
+        ];
+        // An unaligned start, an unaligned end, and a reversed range, in
+        // either list.
+        for (start, end) in [(0x800, block), (0, block - 0x800), (block, 0)] {
+            let range = decoded_memory_range(start, end);
+            cases.push((vec![range], vec![], range));
+            let range = decoded_memory_range(block + start, block + end);
+            cases.push((vec![first], vec![range], range));
+        }
+        for (snapshot, restore, refused) in cases {
+            let mut config = valid_microvm_config();
+            config.microvm.snapshot_memory_ranges = snapshot;
+            config.microvm.restore_memory_ranges = restore;
+            assert_eq!(
+                validate_machine_config(&config, None)
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "microVM snapshot RAM range {refused} is not 4-KiB-aligned or ends before it starts"
+                ),
+            );
+        }
+    }
+
     #[test]
     fn microvm_network_identity_embeds_ipv4_in_its_ipv6_identity() {
         for (spec, guest, prefix_length, gateway) in [
@@ -2417,11 +2889,11 @@ mod tests {
             let network: MicrovmNetworkConfig = spec.parse().unwrap();
             assert_eq!(
                 network.ipv6,
-                Some(MicrovmIpv6Config {
+                MicrovmIpv6Config {
                     guest_ipv6: guest.parse().unwrap(),
                     prefix_length,
                     derived_gateway_ipv6: gateway.parse().unwrap(),
-                }),
+                },
                 "{spec}"
             );
             assert!(
@@ -2441,17 +2913,6 @@ mod tests {
                     prefix_length,
                     gateway.parse().unwrap()
                 )
-            );
-
-            let ipv4_only = network.without_ipv6();
-            assert_eq!(ipv4_only.ipv6, None);
-            assert!(!ipv4_only.command_line_fragment().contains("virtnet_ip6="));
-            assert!(
-                ipv4_only
-                    .bind_egress_policy(net_backend_resources::egress::EgressPolicyMode::AllowAll)
-                    .unwrap()
-                    .ipv6_link()
-                    .is_none()
             );
         }
         for reserved in ["virtnet_ip6=fd00::2/120", "virtnet_gw6=fd00::1"] {
@@ -2503,13 +2964,11 @@ mod tests {
             None
         );
 
-        let ipv4_only = network.clone().without_ipv6();
         for (network, tokens) in [
             (Some(&network), &["virtnet_dns=fd00::a00:2"][..]),
             (Some(&network), &["virtnet_dns=fd00:0::a00:1"]),
             (Some(&network), &["virtnet_dns=010.0.0.1"]),
             (Some(&network), &["virtnet_dns=10.0.0.1,fd00::a00:1"]),
-            (Some(&ipv4_only), &["virtnet_dns=fd00::a00:1"]),
             (
                 Some(&network),
                 &["virtnet_dns=10.0.0.1", "virtnet_dns=fd00::a00:1"],
@@ -2551,8 +3010,7 @@ mod tests {
             let mut cmdline = MICROVM_BASE_COMMAND_LINE.to_owned();
             append_microvm_virtio_discovery(
                 &mut cmdline,
-                Some((&network, MICROVM_VIRTIO_NET_KVM_IRQ, dns, Some(ingress))),
-                false,
+                Some((&network, dns, Some(ingress))),
                 &[],
                 false,
                 false,
@@ -2604,31 +3062,25 @@ mod tests {
                 read_only: true,
             },
             MicrovmSandboxBlockConfig {
-                role: MicrovmSandboxBlockRole::Runtime,
-                read_only: true,
-            },
-            MicrovmSandboxBlockConfig {
-                role: MicrovmSandboxBlockRole::Custom,
-                read_only: true,
-            },
-            MicrovmSandboxBlockConfig {
                 role: MicrovmSandboxBlockRole::Scratch,
                 read_only: false,
             },
         ];
         validate_microvm_sandbox_blocks(&blocks, false).unwrap();
+        assert_eq!(
+            MICROVM_VIRTIO_SANDBOX_BLOCK_MMIO_BASES,
+            [0xd000_3000, 0xd000_6000]
+        );
 
         let mut cmdline = MICROVM_BASE_COMMAND_LINE.to_owned();
-        append_microvm_virtio_discovery(&mut cmdline, None, false, &[], false, false, &blocks)
-            .unwrap();
+        append_microvm_virtio_discovery(&mut cmdline, None, &[], false, false, &blocks).unwrap();
         assert_eq!(
             cmdline,
             format!(
                 "{MICROVM_BASE_COMMAND_LINE} \
-                 virtio_mmio.device=0x1000@0xd0003000:4 \
-                virtio_mmio.device=0x1000@0xd0004000:12 \
-                 virtio_mmio.device=0x1000@0xd0005000:9 \
-                 virtio_mmio.device=0x1000@0xd0006000:11"
+                 virtio_mmio.device=0x1000@0xd0001000:17 \
+                 virtio_mmio.device=0x1000@0xd0003000:19 \
+                 virtio_mmio.device=0x1000@0xd0006000:22"
             )
         );
     }
@@ -2636,23 +3088,143 @@ mod tests {
     #[test]
     fn microvm_control_console_slot_is_stable() {
         let mut cmdline = MICROVM_CONSOLE_COMMAND_LINE.to_owned();
-        append_microvm_virtio_discovery(&mut cmdline, None, false, &[], true, true, &[]).unwrap();
+        append_microvm_virtio_discovery(&mut cmdline, None, &[], true, true, &[]).unwrap();
         assert_eq!(
             cmdline,
             format!(
                 "{MICROVM_CONSOLE_COMMAND_LINE} \
-                 virtio_mmio.device=0x1000@0xd0002000:7 \
-                 virtio_mmio.device=0x1000@0xd0007000:3 \
+                 virtio_mmio.device=0x1000@0xd0001000:17 \
+                 virtio_mmio.device=0x1000@0xd0002000:18 \
+                 virtio_mmio.device=0x1000@0xd0007000:23 \
                  {MICROVM_CONTROL_TTY_COMMAND_LINE}"
             )
         );
     }
 
     #[test]
-    fn microvm_block_irqs_avoid_rtc_and_are_edge_triggered() {
-        assert_eq!(MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ, 3);
-        assert_eq!(MICROVM_VIRTIO_RUNTIME_BLK_IRQ, 12);
+    fn microvm_virtio_slots_have_their_own_ioapic_inputs() {
+        let irqs = [
+            MICROVM_VIRTIO_NET_IRQ,
+            MICROVM_VIRTIO_FS_IRQ,
+            MICROVM_VIRTIO_CONSOLE_IRQ,
+            MicrovmSandboxBlockRole::Distro.irq(),
+            MicrovmSandboxBlockRole::Scratch.irq(),
+            MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ,
+        ];
+        assert_eq!(irqs, [16, 17, 18, 19, 22, 23]);
+        assert_eq!(
+            MICROVM_VIRTIO_MMIO_BASES.map(|mmio_base| microvm_virtio_irq(mmio_base).unwrap()),
+            irqs
+        );
+        // The window at 0xd0000000 + n * 0x1000 interrupts on input 16 + n,
+        // past the ISA IRQs, which the PIC also sees and the PIT and RTC use.
+        for mmio_base in MICROVM_VIRTIO_MMIO_BASES {
+            let window = (mmio_base - MICROVM_VIRTIO_NET_MMIO_BASE) / MICROVM_VIRTIO_MMIO_LEN;
+            assert_eq!(
+                microvm_virtio_irq(mmio_base),
+                Some(MICROVM_VIRTIO_IRQ_BASE + window as u32)
+            );
+        }
+        for (role, irq) in [
+            (MicrovmSandboxBlockRole::Distro, 19),
+            (MicrovmSandboxBlockRole::Scratch, 22),
+        ] {
+            assert_eq!(microvm_virtio_irq(role.mmio_base()), Some(irq));
+        }
+        // The unassigned windows keep inputs 20 and 21 free, and no window
+        // past the last slot has an input.
+        for mmio_base in [0xd000_4000, 0xd000_5000, 0xd000_8000] {
+            assert_eq!(microvm_virtio_irq(mmio_base), None);
+        }
+        assert_eq!(
+            u32::from(MICROVM_IOAPIC_INPUTS),
+            MICROVM_VIRTIO_IRQ_BASE + 8
+        );
         assert!(MICROVM_LEVEL_TRIGGERED_IRQS.is_empty());
+    }
+
+    #[test]
+    fn microvm_virtio_irq_validation_rejects_collisions() {
+        validate_microvm_virtio_reservations().unwrap();
+        let slot = |window: u64, irq| {
+            (
+                MICROVM_VIRTIO_NET_MMIO_BASE + window * MICROVM_VIRTIO_MMIO_LEN,
+                Some(irq),
+            )
+        };
+        validate_microvm_virtio_irqs([slot(0, 16), slot(1, 17), slot(7, 23)]).unwrap();
+        for slots in [
+            // Two slots on one input.
+            vec![slot(0, 16), slot(1, 16)],
+            // ISA IRQs, which the PIC also sees: the RTC's and a free one.
+            vec![slot(0, 8)],
+            vec![slot(0, 15)],
+            // Past the IOAPIC's last input.
+            vec![slot(0, 24)],
+            // No interrupt.
+            vec![(MICROVM_VIRTIO_NET_MMIO_BASE, None)],
+        ] {
+            assert!(
+                validate_microvm_virtio_irqs(slots.clone()).is_err(),
+                "{slots:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn microvm_discovery_token_mismatch_names_the_token() {
+        let expected = [
+            format!("virtio_mmio.device=0x1000@0xd0000000:{MICROVM_VIRTIO_NET_IRQ}"),
+            format!("virtio_mmio.device=0x1000@0xd0001000:{MICROVM_VIRTIO_FS_IRQ}"),
+        ];
+        check_microvm_discovery_tokens(
+            &["quiet", expected[0].as_str(), expected[1].as_str()],
+            &expected,
+        )
+        .unwrap();
+        check_microvm_discovery_tokens(&["quiet"], &[]).unwrap();
+        // A token that places its device on another interrupt, such as the
+        // NIC's ISA IRQ before each slot had an IOAPIC input of its own, is
+        // named, not only reported out of order.
+        let error = check_microvm_discovery_tokens(
+            &[
+                "quiet",
+                "virtio_mmio.device=0x1000@0xd0000000:10",
+                expected[1].as_str(),
+            ],
+            &expected,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.ends_with(
+                "found `virtio_mmio.device=0x1000@0xd0000000:10` where \
+                 `virtio_mmio.device=0x1000@0xd0000000:16` belongs"
+            ),
+            "{error}"
+        );
+        let error = check_microvm_discovery_tokens(
+            &[expected[1].as_str(), expected[0].as_str()],
+            &expected,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.ends_with(&format!(
+                "found `{}` where `{}` belongs",
+                expected[1], expected[0]
+            )),
+            "{error}"
+        );
+        assert!(check_microvm_discovery_tokens(&[expected[1].as_str()], &expected).is_err());
+    }
+
+    #[test]
+    fn microvm_ioapic_inputs_have_backend_routes() {
+        // The MP table routes every input of the IOAPIC, and every backend
+        // keeps a route for each: KVM claims a GSI, and MSHV and WHP a route.
+        assert_eq!(MICROVM_IOAPIC_INPUTS, 24);
+        assert_eq!(usize::from(MICROVM_IOAPIC_INPUTS), virt::irqcon::IRQ_LINES);
     }
 
     #[test]
@@ -2662,11 +3234,13 @@ mod tests {
             (MICROVM_VIRTIO_FS_MMIO_BASE, 0x3_0004),
             (MICROVM_VIRTIO_CONSOLE_MMIO_BASE, 0x3_0008),
             (MICROVM_VIRTIO_BLK_MMIO_BASE, 0x3_000c),
-            (MICROVM_VIRTIO_SANDBOX_BLOCK_MMIO_BASES[1], 0x3_0010),
-            (MICROVM_VIRTIO_SANDBOX_BLOCK_MMIO_BASES[2], 0x3_0014),
-            (MICROVM_VIRTIO_SANDBOX_BLOCK_MMIO_BASES[3], 0x3_0018),
+            (MICROVM_VIRTIO_SCRATCH_BLK_MMIO_BASE, 0x3_0018),
             (MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE, 0x3_001c),
         ];
+        assert_eq!(
+            slots.map(|(mmio_base, _)| mmio_base),
+            MICROVM_VIRTIO_MMIO_BASES
+        );
         for (mmio_base, expected_gpa) in slots {
             assert_eq!(microvm_virtio_status_gpa(mmio_base), Some(expected_gpa));
             assert_eq!(expected_gpa % size_of::<u32>() as u64, 0);
@@ -2674,9 +3248,54 @@ mod tests {
                 expected_gpa < MICROVM_SHARED_STATUS_PAGE_GPA + MICROVM_SHARED_STATUS_PAGE_SIZE
             );
         }
-        // The window of the retired second virtio-fs slot is free.
+        // The unassigned windows have no status word, and neither does any
+        // window past the last slot.
+        assert_eq!(microvm_virtio_status_gpa(0xd000_4000), None);
+        assert_eq!(microvm_virtio_status_gpa(0xd000_5000), None);
         assert_eq!(microvm_virtio_status_gpa(0xd000_8000), None);
         assert_eq!(microvm_virtio_status_gpa(0xd000_9000), None);
+    }
+
+    /// Returns the numbers of the feature bits that `features` sets.
+    fn feature_bits(features: u64) -> Vec<u32> {
+        (0..u64::BITS)
+            .filter(|bit| features & (1 << bit) != 0)
+            .collect()
+    }
+
+    #[test]
+    fn microvm_virtio_feature_masks_are_exact() {
+        let masks = [
+            (MICROVM_VIRTIO_NET_FEATURES, vec![5, 32]),
+            (MICROVM_VIRTIO_FS_FEATURES, vec![28, 29, 32]),
+            (MICROVM_VIRTIO_CONSOLE_FEATURES, vec![28, 29, 32]),
+            (
+                microvm_sandbox_block_features(MicrovmSandboxBlockRole::Distro),
+                vec![2, 5, 6, 9, 10, 28, 29, 32],
+            ),
+            (
+                microvm_sandbox_block_features(MicrovmSandboxBlockRole::Scratch),
+                vec![2, 6, 9, 10, 28, 29, 32],
+            ),
+        ];
+        for (features, bits) in masks {
+            assert_eq!(feature_bits(features), bits);
+            // Every device is a virtio 1.0 device with split virtqueues, and
+            // the microVM has no IOMMU.
+            assert_ne!(features & VIRTIO_F_VERSION_1, 0);
+            assert_eq!(features & (1 << 34), 0, "packed virtqueues are offered");
+            assert_eq!(features & (1 << 33), 0, "access-platform is offered");
+        }
+        // The consoles report no size.
+        assert_eq!(MICROVM_VIRTIO_CONSOLE_FEATURES & 1, 0);
+        assert_eq!(
+            microvm_sandbox_block_features(MicrovmSandboxBlockRole::Distro),
+            MICROVM_VIRTIO_DISTRO_BLK_FEATURES
+        );
+        assert_eq!(
+            microvm_sandbox_block_features(MicrovmSandboxBlockRole::Scratch),
+            MICROVM_VIRTIO_SCRATCH_BLK_FEATURES
+        );
     }
 
     #[test]
@@ -2688,11 +3307,11 @@ mod tests {
                 slot.mmio_base,
                 slot.irq
             )),
-            [("fs:microvm0", "microvm", 0xd000_1000, 6)]
+            [("fs:microvm0", "microvm", 0xd000_1000, 17)]
         );
         assert_eq!(
             MICROVM_FILESYSTEM_SLOTS[0].discovery_token(),
-            "virtio_mmio.device=0x1000@0xd0001000:6"
+            "virtio_mmio.device=0x1000@0xd0001000:17"
         );
         validate_microvm_virtio_reservations().unwrap();
         assert!(!MICROVM_VIRTIO_MMIO_BASES.contains(&0xd000_8000));
@@ -2704,15 +3323,6 @@ mod tests {
 
     fn child(name: &str, access: MicrovmFilesystemAccess) -> MicrovmFilesystemChildConfig {
         MicrovmFilesystemChildConfig::new(name.to_owned(), access).unwrap()
-    }
-
-    #[test]
-    fn microvm_filesystem_slot_count_follows_attachments() {
-        assert_eq!(microvm_filesystem_slot_count(false, 0).unwrap(), 0);
-        assert_eq!(microvm_filesystem_slot_count(true, 0).unwrap(), 1);
-        assert_eq!(microvm_filesystem_slot_count(true, 1).unwrap(), 1);
-        assert!(microvm_filesystem_slot_count(false, 1).is_err());
-        assert!(microvm_filesystem_slot_count(true, 2).is_err());
     }
 
     #[test]
@@ -3141,8 +3751,7 @@ mod tests {
         let mut cmdline = MICROVM_CONSOLE_COMMAND_LINE.to_owned();
         append_microvm_virtio_discovery(
             &mut cmdline,
-            Some((&network, MICROVM_VIRTIO_NET_KVM_IRQ, None, None)),
-            true,
+            Some((&network, None, None)),
             std::slice::from_ref(&aggregate),
             true,
             true,
@@ -3153,10 +3762,10 @@ mod tests {
             cmdline,
             format!(
                 "{MICROVM_CONSOLE_COMMAND_LINE} \
-                 virtio_mmio.device=0x1000@0xd0000000:10 \
-                 virtio_mmio.device=0x1000@0xd0001000:6 \
-                 virtio_mmio.device=0x1000@0xd0002000:7 \
-                 virtio_mmio.device=0x1000@0xd0007000:3 \
+                 virtio_mmio.device=0x1000@0xd0000000:16 \
+                 virtio_mmio.device=0x1000@0xd0001000:17 \
+                 virtio_mmio.device=0x1000@0xd0002000:18 \
+                 virtio_mmio.device=0x1000@0xd0007000:23 \
                  {MICROVM_CONTROL_TTY_COMMAND_LINE} \
                  virtnet_ip=10.0.0.2 virtnet_mask=255.255.255.0 virtnet_gw=10.0.0.1 \
                  virtnet_ip6=fd00::a00:2/120 virtnet_gw6=fd00::a00:1 \
@@ -3170,122 +3779,56 @@ mod tests {
             filesystem("/opt/hostedtoolcache", MicrovmFilesystemAccess::ReadOnly),
         ];
         let mut cmdline = MICROVM_BASE_COMMAND_LINE.to_owned();
-        append_microvm_virtio_discovery(
-            &mut cmdline,
-            None,
-            true,
-            &filesystems[..1],
-            false,
-            false,
-            &[],
-        )
-        .unwrap();
+        append_microvm_virtio_discovery(&mut cmdline, None, &filesystems[..1], false, false, &[])
+            .unwrap();
         assert_eq!(
             cmdline,
             format!(
-                "{MICROVM_BASE_COMMAND_LINE} virtio_mmio.device=0x1000@0xd0001000:6 \
+                "{MICROVM_BASE_COMMAND_LINE} virtio_mmio.device=0x1000@0xd0001000:17 \
                  virtfs_dir=/workspace virtfs_tag=microvm virtfs_mode=rw"
             )
         );
 
-        for filesystem_slot in [false, true] {
-            let mut cmdline = MICROVM_BASE_COMMAND_LINE.to_owned();
-            assert!(
-                append_microvm_virtio_discovery(
-                    &mut cmdline,
-                    None,
-                    filesystem_slot,
-                    &filesystems,
-                    false,
-                    false,
-                    &[]
-                )
+        let mut cmdline = MICROVM_BASE_COMMAND_LINE.to_owned();
+        assert!(
+            append_microvm_virtio_discovery(&mut cmdline, None, &filesystems, false, false, &[])
                 .is_err()
-            );
-        }
+        );
         assert!(build_microvm_command_line(&["virtfs_aggregate=1".to_owned()], false).is_err());
     }
 
     #[test]
     fn microvm_sandbox_block_validation_rejects_invalid_layouts() {
-        assert!(
-            validate_microvm_sandbox_blocks(
-                &[MicrovmSandboxBlockConfig {
-                    role: MicrovmSandboxBlockRole::Scratch,
-                    read_only: true,
-                }],
-                false
-            )
-            .is_err()
-        );
-        assert!(
-            validate_microvm_sandbox_blocks(
-                &[
-                    MicrovmSandboxBlockConfig {
-                        role: MicrovmSandboxBlockRole::Runtime,
-                        read_only: true,
-                    },
-                    MicrovmSandboxBlockConfig {
-                        role: MicrovmSandboxBlockRole::Distro,
-                        read_only: true,
-                    },
-                    MicrovmSandboxBlockConfig {
-                        role: MicrovmSandboxBlockRole::Scratch,
-                        read_only: false,
-                    },
-                ],
-                false
-            )
-            .is_err()
-        );
-        assert!(
-            validate_microvm_sandbox_blocks(
-                &[
-                    MicrovmSandboxBlockConfig {
-                        role: MicrovmSandboxBlockRole::Distro,
-                        read_only: true,
-                    },
-                    MicrovmSandboxBlockConfig {
-                        role: MicrovmSandboxBlockRole::Distro,
-                        read_only: true,
-                    },
-                    MicrovmSandboxBlockConfig {
-                        role: MicrovmSandboxBlockRole::Scratch,
-                        read_only: false,
-                    },
-                ],
-                false
-            )
-            .is_err()
-        );
-        assert!(
-            validate_microvm_sandbox_blocks(
-                &[
-                    MicrovmSandboxBlockConfig {
-                        role: MicrovmSandboxBlockRole::Distro,
-                        read_only: true,
-                    },
-                    MicrovmSandboxBlockConfig {
-                        role: MicrovmSandboxBlockRole::Runtime,
-                        read_only: true,
-                    },
-                    MicrovmSandboxBlockConfig {
-                        role: MicrovmSandboxBlockRole::Custom,
-                        read_only: true,
-                    },
-                    MicrovmSandboxBlockConfig {
-                        role: MicrovmSandboxBlockRole::Scratch,
-                        read_only: false,
-                    },
-                    MicrovmSandboxBlockConfig {
-                        role: MicrovmSandboxBlockRole::Scratch,
-                        read_only: false,
-                    },
-                ],
-                false
-            )
-            .is_err()
-        );
+        let distro = MicrovmSandboxBlockConfig {
+            role: MicrovmSandboxBlockRole::Distro,
+            read_only: true,
+        };
+        let scratch = MicrovmSandboxBlockConfig {
+            role: MicrovmSandboxBlockRole::Scratch,
+            read_only: false,
+        };
+        let read_only_scratch = MicrovmSandboxBlockConfig {
+            read_only: true,
+            ..scratch
+        };
+        for (blocks, error) in [
+            (vec![read_only_scratch], "must be writable"),
+            (vec![scratch, distro], "unique and in fixed order"),
+            (vec![distro, distro], "unique and in fixed order"),
+            (
+                vec![distro, distro, scratch],
+                "at most one read-only distro layer and one writable scratch device",
+            ),
+            (
+                vec![distro, scratch, scratch],
+                "at most one read-only distro layer and one writable scratch device",
+            ),
+        ] {
+            let message = validate_microvm_sandbox_blocks(&blocks, false)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(error), "{blocks:?}: {message}");
+        }
     }
 
     #[test]
@@ -3315,17 +3858,15 @@ mod tests {
         assert!(validate_microvm_sandbox_blocks(&[distro, scratch], true).is_err());
 
         let mut cmdline = format!("{MICROVM_BASE_COMMAND_LINE} nvx_overlay_upper=ramfs");
-        append_microvm_virtio_discovery(&mut cmdline, None, false, &[], false, false, &[distro])
-            .unwrap();
-        assert!(cmdline.contains("virtio_mmio.device=0x1000@0xd0003000:4"));
-        assert!(!cmdline.contains("virtio_mmio.device=0x1000@0xd0006000:11"));
+        append_microvm_virtio_discovery(&mut cmdline, None, &[], false, false, &[distro]).unwrap();
+        assert!(cmdline.contains("virtio_mmio.device=0x1000@0xd0003000:19"));
+        assert!(!cmdline.contains("virtio_mmio.device=0x1000@0xd0006000:22"));
 
         let mut cmdline = format!("{MICROVM_BASE_COMMAND_LINE} nvx_overlay_upper");
         assert!(
             append_microvm_virtio_discovery(
                 &mut cmdline,
                 None,
-                false,
                 &[],
                 false,
                 false,

@@ -1,10 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Tests for volumes that resolve paths without following symbolic links.
+//! Tests that volumes resolve paths without following symbolic links.
 
 use super::LxVolume;
-use super::confine::Resolver;
 use crate::LxCreateOptions;
 use crate::LxVolumeOptions;
 use crate::SetAttributes;
@@ -42,19 +41,16 @@ impl Fixture {
         }
     }
 
-    /// Returns a confined volume for every resolver that this kernel supports.
+    /// Returns volumes with and without `confine_paths`, which has no effect on Unix.
     fn volumes(&self) -> Vec<LxVolume> {
-        let mut options = LxVolumeOptions::new();
-        options.confine_paths(true);
-        let mut volumes = Vec::new();
-        let probed = LxVolume::new(&self.root, &options).unwrap();
-        if probed.resolver == Some(Resolver::Openat2) {
-            volumes.push(probed);
-        }
-        let mut walk = LxVolume::new(&self.root, &options).unwrap();
-        walk.resolver = Some(Resolver::Walk);
-        volumes.push(walk);
-        volumes
+        [false, true]
+            .into_iter()
+            .map(|confine| {
+                let mut options = LxVolumeOptions::new();
+                options.confine_paths(confine);
+                LxVolume::new(&self.root, &options).unwrap()
+            })
+            .collect()
     }
 
     fn assert_outside_unchanged(&self) {
@@ -77,6 +73,18 @@ fn errno<T>(result: lx::Result<T>) -> i32 {
         Ok(_) => panic!("operation unexpectedly succeeded"),
         Err(error) => error.value(),
     }
+}
+
+/// Asserts that an operation failed at a symbolic link in its path.
+///
+/// Opening the parent of a path whose last parent component is a link fails with `ENOTDIR`, and
+/// resolving a link earlier in a path fails with `ELOOP`.
+fn assert_refused<T>(result: lx::Result<T>) {
+    let errno = errno(result);
+    assert!(
+        errno == lx::ELOOP || errno == lx::ENOTDIR,
+        "expected ELOOP or ENOTDIR, got {errno}"
+    );
 }
 
 fn attributes(update: impl FnOnce(&mut SetAttributes)) -> SetAttributes {
@@ -106,40 +114,28 @@ fn confined_paths_do_not_traverse_symlinks() {
             let fifo = LxCreateOptions::new(lx::S_IFIFO | 0o644, 0, 0);
             let directory = LxCreateOptions::new(0o755, 0, 0);
 
-            assert_eq!(errno(volume.lstat(&secret)), lx::ELOOP);
-            assert_eq!(errno(volume.open(&secret, lx::O_RDONLY, None)), lx::ELOOP);
-            assert_eq!(
-                errno(volume.open(&created, lx::O_WRONLY | lx::O_CREAT, Some(file))),
-                lx::ELOOP
-            );
-            assert_eq!(errno(volume.mkdir(&created, directory)), lx::ELOOP);
+            assert_refused(volume.lstat(&secret));
+            assert_refused(volume.open(&secret, lx::O_RDONLY, None));
+            assert_refused(volume.open(&created, lx::O_WRONLY | lx::O_CREAT, Some(file)));
+            assert_refused(volume.mkdir(&created, directory));
             let target = name(b"target");
             let link_options = LxCreateOptions::new(0, 0, 0);
-            assert_eq!(
-                errno(volume.symlink(&created, target, link_options)),
-                lx::ELOOP
-            );
-            assert_eq!(errno(volume.mknod(&created, fifo, 0)), lx::ELOOP);
-            assert_eq!(errno(volume.read_link(&secret)), lx::ELOOP);
-            assert_eq!(errno(volume.unlink(&secret, 0)), lx::ELOOP);
-            assert_eq!(
-                errno(volume.rename(&secret, Path::new("moved"), 0)),
-                lx::ELOOP
-            );
-            assert_eq!(errno(volume.link(&secret, Path::new("hard"))), lx::ELOOP);
+            assert_refused(volume.symlink(&created, target, link_options));
+            assert_refused(volume.mknod(&created, fifo, 0));
+            assert_refused(volume.read_link(&secret));
+            assert_refused(volume.unlink(&secret, 0));
+            assert_refused(volume.rename(&secret, Path::new("moved"), 0));
+            assert_refused(volume.link(&secret, Path::new("hard")));
             let truncate = attributes(|attr| attr.size = Some(0));
-            assert_eq!(errno(volume.set_attr(&secret, truncate)), lx::ELOOP);
+            assert_refused(volume.set_attr(&secret, truncate));
             let chmod = attributes(|attr| attr.mode = Some(0o600));
-            assert_eq!(errno(volume.set_attr(&secret, chmod)), lx::ELOOP);
-            assert_eq!(errno(volume.stat_fs(&secret)), lx::ELOOP);
+            assert_refused(volume.set_attr(&secret, chmod));
+            assert_refused(volume.stat_fs(&secret));
             let xattr = name(b"user.nvx");
-            assert_eq!(
-                errno(volume.set_xattr(&secret, xattr, b"value", 0)),
-                lx::ELOOP
-            );
-            assert_eq!(errno(volume.get_xattr(&secret, xattr, None)), lx::ELOOP);
-            assert_eq!(errno(volume.list_xattr(&secret, None)), lx::ELOOP);
-            assert_eq!(errno(volume.remove_xattr(&secret, xattr)), lx::ELOOP);
+            assert_refused(volume.set_xattr(&secret, xattr, b"value", 0));
+            assert_refused(volume.get_xattr(&secret, xattr, None));
+            assert_refused(volume.list_xattr(&secret, None));
+            assert_refused(volume.remove_xattr(&secret, xattr));
         }
         assert!(!fixture.root.join("moved").exists());
         assert!(!fixture.root.join("hard").exists());
@@ -345,29 +341,14 @@ fn swapped_directory_is_not_followed() {
         fs::rename(fixture.root.join("dir"), fixture.root.join("saved")).unwrap();
         symlink(&fixture.outside, fixture.root.join("dir")).unwrap();
 
-        assert_eq!(errno(volume.lstat(secret)), lx::ELOOP);
-        assert_eq!(errno(volume.open(secret, lx::O_RDWR, None)), lx::ELOOP);
+        assert_refused(volume.lstat(secret));
+        assert_refused(volume.open(secret, lx::O_RDWR, None));
         let chmod = attributes(|attr| attr.mode = Some(0o666));
-        assert_eq!(errno(volume.set_attr(secret, chmod)), lx::ELOOP);
-        assert_eq!(errno(volume.unlink(secret, 0)), lx::ELOOP);
+        assert_refused(volume.set_attr(secret, chmod));
+        assert_refused(volume.unlink(secret, 0));
 
         fs::remove_file(fixture.root.join("dir")).unwrap();
         fs::rename(fixture.root.join("saved"), fixture.root.join("dir")).unwrap();
     }
     fixture.assert_outside_unchanged();
-}
-
-#[test]
-fn unconfined_volume_still_follows_intermediate_symlinks() {
-    let fixture = Fixture::new();
-    symlink("../outside", fixture.root.join("relative")).unwrap();
-    let volume = LxVolume::new(&fixture.root, &LxVolumeOptions::new()).unwrap();
-    assert!(volume.resolver.is_none());
-    assert_eq!(
-        volume
-            .lstat(Path::new("relative/secret"))
-            .unwrap()
-            .file_size,
-        6
-    );
 }

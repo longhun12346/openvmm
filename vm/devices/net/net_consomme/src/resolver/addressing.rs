@@ -58,6 +58,7 @@ mod tests {
     fn handle(static_ipv4: bool) -> ConsommeHandle {
         ConsommeHandle {
             cidr: None,
+            params: Default::default(),
             static_ipv4: static_ipv4.then(|| StaticIpv4Config {
                 guest_ipv4: Ipv4Addr::new(10, 0, 0, 2),
                 prefix_length: 24,
@@ -70,6 +71,7 @@ mod tests {
                 gateway_ipv6: "fd00::a00:1".parse().unwrap(),
             }),
             ports: Vec::new(),
+            internal_dns: true,
             recv: None,
             allow_host_local_access: Some(false),
             map_gateway_to_host_loopback: Some(false),

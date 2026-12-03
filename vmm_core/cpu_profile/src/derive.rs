@@ -19,15 +19,17 @@
 //!    management, performance monitoring, debug, SGX, RDT, PT, CET, key
 //!    locker) are cleared, in AMD profiles also where AMD enumerates them
 //!    (SVM, IBS, LWP, the performance counter extensions, MONITORX, RDPRU,
-//!    PPIN, CPPC, and the like). AMD's speculation controls and immunities
-//!    stay, those of `0x80000021` included, but for what KVM cannot present:
-//!    `BTC_NO` goes, and PSFD stays only beside a `SPEC_CTRL` control
+//!    PPIN, CPPC, and the like), and so is AVX10, whose leaf `0x24` keeps no
+//!    data ([`AVX10`]). AMD's speculation controls and immunities stay, those
+//!    of `0x80000021` included, but for what KVM cannot present: `BTC_NO`
+//!    goes, and PSFD stays only beside a `SPEC_CTRL` control
 //!    ([`has_spec_ctrl_control`]). Intel's enumerations of its speculation
 //!    controls and `IA32_ARCH_CAPABILITIES`, which KVM adds on AMD hosts
 //!    ([`INTEL_SPECULATION_ENUMERATIONS`]), go too.
 //! 3. The XSAVE features are the intersection, within [`ALLOWED_XCR0`], and
 //!    the XSAVE leaf is rebuilt from them; every host must agree on the
-//!    layout. A feature whose XSAVE state is not enabled is cleared.
+//!    layout. A feature whose XSAVE state is not enabled is cleared, AMX's
+//!    too, whose tile states [`ALLOWED_XCR0`] never enables.
 //! 4. The brand string is generic per generation, such as
 //!    `Intel(R) Xeon(R) Processor (<display name>)`,
 //!    `Intel(R) Core(TM) Processor (<display name>)`, or
@@ -48,6 +50,14 @@
 //! host that OpenVMM runs on, for `--cpu-profile host`: a development profile
 //! that serves only that host's CPU model and stepping, and that no catalog
 //! pins.
+//!
+//! The policy sets and clears bits and zeroes leaves, so a profile that it
+//! produced is a fixed point of it. A restore uses that to check the host
+//! profile that a snapshot carries, a document as trustworthy as the
+//! snapshot ([`host_profile_for_restore`](crate::host_profile_for_restore)):
+//! it applies the policy's own rules to the profile and refuses a profile that
+//! they would change, so the rules that it checks cannot drift apart from the
+//! derivation's.
 
 use crate::Hex32;
 use crate::Hex64;
@@ -71,7 +81,9 @@ use crate::profile::describe_leaf;
 use crate::profile::pinned_mask;
 use crate::signature::HostCpuSignature;
 use crate::signature::decode_signature;
+use crate::surface::REGISTERS;
 use crate::surface::RegisterClass;
+use crate::surface::bits_phrase;
 use crate::surface::field_value;
 use crate::surface::register_class;
 use crate::vendor::CpuVendor;
@@ -116,7 +128,9 @@ pub const AMD_DATA_LEAVES: [u32; 4] = [
 ];
 
 /// The XCR0 bits a profile may enable: x87, SSE, AVX, MPX, AVX-512, and
-/// PKRU. AMX needs dynamic XSAVE permissions that no backend grants yet.
+/// PKRU. Not AMX's tile states: KVM enables them only with a dynamic XSAVE
+/// permission, which OpenVMM does not request, and a profile is the same on
+/// every backend, so profiles clear AMX's features too.
 pub const ALLOWED_XCR0: u64 = 0x2ff;
 
 /// The IA32_XSS bits a profile may enable: none yet.
@@ -150,6 +164,12 @@ pub const AMD_BTC_NO: u32 = 1 << 29;
 /// controls in `0x80000008` EBX and have no `IA32_ARCH_CAPABILITIES`, so AMD
 /// profiles clear them.
 pub const INTEL_SPECULATION_ENUMERATIONS: u32 = 1 << 26 | 1 << 27 | 1 << 29 | 1 << 31;
+
+/// `CPUID.(7,1):EDX[19]`, AVX10, whose version and vector lengths leaf `0x24`
+/// enumerates. Profiles clear it, because leaf `0x24` is not a data leaf:
+/// AVX10.1, its first version, has no instruction that the AVX-512 feature
+/// bits, which stay, do not enumerate.
+pub const AVX10: u32 = 1 << 19;
 
 /// Returns whether a CPUID whose `CPUID.(7,0):EDX` is `leaf7_edx` and whose
 /// `CPUID.0x80000008:EBX` is `ext8_ebx` enumerates a `SPEC_CTRL` control, as
@@ -197,7 +217,7 @@ impl KnownGeneration {
 }
 
 /// The generations profiles exist for.
-pub const KNOWN_GENERATIONS: [KnownGeneration; 7] = [
+pub const KNOWN_GENERATIONS: [KnownGeneration; 8] = [
     KnownGeneration {
         vendor: CpuVendor::Intel,
         name: "skylake-sp",
@@ -219,6 +239,14 @@ pub const KNOWN_GENERATIONS: [KnownGeneration; 7] = [
         cpus: &[(6, 207, [0, 15])],
         description: "Intel Xeon Scalable, fifth generation (Emerald Rapids)",
         brand: "Intel(R) Xeon(R) Processor (Emerald Rapids)",
+    },
+    KnownGeneration {
+        vendor: CpuVendor::Intel,
+        name: "graniterapids",
+        // Granite Rapids-AP and -SP (173). Granite Rapids-D is model 174.
+        cpus: &[(6, 173, [0, 15])],
+        description: "Intel Xeon 6 with P-cores (Granite Rapids)",
+        brand: "Intel(R) Xeon(R) Processor (Granite Rapids)",
     },
     KnownGeneration {
         vendor: CpuVendor::Intel,
@@ -806,6 +834,8 @@ fn apply_policy(vendor: CpuVendor, combined: &Table) -> Result<Table, DeriveErro
         0,
         1 << 15 | 1 << 18 | 1 << 19 | 1 << 20,
     );
+    // CPUID.(7,1): no AVX10, whose leaf 0x24 keeps no data.
+    edit(&mut leaves, (0x7, Some(1)), 3, 0, AVX10);
     // CPUID.0x80000001: RDTSCP (time ABI).
     require(
         &leaves,
@@ -927,11 +957,20 @@ fn apply_policy(vendor: CpuVendor, combined: &Table) -> Result<Table, DeriveErro
 }
 
 /// Clears the features whose XSAVE state `xcr0` does not enable.
+///
+/// MSHV and WHP derive a partition's processor features from the profile's
+/// CPUID bits ([`hv_banks::profile_features`]), so a feature that stayed
+/// without its state would still be the partition's. AMX's would: on a
+/// Granite Rapids host, such a WHP partition presents AMX's XSAVE components
+/// (`0xd.17` and `0xd.18`) and tile palette (`0x1d.1`), which the profile
+/// does not list, and a cold boot fails with `E_CPU_UNLISTED`
+/// (microsoft/nvx#1055).
 fn clear_stateless_features(leaves: &mut Table, xcr0: u64) {
     const AVX: u64 = 1 << 2;
     const MPX: u64 = 3 << 3;
     const AVX512: u64 = 7 << 5;
     const PKRU: u64 = 1 << 9;
+    const AMX: u64 = 3 << 17;
     let enabled = |state: u64| xcr0 & state == state;
     if let Some(value) = leaves.get_mut(&(0x1, None)) {
         if !enabled(AVX) {
@@ -960,6 +999,10 @@ fn clear_stateless_features(leaves: &mut Table, xcr0: u64) {
             // PKU.
             value[2] &= !(1 << 3);
         }
+        if !enabled(AMX) {
+            // AMX-BF16, AMX-TILE, and AMX-INT8.
+            value[3] &= !(1 << 22 | 1 << 24 | 1 << 25);
+        }
     }
     if let Some(value) = leaves.get_mut(&(0x7, Some(1))) {
         if !enabled(AVX) {
@@ -970,7 +1013,111 @@ fn clear_stateless_features(leaves: &mut Table, xcr0: u64) {
             // AVX512-BF16.
             value[0] &= !(1 << 5);
         }
+        if !enabled(AMX) {
+            // AMX-FP16 and AMX-COMPLEX.
+            value[0] &= !(1 << 21);
+            value[3] &= !(1 << 8);
+        }
     }
+}
+
+/// Returns every way in which `profile`, a valid profile, falls outside the
+/// derivation's policy on the CPU features that a guest may see, each described
+/// for an error message, or nothing if it follows the policy.
+///
+/// The policy sets and clears bits and zeroes leaves, so a profile that the
+/// derivation produced is a fixed point of it, and a profile follows the
+/// policy exactly when applying it changes nothing. This applies
+/// [`apply_policy`], and [`clear_stateless_features`] with the profile's XCR0,
+/// to the profile's CPUID table and compares the result with the table, and
+/// checks that the XSAVE features stay within [`ALLOWED_XCR0`],
+/// [`ALLOWED_XSS`], and [`ALLOWED_XSAVE_EXTENSIONS`]. Those are the
+/// derivation's own rules, so a rule that it gains refuses a profile that lacks
+/// it.
+///
+/// The check covers what the policy decides, the features, and not the rest of
+/// what a derivation fixes, which is not features or which other checks bound:
+/// the layout of the XSAVE components, the pinned MSRs, and the guest physical
+/// address width are what the destination backend must support, so a profile
+/// cannot claim more than the backend presents
+/// ([`verify_support`](crate::verify_support)); the generation is checked
+/// against the host ([`check_generation`](crate::check_generation)); and the
+/// brand string, whose leaves the policy keeps, and the provenance are only
+/// informative.
+///
+/// The pinned profiles follow the policy, which the tests check, and so does
+/// every host profile that this OpenVMM derives. A host profile that a
+/// snapshot carries can fall outside it, because its document was edited, or
+/// because an OpenVMM whose policy differed derived it.
+pub(crate) fn policy_violations(profile: &CpuProfile) -> Vec<String> {
+    // `apply_policy` leaves out the XSAVE leaf, which the derivation rebuilds
+    // from the hosts' XSAVE information after it.
+    let table: Table = profile
+        .cpuid()
+        .iter()
+        .filter(|entry| entry.leaf.0 != 0xd)
+        .map(|entry| (entry.key(), entry.values()))
+        .collect();
+    let mut violations = match apply_policy(profile.cpu_vendor(), &table) {
+        Ok(mut allowed) => {
+            clear_stateless_features(&mut allowed, profile.xcr0());
+            table_differences(&table, &allowed)
+        }
+        Err(error) => vec![error.to_string()],
+    };
+    for (what, enabled, allowed) in [
+        ("XCR0", profile.xcr0(), ALLOWED_XCR0),
+        ("IA32_XSS", profile.xss(), ALLOWED_XSS),
+        (
+            "CPUID.(0xd,1):EAX",
+            profile.lookup(0xd, 1)[0].into(),
+            ALLOWED_XSAVE_EXTENSIONS.into(),
+        ),
+    ] {
+        if enabled & !allowed != 0 {
+            violations.push(format!(
+                "{what} {enabled:#x} enables {:#x}, beyond the policy's {allowed:#x}",
+                enabled & !allowed
+            ));
+        }
+    }
+    violations
+}
+
+/// Returns each difference between the CPUID `table` of a profile and the
+/// `allowed` table that the derivation's policy makes of it: the bits that the
+/// policy clears and the profile sets, the bits that the policy sets and the
+/// profile does not, and the entries that only one of them has.
+fn table_differences(table: &Table, allowed: &Table) -> Vec<String> {
+    let mut differences = Vec::new();
+    for &key in table.keys().chain(allowed.keys()).collect::<BTreeSet<_>>() {
+        let what = describe_leaf(key.0, key.1);
+        match (table.get(&key), allowed.get(&key)) {
+            (Some(value), Some(want)) => {
+                for (register, name) in REGISTERS.iter().enumerate() {
+                    let set = value[register] & !want[register];
+                    if set != 0 {
+                        differences.push(format!(
+                            "{what} {name} {} set, which the policy clears",
+                            bits_phrase(set.into())
+                        ));
+                    }
+                    let clear = !value[register] & want[register];
+                    if clear != 0 {
+                        differences.push(format!(
+                            "{what} {name} {} clear, which the policy sets",
+                            bits_phrase(clear.into())
+                        ));
+                    }
+                }
+            }
+            (Some(_), None) => differences.push(format!(
+                "{what} is listed, but the policy lists no such entry"
+            )),
+            (None, _) => differences.push(format!("{what} is not listed, but the policy lists it")),
+        }
+    }
+    differences
 }
 
 /// Returns the CPUID brand string leaves `0x80000002..=0x80000004` for
@@ -991,14 +1138,25 @@ fn brand_leaves(brand: &str) -> [[u32; 4]; 3] {
 mod tests {
     use super::*;
     use crate::cpuid::CpuidEntry;
+    use crate::test_support::GRANITE_RAPIDS_WHP_HOST;
     use crate::test_support::fingerprint;
     use crate::test_support::fingerprint_with;
     use crate::test_support::genoa_kvm_entries;
+    use crate::test_support::genoa_mshv_fingerprint;
+    use crate::test_support::genoa_whp_fingerprint;
+    use crate::test_support::granite_rapids_kvm_fingerprint;
+    use crate::test_support::granite_rapids_whp_entries;
+    use crate::test_support::granite_rapids_whp_fingerprint;
     use crate::test_support::host_fingerprint;
     use crate::test_support::milan_whp_entries;
     use crate::test_support::profile;
     use crate::test_support::profile_entries;
     use crate::test_support::turin_kvm_entries;
+    use crate::test_support::turin_kvm_linux_6_8_fingerprint;
+    use crate::test_support::turin_kvm_linux_7_fingerprint;
+    use crate::test_support::turin_whp_fingerprint;
+    use crate::test_support::turin_whp_server_2022_fingerprint;
+    use hvdef::HvX64PartitionProcessorXsaveFeatures as XsaveBank;
     use test_with_tracing::test;
 
     const ICELAKE: &str = "intel.icelake-sp.v1";
@@ -1040,9 +1198,14 @@ mod tests {
     fn rederiving_a_pinned_profile_reproduces_it() {
         for pinned in crate::pinned_profiles() {
             let known = generation(&pinned.generation().name);
+            let revision = pinned
+                .id()
+                .rsplit_once(".v")
+                .and_then(|(_, revision)| revision.parse().ok())
+                .unwrap();
             let derived = derive_profile(
                 known,
-                1,
+                revision,
                 &[fingerprint(pinned, "kvm"), fingerprint(pinned, "whp")],
             )
             .unwrap();
@@ -1201,6 +1364,112 @@ mod tests {
         assert_eq!(derived.xsave_components().len(), 1);
     }
 
+    /// AMX's tile states are outside [`ALLOWED_XCR0`], so a profile clears
+    /// AMX's features too. The WHP of a Granite Rapids host offers AMX
+    /// (`test_support::GRANITE_RAPIDS_WHP_CPUID`), and a WHP partition takes
+    /// its processor features from its profile's CPUID bits, so the partition
+    /// of that host's host profile now enables no AMX state either. With
+    /// AMX's features set, it presented AMX's XSAVE components and tile
+    /// palette outside the profile, and every cold boot failed with
+    /// `E_CPU_UNLISTED` (microsoft/nvx#1055).
+    #[test]
+    fn a_profile_has_no_amx_without_its_xsave_states() {
+        const AMX_7_0_EDX: u32 = 1 << 22 | 1 << 24 | 1 << 25;
+        const AMX_FP16: u32 = 1 << 21;
+        let whp = granite_rapids_whp_fingerprint();
+        // The fixture is the fingerprint that the issue posted.
+        assert_eq!(
+            whp.surface_digest,
+            "sha256:6ea62e2941525b3ab863bc98f916753f8e2634445cf63a8dc704d80feb96b29d"
+        );
+        let offered = |leaf, subleaf| cpuid::lookup(&whp.backend.cpuid, leaf, subleaf).unwrap();
+        assert_eq!(offered(7, 0)[3] & AMX_7_0_EDX, AMX_7_0_EDX);
+        assert_eq!(offered(7, 1)[0] & AMX_FP16, AMX_FP16);
+        assert_eq!(whp.backend.xsave.xcr0_supported.0 & 3 << 17, 3 << 17);
+        let available = XsaveBank::from(GRANITE_RAPIDS_WHP_HOST.xsave);
+        assert!(available.amx_tile_support() && available.amx_fp16_support());
+
+        let host = derive_host_profile(&whp).unwrap();
+        assert_eq!(host.xcr0(), 0xe7);
+        assert_eq!(host.lookup(7, 0)[3] & AMX_7_0_EDX, 0);
+        assert_eq!(host.lookup(7, 1)[0] & AMX_FP16, 0);
+        // The other features of leaf 7.0 EDX stay: FSRM, SERIALIZE,
+        // TSXLDTRK, AVX512-FP16, and IA32_ARCH_CAPABILITIES. CET's IBT goes,
+        // as on every host.
+        assert_eq!(
+            host.lookup(7, 0)[3],
+            1 << 4 | 1 << 14 | 1 << 16 | 1 << 23 | 1 << 29
+        );
+        let features = hv_banks::profile_features(&host, GRANITE_RAPIDS_WHP_HOST).unwrap();
+        let xsave = XsaveBank::from(features.xsave);
+        assert!(!xsave.amx_tile_support(), "{xsave:?}");
+        assert!(!xsave.amx_bf16_support(), "{xsave:?}");
+        assert!(!xsave.amx_int8_support(), "{xsave:?}");
+        assert!(!xsave.amx_fp16_support(), "{xsave:?}");
+        assert!(!xsave.xfd_support(), "{xsave:?}");
+        assert!(xsave.avx512_support(), "{xsave:?}");
+
+        // AMX-COMPLEX, which this host does not offer, goes too.
+        const AMX_COMPLEX: u32 = 1 << 8;
+        assert_eq!(offered(7, 1)[3] & AMX_COMPLEX, 0);
+        let mut entries = granite_rapids_whp_entries();
+        set(&mut entries, 7, Some(1), 3, |edx| edx | AMX_COMPLEX);
+        let complex = derive_host_profile(&host_fingerprint("whp", entries)).unwrap();
+        assert_eq!(complex.lookup(7, 1)[3] & AMX_COMPLEX, 0);
+        assert_eq!(complex.lookup(7, 1)[3], host.lookup(7, 1)[3]);
+    }
+
+    /// Leaf `0x24` keeps no data, so a profile clears AVX10, which leaf
+    /// `0x24` describes, rather than enumerate AVX10 with version 0. The WHP
+    /// of the Granite Rapids host offers AVX10.1 at every vector length; its
+    /// host profile keeps the AVX-512 features, which enumerate every
+    /// instruction of AVX10.1, and its WHP partition has no AVX10.
+    #[test]
+    fn a_profile_has_no_avx10_without_its_leaf() {
+        let whp = granite_rapids_whp_fingerprint();
+        let offered = |leaf, subleaf| cpuid::lookup(&whp.backend.cpuid, leaf, subleaf).unwrap();
+        assert_eq!(offered(7, 1)[3] & AVX10, AVX10);
+        // Version 1, with 128-, 256-, and 512-bit vectors.
+        assert_eq!(offered(0x24, 0), [0, 0x7_0001, 0, 0]);
+        let available = XsaveBank::from(GRANITE_RAPIDS_WHP_HOST.xsave);
+        assert!(available.avx10_1_256_support() && available.avx10_1_512_support());
+
+        let host = derive_host_profile(&whp).unwrap();
+        assert_eq!(host.lookup(7, 1)[3] & AVX10, 0);
+        assert_eq!(host.lookup(0x24, 0), [0; 4]);
+        // AVX512F, DQ, IFMA, CD, BW, and VL; VBMI, VBMI2, GFNI, VAES,
+        // VPCLMULQDQ, VNNI, BITALG, and VPOPCNTDQ; FP16; and BF16 stay.
+        let avx512 = [
+            (
+                0,
+                1,
+                1 << 16 | 1 << 17 | 1 << 21 | 1 << 28 | 1 << 30 | 1 << 31,
+            ),
+            (
+                0,
+                2,
+                1 << 1 | 1 << 6 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 14,
+            ),
+            (0, 3, 1 << 23),
+            (1, 0, 1 << 5),
+        ];
+        for (subleaf, register, bits) in avx512 {
+            assert_eq!(
+                host.lookup(7, subleaf)[register] & bits,
+                bits,
+                "7.{subleaf}"
+            );
+        }
+        let features = hv_banks::profile_features(&host, GRANITE_RAPIDS_WHP_HOST).unwrap();
+        let xsave = XsaveBank::from(features.xsave);
+        assert!(!xsave.avx10_1_256_support(), "{xsave:?}");
+        assert!(!xsave.avx10_1_512_support(), "{xsave:?}");
+        assert!(
+            xsave.avx512_support() && xsave.avx512_fp16_support(),
+            "{xsave:?}"
+        );
+    }
+
     #[test]
     fn rejects_inconsistent_inputs() {
         let pinned = profile(ICELAKE);
@@ -1332,6 +1601,321 @@ mod tests {
         }
     }
 
+    /// Returns `profile` with register `register` of the entry for `leaf` and
+    /// `subleaf` changed by `edit`, which no validation checks.
+    fn with_register(
+        profile: &CpuProfile,
+        leaf: u32,
+        subleaf: Option<u32>,
+        register: usize,
+        edit: impl FnOnce(u32) -> u32,
+    ) -> CpuProfile {
+        let mut edited = profile.clone();
+        let value = &mut edited
+            .cpuid
+            .iter_mut()
+            .find(|entry| entry.key() == (leaf, subleaf))
+            .unwrap()
+            .value[register]
+            .0;
+        *value = edit(*value);
+        edited
+    }
+
+    /// Returns the fingerprints of the recorded hosts: the hosts of every
+    /// pinned profile, on KVM and WHP, and the recorded AMD and Granite Rapids
+    /// hosts of KVM, MSHV, and WHP, under the kernels and Windows releases that
+    /// they ran.
+    fn recorded_fingerprints() -> Vec<CpuFingerprint> {
+        let mut fingerprints = Vec::new();
+        for pinned in crate::pinned_profiles() {
+            for backend in ["kvm", "whp"] {
+                fingerprints.push(fingerprint(pinned, backend));
+            }
+        }
+        fingerprints.extend([
+            host_fingerprint("whp", milan_whp_entries()),
+            host_fingerprint("kvm", genoa_kvm_entries()),
+            genoa_mshv_fingerprint(),
+            genoa_whp_fingerprint(),
+            host_fingerprint("kvm", turin_kvm_entries()),
+            turin_kvm_linux_6_8_fingerprint(),
+            turin_kvm_linux_7_fingerprint(),
+            turin_whp_fingerprint(),
+            turin_whp_server_2022_fingerprint(),
+            granite_rapids_kvm_fingerprint(),
+            granite_rapids_whp_fingerprint(),
+        ]);
+        fingerprints
+    }
+
+    /// What this derivation produces follows its policy: every pinned profile,
+    /// and every host profile that it derives from a recorded host, Intel's
+    /// and AMD's, on every backend. A restore therefore refuses no snapshot
+    /// that this OpenVMM captured.
+    #[test]
+    fn derived_profiles_follow_the_policy() {
+        for pinned in crate::pinned_profiles() {
+            assert_eq!(
+                policy_violations(pinned),
+                Vec::<String>::new(),
+                "{}",
+                pinned.id()
+            );
+        }
+        for fingerprint in recorded_fingerprints() {
+            let host = derive_host_profile(&fingerprint).unwrap();
+            assert_eq!(
+                policy_violations(&host),
+                Vec::<String>::new(),
+                "{}",
+                host.description()
+            );
+        }
+    }
+
+    /// Whatever a host reports, the host profile that this derivation gives
+    /// for it follows the policy, so that a restore refuses no snapshot that
+    /// this OpenVMM captured, on any host: random bits of a recorded host's
+    /// CPUID, in every leaf but the ones that decide the vendor, the
+    /// generation, and how many leaves a profile lists, derive a profile or
+    /// fail to, and a profile that derives follows the policy.
+    #[test]
+    fn a_derived_host_profile_follows_the_policy_whatever_the_host_reports() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut derived = 0;
+        for recorded in recorded_fingerprints() {
+            for _ in 0..16 {
+                let mut fingerprint = recorded.clone();
+                let mut flipped = Vec::new();
+                for _ in 0..1 + next() % 8 {
+                    let entries = &mut fingerprint.backend.cpuid;
+                    let index = (next() % entries.len() as u64) as usize;
+                    let (leaf, subleaf) = entries[index].key();
+                    let (register, bit) = ((next() % 4) as usize, next() % 32);
+                    if matches!(leaf, 0 | 0xd | 0x8000_0000) || (leaf, register) == (1, 0) {
+                        continue;
+                    }
+                    set(entries, leaf, subleaf, register, |value| value ^ 1 << bit);
+                    flipped.push((describe_leaf(leaf, subleaf), register, bit));
+                }
+                if let Ok(host) = derive_host_profile(&fingerprint) {
+                    derived += 1;
+                    assert_eq!(
+                        policy_violations(&host),
+                        Vec::<String>::new(),
+                        "{} with {flipped:?}",
+                        host.description()
+                    );
+                }
+            }
+        }
+        assert!(derived > 100, "{derived} derived");
+    }
+
+    /// A profile follows the policy only if it gives the guest none of the
+    /// features that the derivation withholds, whatever the hosts offer. These
+    /// are CPUID's bits of virtualization (VMX and SVM), power management and
+    /// thermal control, monitoring and debug, secure enclaves, resource
+    /// director technology, processor trace, control-flow enforcement, key
+    /// locker, hybrid and PCONFIG, architectural LBR, and AVX10, as the
+    /// Intel SDM and the AMD APM define them, and AMD's instruction-based
+    /// sampling, lightweight profiling, and `MONITORX`.
+    #[test]
+    fn a_profile_that_gives_the_guest_a_withheld_feature_is_outside_the_policy() {
+        // Leaf, subleaf, register, bit, and the feature, in the profile of
+        // either vendor.
+        const WITHHELD: [(u32, Option<u32>, usize, u32, &str); 25] = [
+            (0x1, None, 2, 2, "DTES64"),
+            (0x1, None, 2, 3, "MONITOR"),
+            (0x1, None, 2, 4, "DS-CPL"),
+            (0x1, None, 2, 5, "VMX"),
+            (0x1, None, 2, 6, "SMX"),
+            (0x1, None, 2, 7, "EIST"),
+            (0x1, None, 2, 8, "TM2"),
+            (0x1, None, 2, 11, "SDBG"),
+            (0x1, None, 2, 14, "xTPR update control"),
+            (0x1, None, 2, 15, "PDCM"),
+            (0x1, None, 2, 18, "DCA"),
+            (0x1, None, 2, 24, "TSC-deadline"),
+            (0x1, None, 3, 21, "DS"),
+            (0x1, None, 3, 22, "ACPI"),
+            (0x1, None, 3, 29, "TM"),
+            (0x1, None, 3, 31, "PBE"),
+            (0x7, Some(0), 1, 1, "IA32_TSC_ADJUST"),
+            (0x7, Some(0), 1, 2, "SGX"),
+            (0x7, Some(0), 1, 12, "RDT-M"),
+            (0x7, Some(0), 1, 15, "RDT-A"),
+            (0x7, Some(0), 1, 25, "Intel PT"),
+            (0x7, Some(0), 2, 7, "CET shadow stacks"),
+            (0x7, Some(0), 2, 23, "key locker"),
+            (0x7, Some(0), 2, 30, "SGX launch control"),
+            (0x7, Some(0), 3, 20, "CET IBT"),
+        ];
+        const WITHHELD_BY_INTEL: [(u32, Option<u32>, usize, u32, &str); 4] = [
+            (0x7, Some(0), 3, 15, "hybrid"),
+            (0x7, Some(0), 3, 18, "PCONFIG"),
+            (0x7, Some(0), 3, 19, "architectural LBR"),
+            (0x7, Some(1), 3, 19, "AVX10"),
+        ];
+        const WITHHELD_BY_AMD: [(u32, Option<u32>, usize, u32, &str); 6] = [
+            (0x8000_0001, None, 2, 2, "SVM"),
+            (0x8000_0001, None, 2, 10, "IBS"),
+            (0x8000_0001, None, 2, 12, "SKINIT"),
+            (0x8000_0001, None, 2, 13, "watchdog timer"),
+            (0x8000_0001, None, 2, 15, "LWP"),
+            (0x8000_0001, None, 2, 29, "MONITORX"),
+        ];
+        let intel =
+            derive_host_profile(&fingerprint(profile("intel.graniterapids.v1"), "kvm")).unwrap();
+        let amd = derive_host_profile(&host_fingerprint("whp", milan_whp_entries())).unwrap();
+        for (host, withheld) in [
+            (&intel, [&WITHHELD[..], &WITHHELD_BY_INTEL[..]].concat()),
+            (&amd, [&WITHHELD[..], &WITHHELD_BY_AMD[..]].concat()),
+        ] {
+            assert_eq!(policy_violations(host), Vec::<String>::new());
+            for (leaf, subleaf, register, bit, feature) in withheld {
+                let edited = with_register(host, leaf, subleaf, register, |value| {
+                    assert_eq!(value & 1 << bit, 0, "{feature}");
+                    value | 1 << bit
+                });
+                assert_eq!(
+                    policy_violations(&edited),
+                    [format!(
+                        "{} {} bit {bit} is set, which the policy clears",
+                        describe_leaf(leaf, subleaf),
+                        REGISTERS[register]
+                    )],
+                    "{} with {feature}",
+                    host.id()
+                );
+            }
+        }
+    }
+
+    /// The bits that the policy sets, which the time ABI requires, are bits
+    /// that the profile must have: without the hypervisor bit, a guest runs
+    /// as if on hardware.
+    #[test]
+    fn a_profile_that_lacks_a_bit_that_the_policy_sets_is_outside_it() {
+        let host =
+            derive_host_profile(&fingerprint(profile("intel.graniterapids.v1"), "kvm")).unwrap();
+        let edited = with_register(&host, 0x1, None, 2, |ecx| ecx & !(1 << 31));
+        assert_eq!(
+            policy_violations(&edited),
+            ["CPUID 0x1 ECX bit 31 is clear, which the policy sets"]
+        );
+    }
+
+    /// The policy's other parts: the data leaves, the features whose XSAVE
+    /// state is not enabled, the XSAVE state, and PSFD.
+    #[test]
+    fn the_policys_other_parts_are_checked() {
+        let intel =
+            derive_host_profile(&fingerprint(profile("intel.graniterapids.v1"), "kvm")).unwrap();
+        let amd = derive_host_profile(&host_fingerprint("whp", milan_whp_entries())).unwrap();
+
+        // A leaf that keeps no data, Intel PT's, has data, and lists a
+        // subleaf that the policy does not list.
+        let mut pt = with_register(&intel, 0x14, Some(0), 1, |ebx| ebx | 1);
+        assert_eq!(
+            policy_violations(&pt),
+            ["CPUID 0x14.0 EBX bit 0 is set, which the policy clears"]
+        );
+        pt = with_register(&pt, 0x14, Some(0), 0, |eax| eax | 1);
+        pt.cpuid
+            .push(CpuidLeafValue::new(0x14, Some(1), [0; 4], [!0; 4]));
+        assert_eq!(
+            policy_violations(&pt),
+            [
+                "CPUID 0x14.0 EAX bit 0 is set, which the policy clears",
+                "CPUID 0x14.0 EBX bit 0 is set, which the policy clears",
+                "CPUID 0x14.1 is listed, but the policy lists no such entry",
+            ]
+        );
+
+        // The AVX-512 features, without their XSAVE state.
+        let mut no_avx512 = intel.clone();
+        assert_eq!(intel.xcr0() & 7 << 5, 7 << 5);
+        no_avx512.xcr0 = Hex64(intel.xcr0() & !(7 << 5));
+        let violations = policy_violations(&no_avx512);
+        assert!(!violations.is_empty());
+        for violation in &violations {
+            assert!(
+                violation.contains(" set, which the policy clears"),
+                "{violation}"
+            );
+        }
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.starts_with("CPUID 0x7.0 EBX bits 16, ")),
+            "{violations:?}"
+        );
+
+        // XSAVE state beyond the policy's: AMX's TILECFG in XCR0, CET's user
+        // state in IA32_XSS, and XFD in the XSAVE extensions.
+        let mut xsave = intel.clone();
+        xsave.xcr0 = Hex64(intel.xcr0() | 1 << 17);
+        assert_eq!(
+            policy_violations(&xsave),
+            [format!(
+                "XCR0 {:#x} enables 0x20000, beyond the policy's 0x2ff",
+                intel.xcr0() | 1 << 17
+            )]
+        );
+        xsave.xcr0 = intel.xcr0;
+        xsave.xss = Hex64(1 << 11);
+        assert_eq!(
+            policy_violations(&xsave),
+            ["IA32_XSS 0x800 enables 0x800, beyond the policy's 0x0"]
+        );
+        let xfd = with_register(&intel, 0xd, Some(1), 0, |eax| eax | 1 << 4);
+        assert_eq!(
+            policy_violations(&xfd),
+            ["CPUID.(0xd,1):EAX 0x1f enables 0x10, beyond the policy's 0xf"]
+        );
+
+        // PSFD, a bit of SPEC_CTRL, without a control to reach SPEC_CTRL: the
+        // Milan host's WHP offers no control.
+        assert!(!has_spec_ctrl_control(
+            amd.lookup(0x7, 0)[3],
+            amd.lookup(0x8000_0008, 0)[1]
+        ));
+        let psfd = with_register(&amd, 0x8000_0008, None, 1, |ebx| ebx | AMD_PSFD);
+        assert_eq!(
+            policy_violations(&psfd),
+            ["CPUID 0x80000008 EBX bit 28 is set, which the policy clears"]
+        );
+        // With one, it is allowed.
+        let psfd = with_register(&psfd, 0x8000_0008, None, 1, |ebx| ebx | 1 << 14);
+        assert_eq!(policy_violations(&psfd), Vec::<String>::new());
+    }
+
+    /// The vendor decides which AMD rules apply: AMD's features and leaves
+    /// that Intel profiles keep, as the derivation keeps them
+    /// (`the_amd_rules_leave_intel_profiles_unchanged`), stay allowed there,
+    /// and the check refuses them in an AMD profile.
+    #[test]
+    fn the_amd_rules_apply_only_to_amd_profiles() {
+        let intel =
+            derive_host_profile(&fingerprint(profile("intel.alderlake.v1"), "whp")).unwrap();
+        let amd = derive_host_profile(&host_fingerprint("whp", milan_whp_entries())).unwrap();
+        // MONITORX, which AMD profiles clear.
+        let monitorx = |host| with_register(host, 0x8000_0001, None, 2, |ecx| ecx | 1 << 29);
+        assert_eq!(policy_violations(&monitorx(&intel)), Vec::<String>::new());
+        assert_eq!(
+            policy_violations(&monitorx(&amd)),
+            ["CPUID 0x80000001 ECX bit 29 is set, which the policy clears"]
+        );
+    }
+
     /// Returns the profile of AMD's Milan generation that `fingerprints`
     /// derive, as the catalog pins it.
     fn derive_milan(fingerprints: &[CpuFingerprint]) -> Result<CpuProfile, DeriveError> {
@@ -1417,6 +2001,310 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    /// The pinned Granite Rapids profile is the policy's profile of the hosts
+    /// it was derived from, Intel Xeon 6973P-C VMs on Azure: the WHP of a
+    /// runner of microsoft/nvx#1055 (`test_support::GRANITE_RAPIDS_WHP_CPUID`)
+    /// and the KVM of a GitHub-hosted Actions runner
+    /// (`GRANITE_RAPIDS_KVM_CPUID`), whose surface a second such runner
+    /// shared. It has neither AMX, whose tile states the KVM fingerprint
+    /// lacks and the policy never enables, nor AVX10, nor CET, which only WHP
+    /// offers, and both hosts support it.
+    #[test]
+    fn the_granite_rapids_profile_is_its_hosts_derivation() {
+        let pinned = profile("intel.graniterapids.v1");
+        let kvm = granite_rapids_kvm_fingerprint();
+        let whp = granite_rapids_whp_fingerprint();
+        let derived = derive_profile(
+            generation("graniterapids"),
+            1,
+            &[kvm.clone(), kvm.clone(), whp.clone()],
+        )
+        .unwrap();
+        assert_eq!(derived.id(), pinned.id());
+        assert_eq!(derived.description(), pinned.description());
+        assert_eq!(derived.generation(), pinned.generation());
+        assert_eq!(derived.cpuid(), pinned.cpuid());
+        assert_eq!(derived.xcr0(), pinned.xcr0());
+        assert_eq!(derived.xss(), pinned.xss());
+        assert_eq!(derived.xsave_components(), pinned.xsave_components());
+        assert_eq!(
+            derived.physical_address_width(),
+            pinned.physical_address_width()
+        );
+        assert_eq!(derived.msrs(), pinned.msrs());
+        assert_eq!(
+            derived
+                .provenance()
+                .sources
+                .iter()
+                .map(|source| (source.backend.as_str(), source.hosts))
+                .collect::<Vec<_>>(),
+            [("kvm", 2), ("whp", 1)]
+        );
+        assert_eq!(brand(pinned), "Intel(R) Xeon(R) Processor (Granite Rapids)");
+
+        assert_eq!(pinned.xcr0(), 0xe7);
+        assert_eq!(
+            pinned.lookup(7, 0)[3] & (1 << 20 | 1 << 22 | 1 << 24 | 1 << 25),
+            0
+        );
+        assert_eq!(pinned.lookup(7, 1)[0] & 1 << 21, 0);
+        assert_eq!(pinned.lookup(7, 1)[3] & AVX10, 0);
+        assert_eq!(pinned.lookup(0x24, 0), [0; 4]);
+        // The immunities that both KVM and WHP's banks present: neither
+        // GDS_NO nor SKIP_L1DFL_VMENTRY, which only KVM presents.
+        assert_eq!(
+            pinned.msr(IA32_ARCH_CAPABILITIES),
+            Some((0x0800_e121, ARCH_CAPABILITIES_PINNED_MASK))
+        );
+        for host in [&kvm, &whp] {
+            let surface = crate::HostCpuSurface::from_fingerprint(&host.backend);
+            assert_eq!(
+                crate::support_violations(pinned, &surface),
+                Vec::<String>::new(),
+                "{}",
+                host.backend.name
+            );
+        }
+    }
+
+    /// `amd.genoa.v2` is the policy's profile of the KVM host that
+    /// `amd.genoa.v1` derives from and of an Azure VM with the same CPU whose
+    /// MSHV enumerates the basic leaves only up to 0xD and presents nothing
+    /// in `0x80000021` (`test_support::GENOA_MSHV_CPUID`): v1 without
+    /// `LFENCE` serialization, the TSA immunities, and the zero basic leaves
+    /// above 0xD. Both hosts support it, and the MSHV host does not support
+    /// v1.
+    #[test]
+    fn the_second_genoa_profile_serves_the_kvm_and_mshv_hosts() {
+        let pinned = profile("amd.genoa.v2");
+        let first = profile("amd.genoa.v1");
+        let kvm = host_fingerprint("kvm", genoa_kvm_entries());
+        let mshv = genoa_mshv_fingerprint();
+        let derived = derive_profile(generation("genoa"), 2, &[kvm.clone(), mshv.clone()]).unwrap();
+        assert_eq!(derived.id(), pinned.id());
+        assert_eq!(derived.description(), pinned.description());
+        assert_eq!(derived.generation(), pinned.generation());
+        assert_eq!(derived.cpuid(), pinned.cpuid());
+        assert_eq!(derived.xcr0(), pinned.xcr0());
+        assert_eq!(derived.xss(), pinned.xss());
+        assert_eq!(derived.xsave_components(), pinned.xsave_components());
+        assert_eq!(
+            derived.physical_address_width(),
+            pinned.physical_address_width()
+        );
+        assert_eq!(derived.msrs(), pinned.msrs());
+
+        // v1 but for the maximum basic leaf and 0x80000021.
+        assert_eq!((first.lookup(0, 0)[0], pinned.lookup(0, 0)[0]), (0x1c, 0xd));
+        assert_eq!(first.lookup(0x8000_0021, 0), [0x204, 0, 0x6, 0]);
+        assert_eq!(pinned.lookup(0x8000_0021, 0), [0; 4]);
+        for entry in first.cpuid() {
+            let (leaf, subleaf) = entry.key();
+            match pinned
+                .cpuid()
+                .iter()
+                .find(|pinned| pinned.key() == (leaf, subleaf))
+            {
+                Some(_) if leaf == 0 || leaf == 0x8000_0021 => {}
+                Some(pinned) => assert_eq!(pinned, entry),
+                None => {
+                    assert!((0xe..=0x1c).contains(&leaf), "{leaf:#x}");
+                    assert_eq!(entry.values(), [0; 4], "{leaf:#x}");
+                }
+            }
+        }
+
+        // The hosts disagree on AMD's INVLPGB and RDPRU limits, which take
+        // their minimum, as other limits do, rather than tie.
+        let limits = |fingerprint: &CpuFingerprint| {
+            cpuid::lookup(&fingerprint.backend.cpuid, 0x8000_0008, 0).unwrap()[3]
+        };
+        assert_eq!((limits(&kvm), limits(&mshv)), (0, 0x1_0000));
+        assert_eq!(pinned.lookup(0x8000_0008, 0)[3], 0);
+
+        for host in [&kvm, &mshv] {
+            let surface = crate::HostCpuSurface::from_fingerprint(&host.backend);
+            assert_eq!(
+                crate::support_violations(pinned, &surface),
+                Vec::<String>::new(),
+                "{}",
+                host.backend.name
+            );
+        }
+        let surface = crate::HostCpuSurface::from_fingerprint(&mshv.backend);
+        assert_eq!(
+            crate::support_violations(first, &surface),
+            [
+                "CPUID 0x0 EAX[31:0] is 0x1c, above the supported 0xd",
+                "CPUID 0x80000021 EAX bits 2, 9 are not supported",
+                "CPUID 0x80000021 ECX bits 1, 2 are not supported",
+            ]
+        );
+    }
+
+    /// The WHP host of `test_support::GENOA_WHP_CPUID` supports
+    /// `amd.genoa.v2`, and adding it to the KVM and MSHV hosts that v2
+    /// derives from derives v2's CPUID, XSAVE state, and MSRs again: it lacks
+    /// nothing that v2 takes from them.
+    #[test]
+    fn the_whp_host_adds_nothing_to_the_second_genoa_profile() {
+        let pinned = profile("amd.genoa.v2");
+        let whp = genoa_whp_fingerprint();
+        let surface = crate::HostCpuSurface::from_fingerprint(&whp.backend);
+        assert_eq!(
+            crate::support_violations(pinned, &surface),
+            Vec::<String>::new()
+        );
+
+        let hosts = [
+            host_fingerprint("kvm", genoa_kvm_entries()),
+            genoa_mshv_fingerprint(),
+            whp,
+        ];
+        let derived = derive_profile(generation("genoa"), 2, &hosts).unwrap();
+        assert_eq!(derived.id(), pinned.id());
+        assert_eq!(derived.cpuid(), pinned.cpuid());
+        assert_eq!(derived.xcr0(), pinned.xcr0());
+        assert_eq!(derived.xss(), pinned.xss());
+        assert_eq!(derived.xsave_components(), pinned.xsave_components());
+        assert_eq!(
+            derived.physical_address_width(),
+            pinned.physical_address_width()
+        );
+        assert_eq!(derived.msrs(), pinned.msrs());
+    }
+
+    /// `amd.turin.v2` is the policy's profile of the Turin hosts of today's
+    /// GitHub-hosted Actions runners, Azure VMs with an AMD EPYC 9V45: the
+    /// KVM of Ubuntu 22.04, with Linux 6.8, and of Ubuntu 24.04 and 26.04,
+    /// with Linux 7.0, and the WHP of Windows Server 2022 and 2025
+    /// (`test_support::turin_*_fingerprint`), whose fixtures reproduce the
+    /// surface digests that `--cpu-fingerprint` recorded. None supports
+    /// `amd.turin.v1`: the Azure hosts no longer present its TSA
+    /// immunities. Every one supports v2, which is v1 without them, `LFENCE`
+    /// serialization, NoSmmCtlMsr, the zero basic leaves above 0xD, and the
+    /// StibpAlwaysOn and IBPB_RET enumerations, which qualify controls,
+    /// STIBP and IBPB, that no AMD profile presents. The KVM host that v1
+    /// derives from supports v2 too, and adds nothing to it.
+    #[test]
+    fn the_second_turin_profile_serves_the_runners() {
+        let pinned = profile("amd.turin.v2");
+        let first = profile("amd.turin.v1");
+        let hosts = [
+            (
+                turin_kvm_linux_6_8_fingerprint(),
+                "sha256:db4ea3ed88ca1118508eb935a1a9e29077be548102b10d9c291d72922e2712f6",
+            ),
+            (
+                turin_kvm_linux_7_fingerprint(),
+                "sha256:9178a96a739d800bc66acb265933d14875b01f239bdac686b9cd3cee947398c9",
+            ),
+            (
+                turin_whp_server_2022_fingerprint(),
+                "sha256:f14afa510f096a08b0891b714d9b15b0860eb02bfa67d3c31a14524b8a526a49",
+            ),
+            (
+                turin_whp_fingerprint(),
+                "sha256:9a3849f69ffe08ce076088fe1a1cdaa2dff0b2000a70413a9e9455ca1abf787a",
+            ),
+        ];
+        for (host, digest) in &hosts {
+            assert_eq!(host.surface_digest, *digest, "{}", host.backend.name);
+        }
+        let hosts = hosts.map(|(host, _)| host);
+        let derived = derive_profile(generation("turin"), 2, &hosts).unwrap();
+        assert_eq!(derived.id(), pinned.id());
+        assert_eq!(derived.description(), pinned.description());
+        assert_eq!(derived.generation(), pinned.generation());
+        assert_eq!(derived.cpuid(), pinned.cpuid());
+        assert_eq!(derived.xcr0(), pinned.xcr0());
+        assert_eq!(derived.xss(), pinned.xss());
+        assert_eq!(derived.xsave_components(), pinned.xsave_components());
+        assert_eq!(
+            derived.physical_address_width(),
+            pinned.physical_address_width()
+        );
+        assert_eq!(derived.msrs(), pinned.msrs());
+        assert_eq!(derived.provenance(), pinned.provenance());
+
+        // v1 but for the maximum basic leaf, 0x80000008 EBX, and 0x80000021.
+        const STIBP_ALWAYS_ON: u32 = 1 << 17;
+        const IBPB_RET: u32 = 1 << 30;
+        assert_eq!((first.lookup(0, 0)[0], pinned.lookup(0, 0)[0]), (0x1c, 0xd));
+        assert_eq!(
+            (
+                first.lookup(0x8000_0008, 0)[1],
+                pinned.lookup(0x8000_0008, 0)[1]
+            ),
+            (STIBP_ALWAYS_ON | IBPB_RET | 0x5, 0x5)
+        );
+        assert_eq!(first.lookup(0x8000_0021, 0), [0x204, 0, 0x6, 0]);
+        assert_eq!(pinned.lookup(0x8000_0021, 0), [0; 4]);
+        for entry in first.cpuid() {
+            let (leaf, subleaf) = entry.key();
+            match pinned
+                .cpuid()
+                .iter()
+                .find(|pinned| pinned.key() == (leaf, subleaf))
+            {
+                Some(_) if [0, 0x8000_0008, 0x8000_0021].contains(&leaf) => {}
+                Some(pinned) => assert_eq!(pinned, entry),
+                None => {
+                    assert!((0xe..=0x1c).contains(&leaf), "{leaf:#x}");
+                    assert_eq!(entry.values(), [0; 4], "{leaf:#x}");
+                }
+            }
+        }
+
+        let violations = |profile: &CpuProfile, host: &CpuFingerprint| {
+            crate::support_violations(
+                profile,
+                &crate::HostCpuSurface::from_fingerprint(&host.backend),
+            )
+        };
+        let tsa = "CPUID 0x80000021 ECX bits 1, 2 are not supported";
+        let whp = [
+            "CPUID 0x0 EAX[31:0] is 0x1c, above the supported 0xd",
+            "CPUID 0x80000021 EAX bits 2, 9 are not supported",
+            tsa,
+        ];
+        for (host, expected) in hosts.iter().zip([
+            &["CPUID 0x80000008 EBX bit 30 is not supported", tsa][..],
+            &[tsa],
+            &[
+                whp[0],
+                "CPUID 0x80000008 EBX bits 17, 30 are not supported",
+                whp[1],
+                whp[2],
+            ],
+            &whp,
+        ]) {
+            assert_eq!(violations(first, host), expected, "{}", host.backend.name);
+            assert_eq!(
+                violations(pinned, host),
+                Vec::<String>::new(),
+                "{}",
+                host.backend.name
+            );
+        }
+
+        let v1_host = host_fingerprint("kvm", turin_kvm_entries());
+        assert_eq!(violations(pinned, &v1_host), Vec::<String>::new());
+        let mut more = hosts.to_vec();
+        more.push(v1_host);
+        let again = derive_profile(generation("turin"), 2, &more).unwrap();
+        assert_eq!(again.cpuid(), pinned.cpuid());
+        assert_eq!(again.xcr0(), pinned.xcr0());
+        assert_eq!(again.xss(), pinned.xss());
+        assert_eq!(again.xsave_components(), pinned.xsave_components());
+        assert_eq!(
+            again.physical_address_width(),
+            pinned.physical_address_width()
+        );
+        assert_eq!(again.msrs(), pinned.msrs());
     }
 
     /// KVM enumerates Intel's speculation controls and

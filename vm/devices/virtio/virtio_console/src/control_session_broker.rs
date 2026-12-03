@@ -2124,7 +2124,7 @@ mod tests {
         ));
 
         let debug_outputs = [
-            format!("{:?}", &output.current),
+            format!("{:?}", output.current),
             format!("{output:?}"),
             format!("{snapshot:?}"),
         ];

@@ -209,6 +209,65 @@ async fn broker_auth_timeout_frees_slot_without_epoch_advance(driver: DefaultDri
     assert_eq!((wait.record_type, wait.epoch), (RecordType::Wait, 1));
 }
 
+/// A tiered restore gates host input until the guest finishes its repair. A
+/// host that connects and authenticates at launch must still be attached when
+/// the gate opens after more than its authentication timeout.
+#[async_test]
+async fn broker_auth_timeout_waits_for_gated_host_input(driver: DefaultDriver) {
+    const AUTH_TIMEOUT_MS: u64 = 100;
+    let mut harness = TestHarness::new_broker_with_timeout(
+        &driver,
+        BROKER_INSTANCE,
+        BROKER_CAPABILITY,
+        AUTH_TIMEOUT_MS,
+    );
+    harness.device.quiesce_input().await.unwrap();
+    harness.enable().await;
+    let host_attach = encode(&Record::bootstrap(
+        RecordType::HostAttach,
+        BROKER_CAPABILITY.to_vec(),
+    ));
+    harness.handle.inject_rx_data(&host_attach);
+    let mut timer = pal_async::timer::PolledTimer::new(&driver);
+    timer
+        .sleep(Duration::from_millis(3 * AUTH_TIMEOUT_MS))
+        .await;
+    assert!(harness.handle.is_connected());
+    assert_eq!(harness.handle.pending_rx_len(), host_attach.len());
+
+    harness.device.resume_input().await.unwrap();
+    yield_until(|| harness.handle.tx_data().len() >= control_session_protocol::HEADER_LEN).await;
+    let wait = decode(&harness.handle.take_tx_data());
+    assert_eq!(wait.record_type, RecordType::Wait);
+    assert!(harness.handle.is_connected());
+}
+
+/// Releasing gated host input restarts, rather than cancels, the deadline of
+/// a host that has not authenticated.
+#[async_test]
+async fn broker_auth_timeout_restarts_when_host_input_is_released(driver: DefaultDriver) {
+    const AUTH_TIMEOUT_MS: u64 = 20;
+    let mut harness = TestHarness::new_broker_with_timeout(
+        &driver,
+        BROKER_INSTANCE,
+        BROKER_CAPABILITY,
+        AUTH_TIMEOUT_MS,
+    );
+    harness.device.quiesce_input().await.unwrap();
+    harness.enable().await;
+    let mut timer = pal_async::timer::PolledTimer::new(&driver);
+    timer
+        .sleep(Duration::from_millis(3 * AUTH_TIMEOUT_MS))
+        .await;
+    assert!(harness.handle.is_connected());
+
+    harness.device.resume_input().await.unwrap();
+    timer
+        .sleep(Duration::from_millis(3 * AUTH_TIMEOUT_MS))
+        .await;
+    yield_until(|| !harness.handle.is_connected()).await;
+}
+
 #[async_test]
 async fn broker_quiesce_stops_new_host_input(driver: DefaultDriver) {
     let mut harness = TestHarness::new_broker(&driver, BROKER_INSTANCE, BROKER_CAPABILITY);
@@ -240,6 +299,39 @@ async fn broker_quiesce_stops_new_host_input(driver: DefaultDriver) {
         (record.record_type, record.payload),
         (RecordType::Data, b"after-quiesce".to_vec())
     );
+}
+
+/// A guest that resets the control console while host input is gated, and
+/// then starts it again, receives no host input, the host's attachment among
+/// it, until the gate is released.
+#[async_test]
+async fn broker_guest_reset_keeps_host_input_gated(driver: DefaultDriver) {
+    let mut harness = TestHarness::new_broker(&driver, BROKER_INSTANCE, BROKER_CAPABILITY);
+    harness.enable().await;
+    harness.device.quiesce_input().await.unwrap();
+
+    // The guest's reset, as the transport makes it when the guest writes 0
+    // to the device status. It detaches a host that the broker attached.
+    harness.disable().await;
+    harness.reset_rings();
+    harness.enable().await;
+    harness.handle.reconnect();
+
+    let host_attach = encode(&Record::bootstrap(
+        RecordType::HostAttach,
+        BROKER_CAPABILITY.to_vec(),
+    ));
+    harness.handle.inject_rx_data(&host_attach);
+    for _ in 0..20 {
+        yield_now().await;
+    }
+    assert_eq!(harness.handle.pending_rx_len(), host_attach.len());
+    assert!(harness.handle.tx_data().is_empty());
+
+    harness.device.resume_input().await.unwrap();
+    yield_until(|| harness.handle.tx_data().len() >= control_session_protocol::HEADER_LEN).await;
+    let wait = decode(&harness.handle.take_tx_data());
+    assert_eq!(wait.record_type, RecordType::Wait);
 }
 
 #[async_test]
@@ -506,7 +598,10 @@ async fn broker_device_reset_keeps_quarantined_host_in_waiting_for_disconnect(
     let disconnect_polls_before = harness.handle.disconnect_poll_count();
     harness.handle.disconnect();
     yield_until(|| harness.handle.disconnect_poll_count() > disconnect_polls_before).await;
+    // The quarantined connection's unread input ends with it, so the
+    // replacement host sends its own attachment.
     harness.handle.reconnect();
+    harness.handle.inject_rx_data(&host_attach);
     yield_until(|| harness.handle.tx_data().len() >= control_session_protocol::HEADER_LEN).await;
     assert_eq!(
         decode(&harness.handle.take_tx_data()).record_type,
@@ -738,8 +833,15 @@ async fn malformed_guest_input_recovers_after_device_reset(driver: DefaultDriver
     harness.enable().await;
     activate_broker(&mut harness).await;
     harness.post_tx_and_signal(2, &[0x99; control_session_protocol::HEADER_LEN]);
-    for _ in 0..20 {
-        yield_now().await;
+    // Only the driver delivers the queue's kick event, and a stop request
+    // preempts work that the worker has not yet polled, so wait on the driver
+    // until the broker faults on the malformed record and detaches the host.
+    let mut timer = pal_async::timer::PolledTimer::new(&driver);
+    for _ in 0..1000 {
+        if !harness.handle.is_connected() {
+            break;
+        }
+        timer.sleep(Duration::from_millis(1)).await;
     }
 
     assert!(harness.device.stop_queue(0).await.is_some());

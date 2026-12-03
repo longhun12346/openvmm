@@ -1,28 +1,49 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Fallible start with rollback. If a unit fails to start, its dependents do
-//! not start, and the units that did start are stopped again.
+//! Start with rollback. A unit's start cannot fail, but its confirmation can,
+//! and its task can stop answering: then its dependents do not start, and the
+//! units that did start are stopped again, rather than the whole process
+//! panicking.
 
 use super::State;
 use super::StateRequest;
 use super::StateUnits;
 use super::state_change;
+use super::stop::StopResult;
 use futures::future::join_all;
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 impl StateUnits {
     /// Starts all stopped units in dependency order.
     ///
-    /// A unit does not start if one of its dependencies fails to start. On any
-    /// failure, the units that did start are stopped again, and a unit whose
-    /// start failed or is uncertain is left in a terminal state that fails
-    /// later starts.
+    /// Fails without starting any unit if one is in a terminal state. Each
+    /// unit confirms its start, with [`StateUnit::confirm_start`], before its
+    /// dependents start. A unit does not start if one of its dependencies did
+    /// not start or did not confirm its start. If a unit fails to confirm its
+    /// start, or its task does not answer its start or confirmation request,
+    /// the units that did start, the failed unit among them, are stopped
+    /// again. A unit whose task does not answer is left in a terminal state:
+    /// while it is in that state, later starts, resets, saves, restores, and
+    /// time advances fail, and a stop stops it, since it may be running, but
+    /// leaves it in that state. A unit that failed to confirm its start can
+    /// start again.
+    ///
+    /// The units that did start are stopped again in reverse dependency order.
+    /// A started unit that a unit that is not stopped depends on, such as a
+    /// unit whose start is uncertain, is not stopped, since that unit may
+    /// still use it, and a started unit whose task does not answer its stop
+    /// request may still run. Either is left in the terminal state too, and
+    /// the units then stay running, so that [`StateUnits::stop`] can stop
+    /// them.
+    ///
+    /// [`StateUnit::confirm_start`]: crate::StateUnit::confirm_start
     pub(super) async fn start_with_rollback(&mut self) -> anyhow::Result<()> {
         enum StartResult {
             Started,
+            NotConfirmed(anyhow::Error),
             DependencyFailed,
-            Failed(anyhow::Error),
             Uncertain(anyhow::Error),
         }
 
@@ -55,9 +76,11 @@ impl StateUnits {
                     unit.name,
                 );
                 let name = unit.name.clone();
-                let dependencies = unit.dependencies.clone();
+                let dependencies = unit.dependencies.iter().copied().collect::<Vec<_>>();
                 let ready_set = ready_set.clone();
                 let start = state_change(name.clone(), unit, StateRequest::Start, Some(()));
+                let confirm =
+                    state_change(name.clone(), unit, StateRequest::ConfirmStart, Some(()));
                 operations.push(async move {
                     if !ready_set.wait("start", id, &dependencies).await {
                         ready_set.done(id, false);
@@ -65,8 +88,14 @@ impl StateUnits {
                     }
 
                     let result = match start.await {
-                        Ok(Some(Ok(()))) => StartResult::Started,
-                        Ok(Some(Err(error))) => StartResult::Failed(error.into()),
+                        Ok(Some(())) => match confirm.await {
+                            Ok(Some(Ok(()))) => StartResult::Started,
+                            Ok(Some(Err(error))) => StartResult::NotConfirmed(error.into()),
+                            Ok(None) => StartResult::Uncertain(anyhow::anyhow!(
+                                "confirmation request was not sent"
+                            )),
+                            Err(error) => StartResult::Uncertain(error.into()),
+                        },
                         Ok(None) => {
                             StartResult::Uncertain(anyhow::anyhow!("start request was not sent"))
                         }
@@ -96,16 +125,17 @@ impl StateUnits {
                         unit.state = State::Running;
                         started_ids.push(id);
                     }
+                    StartResult::NotConfirmed(error) => {
+                        unit.state = State::Running;
+                        started_ids.push(id);
+                        failures.push(format!("{name}: {error:#}"));
+                    }
                     StartResult::DependencyFailed => {
                         unit.state = State::Stopped;
                         failures.push(format!("{name}: a dependency did not start"));
                     }
-                    StartResult::Failed(error) => {
-                        unit.state = State::QuiesceUncertain;
-                        failures.push(format!("{name}: {error:#}"));
-                    }
                     StartResult::Uncertain(error) => {
-                        unit.state = State::QuiesceUncertain;
+                        unit.state = State::StartUncertain;
                         failures.push(format!("{name}: {error:#}"));
                     }
                 }
@@ -116,21 +146,46 @@ impl StateUnits {
             self.running = true;
             Ok(())
         } else {
-            if !started_ids.is_empty() {
-                self.run_op(
-                    "failed_start_rollback",
-                    Some(&started_ids),
-                    State::Running,
-                    State::Stopping,
-                    State::Stopped,
-                    StateRequest::Stop,
-                    |_, _| Some(()),
-                    |unit| &unit.dependents,
-                )
-                .await;
-            }
-            self.running = was_running;
+            let rollback_failures = self.stop_after_failed_start(&started_ids).await;
+            // A unit that the rollback did not stop may still run.
+            self.running = was_running || !rollback_failures.is_empty();
+            failures.extend(rollback_failures);
             anyhow::bail!("state units could not start: {}", failures.join("; "))
         }
+    }
+
+    /// Stops the units in `started_ids` again in reverse dependency order.
+    ///
+    /// Every other unit that is not stopped, such as one that was already
+    /// running or one whose start is uncertain, blocks the stop of its
+    /// dependencies without receiving a stop request. A unit whose stop is
+    /// blocked or not answered is left in a terminal state. Returns the
+    /// failures.
+    async fn stop_after_failed_start(&self, started_ids: &[u64]) -> Vec<String> {
+        const OP: &str = "failed_start_rollback";
+        let started_ids = started_ids.iter().copied().collect::<BTreeSet<_>>();
+        let results = self.stop_units(OP, &started_ids).await;
+        let mut failures = Vec::new();
+        let mut inner = self.inner.lock();
+        for (name, id, result) in results {
+            let Some(unit) = inner.units.get_mut(&id) else {
+                continue;
+            };
+            assert_eq!(unit.state, State::Stopping);
+            match result {
+                StopResult::Stopped => unit.state = State::Stopped,
+                StopResult::Uncertain(error) => {
+                    unit.state = State::StartUncertain;
+                    failures.push(format!("{name}: {OP} stop failed: {error:#}"));
+                }
+                StopResult::Blocked => {
+                    unit.state = State::StartUncertain;
+                    failures.push(format!(
+                        "{name}: {OP} stop skipped because a dependent was not stopped"
+                    ));
+                }
+            }
+        }
+        failures
     }
 }

@@ -114,14 +114,20 @@ impl Session {
     /// End the session.
     ///
     /// This puts the session in a state where it can accept another FUSE_INIT message. This allows
-    /// a virtiofs file system to be remounted after unmount.
+    /// a virtiofs file system to be remounted after unmount. A FUSE_INIT that the session
+    /// dispatches once this has marked it uninitialized waits until the session has ended; one
+    /// that the session dispatches before then fails, as on any initialized session.
     ///
     /// This invokes the file system's destroy callback if it hadn't been called already.
     pub fn destroy(&self) {
+        // Lock the negotiation first, as FUSE_INIT does, so that no FUSE_INIT
+        // negotiates until the file system is cleaned up and the session has
+        // ended.
+        let mut info = self.info.write();
         if self.initialized.swap(false, atomic::Ordering::AcqRel) {
             self.fs.destroy();
         }
-        *self.info.write() = SessionInfo::default();
+        *info = SessionInfo::default();
     }
 
     /// Perform the actual dispatch. This allows the caller to send an error reply if any operation
@@ -207,13 +213,7 @@ impl Session {
             }
             FuseOperation::Write { arg, data } => {
                 let out = self.fs.write(&request, arg, data)?;
-                sender.send_arg(
-                    request.unique(),
-                    fuse_write_out {
-                        size: out.try_into().unwrap(),
-                        padding: 0,
-                    },
-                )?;
+                sender.send_arg(request.unique(), Self::write_out(&request, out)?)?;
             }
             FuseOperation::StatFs {} => {
                 let out = self.fs.statfs(&request)?;
@@ -348,7 +348,7 @@ impl Session {
                         in_iovs: 0,
                         out_iovs: 0,
                     },
-                    data,
+                    &out.1,
                 )?;
             }
             FuseOperation::Poll { arg: _ } => {
@@ -390,13 +390,7 @@ impl Session {
             }
             FuseOperation::CopyFileRange { arg } => {
                 let out = self.fs.copy_file_range(&request, arg)?;
-                sender.send_arg(
-                    request.unique(),
-                    fuse_write_out {
-                        size: out.try_into().unwrap(),
-                        padding: 0,
-                    },
-                )?;
+                sender.send_arg(request.unique(), Self::write_out(&request, out)?)?;
             }
             FuseOperation::SetupMapping { arg } => {
                 if let Some(mapper) = mapper {
@@ -428,6 +422,12 @@ impl Session {
                 )?;
                 sender.send_arg(request.unique(), out)?;
             }
+            FuseOperation::CopyFileRange64 { arg: _ } => {
+                // The 64-bit variant of FUSE_COPY_FILE_RANGE is not supported. Since 6.18, Linux
+                // sends each copy as this variant first, and only ENOSYS makes it send
+                // FUSE_COPY_FILE_RANGE instead, for the rest of the session.
+                return Err(lx::Error::ENOSYS.into());
+            }
             FuseOperation::CanonicalPath {} => {
                 // Android-specific opcode used to return a guest accessible
                 // path to the file location being proxied by the fuse
@@ -454,7 +454,8 @@ impl Session {
             return Err(lx::Error::EIO.into());
         };
 
-        let mut info = self.info.write();
+        // The lock serializes racing FUSE_INIT requests.
+        let mut session_info = self.info.write();
         if self.is_initialized() {
             tracelimit::error_ratelimited!("Racy FUSE_INIT requests.");
             return Err(lx::Error::EIO.into());
@@ -482,30 +483,58 @@ impl Session {
             return Err(lx::Error::EIO.into());
         }
 
-        // Prepare the session info and call the file system to negotiate.
-        info.major = init.major;
-        info.minor = init.minor.min(FUSE_KERNEL_MINOR_VERSION);
-        info.max_readahead = init.max_readahead;
-        info.capable = init.flags;
-        info.want = DEFAULT_FLAGS & init.flags;
-        info.want2 = 0;
-        info.capable2 = 0;
+        // Prepare this request's session info, from the defaults and the client's offer alone, and
+        // call the file system to negotiate. The session publishes the result only once it has
+        // sent the reply.
+        let mut info = SessionInfo {
+            major: init.major,
+            minor: init.minor.min(FUSE_KERNEL_MINOR_VERSION),
+            max_readahead: init.max_readahead,
+            capable: init.flags,
+            want: DEFAULT_FLAGS & init.flags,
+            time_gran: 1,
+            max_write: DEFAULT_MAX_PAGES * PAGE_SIZE,
+            ..SessionInfo::default()
+        };
         // Negotiate flags2 when the kernel supports extended init.
         if init.flags & FUSE_INIT_EXT != 0 {
             info.capable2 = init.flags2;
             info.want2 = DEFAULT_FLAGS2 & init.flags2;
         }
-        info.time_gran = 1;
-        info.max_write = DEFAULT_MAX_PAGES * PAGE_SIZE;
+        let SessionInfo {
+            major,
+            minor,
+            capable,
+            capable2,
+            ..
+        } = info;
         self.fs.init(&mut info);
+        // The version and the client's capabilities belong to the session:
+        // keep them, even if `init` replaced the whole `info`.
+        info.major = major;
+        info.minor = minor;
+        info.capable = capable;
+        info.capable2 = capable2;
 
-        assert!(info.want & !info.capable == 0);
         // If the filesystem cleared FUSE_INIT_EXT from want, force want2 to
         // zero so we never reply with flags2 the kernel won't expect.
         if info.want & FUSE_INIT_EXT == 0 {
             info.want2 = 0;
         }
-        assert!(info.want2 & !info.capable2 == 0);
+        let unoffered = info.want & !info.capable;
+        let unoffered2 = info.want2 & !info.capable2;
+        if unoffered != 0 || unoffered2 != 0 {
+            tracelimit::error_ratelimited!(
+                unoffered = format_args!("{unoffered:#x}"),
+                unoffered2 = format_args!("{unoffered2:#x}"),
+                "File system wants FUSE flags that the client did not offer",
+            );
+            // Leave the session uninitialized, without a negotiation, and let
+            // the file system undo its `init` while the session is still
+            // locked, so that no retry calls `init` first.
+            self.fs.destroy();
+            return Err(lx::Error::EIO.into());
+        }
 
         // Report the negotiated values back to the client.
         // TODO: Set map_alignment for DAX.
@@ -521,9 +550,16 @@ impl Session {
             out.flags2 = info.want2;
         }
 
-        sender.send_arg(request.unique(), out)?;
+        // A reply that cannot be sent leaves the session uninitialized, without a negotiation,
+        // since the client never received it, so the file system undoes its `init`, as for a
+        // refused negotiation.
+        if let Err(e) = sender.send_arg(request.unique(), out) {
+            self.fs.destroy();
+            return Err(e.into());
+        }
 
-        // Indicate other requests can be received now.
+        // Publish the negotiation, and indicate other requests can be received now.
+        *session_info = info;
         self.initialized.store(true, atomic::Ordering::Release);
         Ok(())
     }
@@ -566,16 +602,43 @@ impl Session {
 
     /// Send a reply, validating it doesn't exceed the requested size.
     ///
-    /// If it exceeds the maximum size, this causes a panic because that's a bug in the file system.
+    /// A longer reply is a bug in the file system, and fails the request with `EIO`, as the Linux
+    /// FUSE driver fails a reply that is longer than the request allows.
     fn send_max_size(
         sender: &mut impl ReplySender,
         unique: u64,
         data: &[u8],
         max_size: u32,
     ) -> Result<(), OperationError> {
-        assert!(data.len() <= max_size as usize);
+        if data.len() > max_size as usize {
+            tracelimit::error_ratelimited!(
+                unique,
+                len = data.len(),
+                max_size,
+                "File system reply exceeds the requested size",
+            );
+            return Err(lx::Error::EIO.into());
+        }
         sender.send_data(unique, data)?;
         Ok(())
+    }
+
+    /// Builds the reply to `FUSE_WRITE` or `FUSE_COPY_FILE_RANGE`, whose `fuse_write_out`
+    /// carries the file system's byte count, `count`, as a `u32`.
+    ///
+    /// A larger count, which the reply cannot hold, is a bug in the file system, and fails the
+    /// request with `EIO`.
+    fn write_out(request: &Request, count: usize) -> lx::Result<fuse_write_out> {
+        let Ok(size) = count.try_into() else {
+            tracelimit::error_ratelimited!(
+                unique = request.unique(),
+                opcode = request.opcode(),
+                count,
+                "File system byte count does not fit the reply",
+            );
+            return Err(lx::Error::EIO);
+        };
+        Ok(fuse_write_out { size, padding: 0 })
     }
 
     /// Process `FUSE_BATCH_FORGET` by repeatedly calling `forget`.
@@ -653,7 +716,15 @@ enum OperationError {
 
 #[cfg(test)]
 mod tests {
+    mod copy_file_range_64;
+    mod error_reply;
+    mod harness;
+    mod init;
+    mod ioctl;
+    mod max_size;
+    mod reply_len;
     mod saved_state;
+    mod write_out;
 
     use super::*;
     use crate::request::tests::*;

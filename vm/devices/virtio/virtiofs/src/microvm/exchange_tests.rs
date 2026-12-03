@@ -1,9 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Tests for `RENAME_EXCHANGE` on microVM shares: the names that HostFs keeps
-//! for each node, the alias limits, and snapshots taken right after an
-//! exchange.
+//! Tests for renames on microVM shares that do not move one name to another:
+//! `RENAME_EXCHANGE`, which swaps two names, and a rename of a name onto
+//! itself, or on a POSIX host onto another hard link of its object, which
+//! changes none. They check the names that HostFs keeps for each node, the
+//! alias limits, and snapshots taken right after the rename.
 
 use super::policy_tests::error;
 use super::policy_tests::list;
@@ -33,6 +35,10 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 use tempfile::tempdir;
 use test_with_tracing::test;
+
+/// Linux's `RENAME_NOREPLACE` flag for `renameat2`, which fails a rename onto
+/// an existing name.
+const RENAME_NOREPLACE: u32 = 1;
 
 /// A read-write microVM share without an access policy.
 struct Share {
@@ -317,4 +323,142 @@ fn exchange_checks_the_alias_limits_of_both_names() {
             .next()
             .is_none()
     );
+}
+
+/// A rename of a name onto itself changes nothing on the host, so every node
+/// at or below the name keeps all of its names, and a snapshot taken right
+/// after it saves and restores them. A node whose object has another hard link
+/// still reaches the object through the renamed name once the guest removes
+/// the link. The host still fails such a rename as it fails any other.
+#[test]
+fn renaming_a_name_onto_itself_keeps_every_name() {
+    let share = Share::new(&[
+        ("directory/file", "file"),
+        ("directory/nested/leaf", "leaf"),
+        ("first", "first"),
+    ]);
+    std::fs::hard_link(share.path("first"), share.path("second")).unwrap();
+    let fs = share.fs();
+    let directory = lookup(&fs, "directory").unwrap();
+    let first = lookup(&fs, "first").unwrap();
+    assert_eq!(lookup(&fs, "second").unwrap(), first);
+    let nodes: [(u64, &[&str]); 5] = [
+        (directory, &["directory"]),
+        (lookup(&fs, "directory/file").unwrap(), &["directory/file"]),
+        (
+            lookup(&fs, "directory/nested").unwrap(),
+            &["directory/nested"],
+        ),
+        (
+            lookup(&fs, "directory/nested/leaf").unwrap(),
+            &["directory/nested/leaf"],
+        ),
+        (first, &["first", "second"]),
+    ];
+
+    for (parent, entry) in [
+        (FUSE_ROOT_ID, "directory"),
+        (directory, "file"),
+        (FUSE_ROOT_ID, "first"),
+    ] {
+        fs.rename(&request(parent), name(entry), parent, name(entry), 0)
+            .unwrap();
+    }
+    let rename_onto_itself = |entry, flags| {
+        error(fs.rename(
+            &request(FUSE_ROOT_ID),
+            name(entry),
+            FUSE_ROOT_ID,
+            name(entry),
+            flags,
+        ))
+    };
+    assert_eq!(rename_onto_itself("missing", 0), lx::Error::ENOENT);
+    // Windows hosts reject every rename flag.
+    assert_eq!(
+        rename_onto_itself("first", RENAME_NOREPLACE),
+        if cfg!(windows) {
+            lx::Error::EINVAL
+        } else {
+            lx::Error::EEXIST
+        }
+    );
+    let check = |fs: &VirtioFs| {
+        for (node, names) in nodes {
+            assert_names(fs, node, names);
+        }
+    };
+    check(&fs);
+
+    let state = share.save(&fs);
+    for (node, names) in nodes {
+        assert_eq!(saved_names(&state, node), path_set(names));
+    }
+    check(&share.restore(state));
+
+    fs.unlink(&request(FUSE_ROOT_ID), name("second")).unwrap();
+    assert_names(&fs, first, &["first"]);
+    assert_eq!(read_node(&fs, first), b"first");
+}
+
+/// A rename of a hard link onto another link of its object, in one directory
+/// or across two, changes nothing on a POSIX host, so the object's node keeps
+/// every name, and a snapshot taken right after it saves and restores them. A
+/// Windows host removes the source link instead, and the node keeps the names
+/// that remain. Once the guest removes all of them but one, the node still
+/// reaches the object through that one. The host still fails such a rename
+/// under `RENAME_NOREPLACE`.
+#[test]
+fn renaming_a_hard_link_onto_another_link_keeps_the_remaining_names() {
+    let share = Share::new(&[("directory/first", "data")]);
+    for link in ["second", "third"] {
+        std::fs::hard_link(share.path("directory/first"), share.path(link)).unwrap();
+    }
+    let fs = share.fs();
+    let directory = lookup(&fs, "directory").unwrap();
+    let node = lookup(&fs, "directory/first").unwrap();
+    for link in ["second", "third"] {
+        assert_eq!(lookup(&fs, link).unwrap(), node);
+    }
+    let rename = |parent, entry, flags| {
+        fs.rename(
+            &request(parent),
+            name(entry),
+            FUSE_ROOT_ID,
+            name("third"),
+            flags,
+        )
+    };
+
+    // Windows hosts reject every rename flag.
+    assert_eq!(
+        error(rename(FUSE_ROOT_ID, "second", RENAME_NOREPLACE)),
+        if cfg!(windows) {
+            lx::Error::EINVAL
+        } else {
+            lx::Error::EEXIST
+        }
+    );
+    rename(FUSE_ROOT_ID, "second", 0).unwrap();
+    rename(directory, "first", 0).unwrap();
+    let names: &[&str] = if cfg!(windows) {
+        &["third"]
+    } else {
+        &["directory/first", "second", "third"]
+    };
+    for path in ["directory/first", "second", "third"] {
+        assert_eq!(share.path(path).exists(), names.contains(&path), "{path}");
+    }
+    assert_names(&fs, node, names);
+
+    let state = share.save(&fs);
+    assert_eq!(saved_names(&state, node), path_set(names));
+    assert_names(&share.restore(state), node, names);
+
+    let (kept, others) = names.split_first().unwrap();
+    for link in others {
+        fs.unlink(&request(FUSE_ROOT_ID), name(link)).unwrap();
+    }
+    assert_names(&fs, node, &[kept]);
+    assert_eq!(read_node(&fs, node), b"data");
 }

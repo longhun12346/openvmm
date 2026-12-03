@@ -10,12 +10,8 @@ use super::profile::MICROVM_FUSE_MAX_WRITE;
 use super::profile::MICROVM_FUSE_MIN_MINOR;
 use super::profile::MICROVM_REQUEST_QUEUES;
 use super::profile::MicroVmAccessMode;
-use super::profile::MicroVmAggregateChild;
 use super::profile::MicroVmOwnerMode;
 use super::profile::MicroVmVirtioFsProfile;
-use super::saved_state::AGGREGATE_SCHEMA_VERSION;
-use super::saved_state::CALLER_IDENTITY_SCHEMA_VERSION;
-use super::saved_state::FILE_CHILD_SCHEMA_VERSION;
 use super::saved_state::MAX_ALIAS_BYTES;
 use super::saved_state::MAX_ALIASES;
 use super::saved_state::MAX_ALIASES_PER_INODE;
@@ -25,11 +21,9 @@ use super::saved_state::MAX_DIRECTORY_ENTRIES_PER_HANDLE;
 use super::saved_state::MAX_HANDLES;
 use super::saved_state::MAX_INODES;
 use super::saved_state::MAX_PATH_BYTES;
-use super::saved_state::PREVIOUS_SCHEMA_VERSION;
 use super::saved_state::SAVED_DIRECTORY_CHILD;
 use super::saved_state::SAVED_FILE_CHILD;
 use super::saved_state::SCHEMA_VERSION;
-use super::saved_state::SUBTREE_POLICY_SCHEMA_VERSION;
 use super::saved_state::SavedAggregateChild;
 use super::saved_state::SavedNegotiation;
 use super::saved_state::SavedObjectIdentity;
@@ -37,6 +31,7 @@ use super::saved_state::SavedState;
 use crate::FuseNegotiation;
 use crate::file::VirtioFsFile;
 use crate::inode::VirtioFsVolume;
+use crate::opens_for_writing;
 use anyhow::Context;
 use fuse::SessionInfoState;
 use fuse::SessionState;
@@ -152,26 +147,6 @@ pub(crate) fn saved_policy_paths(paths: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-/// Returns the oldest schema version that can record the state of `profile`'s
-/// attachment, so that releases that cannot enforce its policy reject it.
-pub(crate) fn schema_version(profile: &MicroVmVirtioFsProfile) -> u32 {
-    if profile
-        .children()
-        .iter()
-        .any(MicroVmAggregateChild::is_file)
-    {
-        FILE_CHILD_SCHEMA_VERSION
-    } else if profile.is_aggregate() {
-        AGGREGATE_SCHEMA_VERSION
-    } else if profile.subtree_policy().restricts_writes() {
-        SUBTREE_POLICY_SCHEMA_VERSION
-    } else if profile.owner_mode() == MicroVmOwnerMode::Caller {
-        CALLER_IDENTITY_SCHEMA_VERSION
-    } else {
-        SCHEMA_VERSION
-    }
-}
-
 pub(crate) fn validate_identity(
     stat: &lx::Stat,
     saved: &SavedObjectIdentity,
@@ -185,19 +160,6 @@ pub(crate) fn validate_identity(
     anyhow::ensure!(
         saved.device_id == stat.device_nr && saved.inode_id == stat.inode_nr,
         "object identity changed"
-    );
-    Ok(())
-}
-
-pub(crate) fn validate_saved_identity(
-    actual: &SavedObjectIdentity,
-    expected: &SavedObjectIdentity,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        actual.kind == expected.kind
-            && actual.device_id == expected.device_id
-            && actual.inode_id == expected.inode_id,
-        "object identity changed between aliases"
     );
     Ok(())
 }
@@ -358,43 +320,14 @@ pub(crate) fn validate_microvm_state(
     profile: &MicroVmVirtioFsProfile,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        matches!(
-            state.schema_version,
-            PREVIOUS_SCHEMA_VERSION
-                | SCHEMA_VERSION
-                | CALLER_IDENTITY_SCHEMA_VERSION
-                | SUBTREE_POLICY_SCHEMA_VERSION
-                | AGGREGATE_SCHEMA_VERSION
-                | FILE_CHILD_SCHEMA_VERSION
-        ) && !state.dormant,
+        state.schema_version == SCHEMA_VERSION && !state.dormant,
         "unsupported virtio-fs state schema version {}",
         state.schema_version
     );
-    let aggregate_state = matches!(
-        state.schema_version,
-        AGGREGATE_SCHEMA_VERSION | FILE_CHILD_SCHEMA_VERSION
-    );
+    let aggregate_state = !state.aggregate_children.is_empty();
     anyhow::ensure!(
         aggregate_state == profile.is_aggregate(),
         "saved aggregate layout does not match the restore profile"
-    );
-    anyhow::ensure!(
-        (state.schema_version == FILE_CHILD_SCHEMA_VERSION)
-            == profile
-                .children()
-                .iter()
-                .any(MicroVmAggregateChild::is_file),
-        "saved aggregate file children do not match the restore profile"
-    );
-    anyhow::ensure!(
-        match state.schema_version {
-            CALLER_IDENTITY_SCHEMA_VERSION => state.caller_identity,
-            SUBTREE_POLICY_SCHEMA_VERSION
-            | AGGREGATE_SCHEMA_VERSION
-            | FILE_CHILD_SCHEMA_VERSION => true,
-            _ => !state.caller_identity,
-        },
-        "saved ownership mode does not match the virtio-fs state schema version"
     );
     anyhow::ensure!(
         state.attachment_id == profile.attachment_id(),
@@ -426,28 +359,15 @@ pub(crate) fn validate_microvm_state(
                 && state.aggregate_children == saved_aggregate_children(profile),
             "saved aggregate children do not match the restore profile"
         );
-    } else if state.schema_version == SUBTREE_POLICY_SCHEMA_VERSION {
+    } else {
         let policy = profile.subtree_policy();
         anyhow::ensure!(
-            policy.restricts_writes()
-                && saved_policy
-                    == (
-                        &saved_policy_paths(policy.denied_paths()),
-                        &saved_policy_paths(policy.allowed_paths()),
-                        &saved_policy_paths(policy.writable_paths()),
-                    )
-                && state.aggregate_children.is_empty(),
-            "saved access policy does not match the restore profile"
-        );
-    } else {
-        // Earlier states record no access policy, and their attachments had
-        // neither allowed nor writable paths.
-        anyhow::ensure!(
-            !profile.subtree_policy().restricts_writes()
-                && state.denied_paths.is_empty()
-                && state.allowed_paths.is_empty()
-                && state.writable_paths.is_empty()
-                && state.aggregate_children.is_empty(),
+            saved_policy
+                == (
+                    &saved_policy_paths(policy.denied_paths()),
+                    &saved_policy_paths(policy.allowed_paths()),
+                    &saved_policy_paths(policy.writable_paths()),
+                ),
             "saved access policy does not match the restore profile"
         );
     }
@@ -583,9 +503,11 @@ pub(crate) fn validate_microvm_state(
     } else {
         anyhow::ensure!(root_count == 1, "saved inode table must contain one root");
     }
+    // Node 1 is the root, which the next node ID must pass even where no saved
+    // inode holds it: an aggregate's synthetic root has no saved inode.
     anyhow::ensure!(
-        state.next_node_id > largest_node_id,
-        "saved next inode ID can reuse an active ID"
+        state.next_node_id > largest_node_id.max(FUSE_ROOT_ID),
+        "saved next inode ID can reuse a reserved or active ID"
     );
 
     let mut largest_handle_id = 0;
@@ -607,7 +529,9 @@ pub(crate) fn validate_microvm_state(
             "saved handle has an unsupported object kind"
         );
         let reopen_flags = reopen_flags(handle.open_flags)?;
-        let writable_handle = reopen_flags & lx::O_ACCESS_MASK as u32 != lx::O_RDONLY as u32;
+        // As for `FUSE_OPEN`, only an open for writing needs a writable node:
+        // access mode 3 opens the file for neither reading nor writing.
+        let writable_handle = opens_for_writing(reopen_flags as i32);
         if readonly {
             anyhow::ensure!(
                 !writable_handle,
@@ -664,7 +588,6 @@ pub(crate) fn reopen_flags(saved: u32) -> anyhow::Result<u32> {
     const O_NONBLOCK: u32 = 0x800;
     const O_DSYNC: u32 = 0x1000;
     const O_SYNC: u32 = 0x101000;
-    const O_LARGEFILE: u32 = 0x8000;
     const O_CLOEXEC: u32 = 0x80000;
     const O_TMPFILE: u32 = 0x410000;
 
@@ -677,6 +600,7 @@ pub(crate) fn reopen_flags(saved: u32) -> anyhow::Result<u32> {
         | lx::O_EXCL as u32
         | lx::O_TRUNC as u32
         | lx::O_APPEND as u32
+        | lx::O_DIRECT as u32
         | lx::O_DIRECTORY as u32
         | lx::O_NOFOLLOW as u32
         | lx::O_NOATIME as u32
@@ -684,16 +608,14 @@ pub(crate) fn reopen_flags(saved: u32) -> anyhow::Result<u32> {
         | O_NONBLOCK
         | O_DSYNC
         | O_SYNC
-        | O_LARGEFILE
+        // A release that recorded a created file's guest flags saved the
+        // guest's `O_LARGEFILE`, whose value depends on the architecture.
+        | lx::O_LARGEFILE as u32
         | O_CLOEXEC;
     anyhow::ensure!(
         saved & !allowed == 0,
         "saved handle has unsupported open flags {:#x}",
         saved
-    );
-    anyhow::ensure!(
-        saved & lx::O_ACCESS_MASK as u32 != lx::O_NOACCESS as u32,
-        "saved handle has invalid access mode"
     );
     Ok(saved & !(lx::O_CREAT as u32 | lx::O_EXCL as u32 | lx::O_TRUNC as u32))
 }

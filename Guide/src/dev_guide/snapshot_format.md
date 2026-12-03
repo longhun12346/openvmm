@@ -23,33 +23,50 @@ The manifest is a protobuf message defined as
 in `openvmm/openvmm_helpers/src/snapshot.rs`, encoded using the `mesh`
 crate's protobuf encoding.
 
-Every snapshot uses manifest version 6 with format magic
-`OPENVMM_SNAPSHOT_V6\0`. Restore rejects any other version or magic with
-`E_SNAPSHOT_VERSION`, which asks for a recapture. A microVM snapshot's machine
-contract carries the NVX time ABI records (the time contract and the CPU
-profile record), and a host-driven standard-machine snapshot has no machine
-contract. The `SnapshotManifest` tags 9 and 10 (the version 2 artifact
-digests) and the machine contract tags 11 to 15, 17, and 20 (the clock fields
-of versions 2 to 5) are retired and never reused. Tiered microVM snapshots
-record capture tier, clone/resume policy, and consumed configuration sections.
+Every snapshot uses manifest version 2 with format magic
+`OPENVMM_SNAPSHOT_V2\0`. Restore rejects any other version or magic with
+`E_SNAPSHOT_VERSION`, which asks for a recapture. It decodes the version,
+field 1, and then the magic, field 10, each alone before the rest of the
+manifest, since earlier formats give some fields other types: version 6, the
+manifest of earlier releases, keeps its machine contract in field 11, and the
+first version 2, which has no magic, keeps artifact digests in fields 9 and 10.
+A microVM snapshot's machine contract carries the NVX time ABI records (the
+time contract and the CPU profile record), and a host-driven standard-machine
+snapshot has no machine contract. Tiered microVM snapshots record capture
+tier, clone/resume policy, and consumed configuration sections. Field 18 holds
+the snapshot ID that SaveVM and the command line's `save-snapshot` generate,
+which RestoreVM can require; a microVM capture records the zero ID, which
+stands for none. A manifest without the field, such as one of version 2 that
+predates it, reads with the zero ID too, which RestoreVM refuses only when it
+expects an ID. Restore decodes the ID alone, after the magic, and refuses a
+manifest whose field 18 is not a GUID of 16 bytes as malformed before it
+decodes the rest. The ID joined version 2 without a new version: it moves no
+field and changes no field's type, and a manifest without it keeps its
+meaning.
 
-The default format is a local machine-state contract, not an authenticated
-container. Every snapshot receives the same regular-file, no-follow/no-reparse,
-bounded decoding, exact-length, inventory, and machine-contract validation,
-but the on-disk format does not authenticate same-length payload changes.
-By default, paired capture records SHA-256 and exact length for `scratch.img`,
-because guest RAM and a mounted writable filesystem must be restored as one
-exact pair. Version 6 also permits an explicit `generation` identity for all
-bound sandbox blocks. Generation identity is a caller-authenticated immutable
-storage version, not a byte digest; OpenVMM validates role, size, geometry, and
-the shared generation without scanning block contents. Export or transport
-layers must provide broader integrity and authentication outside this format.
+The format is a local machine-state contract, not an authenticated container.
+Every snapshot receives the same regular-file, no-follow/no-reparse, bounded
+decoding, exact-length, inventory, and machine-contract validation, but the
+on-disk format does not authenticate same-length payload changes. A
+`workload-start` or `instance-checkpoint` snapshot binds its sandbox blocks,
+the read-only layers and the paired `scratch.img`, which guest RAM and a
+mounted writable filesystem must restore as one exact pair, to one
+`generation` identity: a caller-authenticated immutable storage generation,
+not a byte digest. Neither capture nor restore reads a block to identify it:
+OpenVMM validates role, size, geometry, and the shared generation, and a
+restore requires the generation that the snapshot recorded. Restore rejects
+the `sha256` block identity of earlier releases, whose snapshots must be
+recaptured. Export or transport layers must provide broader integrity and
+authentication outside this format.
 
-The optional microVM network contract stores a versioned SHA-256 digest of its
-bound egress policy. Encoding version 2 includes the static prefix, guest MAC,
-and canonical ARP next-hop set in addition to the policy rules. An absent
-encoding-version field denotes version 1, allowing network snapshots produced
-before endpoint next-hop binding to retain their original digest semantics.
+The optional microVM network contract stores the SHA-256 digest of its bound
+egress policy in encoding version 1, which covers the static IPv4 and IPv6
+identities, guest MAC, policy rules, canonical ARP next-hop set, host-loopback
+action and proxy endpoint, and ingress action. A platform snapshot, or a
+snapshot without a tier, whose digest is that of the complete deny-all policy
+bound to its identity is a NIC template, whose restore may install another
+policy with `--restore-network-policy`, and the format records nothing else for
+it.
 
 ## Device state (`state.bin`)
 
@@ -76,20 +93,31 @@ as a fallback on Linux; Windows uses a dense copy. Both paths use an
 already-open handle rather than reopening its pathname, so replacing the source
 path cannot substitute different bytes.
 Successful guest-requested capture is terminal for the source. If publication
-fails after the automatic link exists, OpenVMM removes and durably flushes the
-private staging directory before allowing rollback; uncertain cleanup makes
-the source terminate instead of resume.
+fails, OpenVMM removes the private staging directory, its manifest first, and
+allows rollback only once it has proved the removal of any staged manifest, so
+that restore cannot open what remains, and, once it has tried to create the
+automatic link, of the complete directory. On Linux, proving a removal
+includes flushing its directory. Uncertain cleanup makes the source terminate
+instead of resume.
 
 Restore likewise opens the snapshot directory once and resolves its artifacts
 relative to that handle. Windows uses read-only handles with `FILE_SHARE_READ`
 only, rejects reparse points, compares `FILE_ID_INFO` and EOF before and after
 creating the private COW section, and keeps the directory and artifact guards
-in the VM worker until teardown. Linux keeps the exact `O_NOFOLLOW` directory
-and regular-file descriptors and rejects observable metadata changes before
-handoff, so renaming or replacing the original path cannot substitute another
-generation. Linux file descriptors do not provide mandatory write exclusion;
-deployments that need authenticated or write-proof local artifacts must add a
-stronger mode such as a lease, fs-verity, or a verified artifact broker.
+in the VM worker until teardown. Linux opens each artifact with `O_NOFOLLOW`
+and `O_NONBLOCK`, so that a FIFO without a writer, for which a blocking open
+would wait, reaches the check of the opened file's type and is refused like
+any other file that is not a regular file, and then makes a regular file's
+descriptor blocking again. It keeps the exact directory and regular-file
+descriptors, and before handoff rejects a change of the device, inode, length,
+or modification time of the opened manifest, state, or memory file, so
+renaming or replacing the original path cannot substitute another generation.
+A change of their links, mode, or owner alone passes, which lets a restore
+open a snapshot before the capture's source, as it tears down, removes its RAM
+file's temporary name, the other link of an automatic `memory.bin`.
+Linux file descriptors do not provide mandatory write exclusion; deployments
+that need authenticated or write-proof local artifacts must add a stronger mode
+such as a lease, fs-verity, or a verified artifact broker.
 
 ## Scratch (`scratch.img`)
 
@@ -97,10 +125,10 @@ The microVM block contract records every fixed role, access mode, geometry,
 identity kind, identity, and paired-scratch restore mode. A paired capture
 copies the exact opened writable scratch handle into the same staging
 directory after device queues drain and publishes it atomically with VM state.
-`sha256` identity verifies bytes before publication and restore. `generation`
-identity instead requires every bound block to carry the same nonzero
-caller-authenticated storage generation and performs structural and exact-size
-validation without whole-file rehashing.
+Every bound block carries the same nonzero caller-authenticated storage
+generation, and publication and restore check `scratch.img` structurally and
+by exact size, without reading it to verify its content. A platform capture
+binds no block, so its read-only layers are `unbound`.
 
 Paired scratch defaults to `private-copy`, which preserves existing behavior
 and may use a reflink or sparse copy. `copy-on-write` requires a filesystem
@@ -111,7 +139,10 @@ an available snapshot. A missing restore-mode field retains `private-copy`
 behavior.
 
 A pre-mount capture instead records the `fresh` scratch policy and geometry,
-contains no `scratch.img`, and requires a new matching scratch file on restore.
+contains no `scratch.img`, and requires a new scratch file of that geometry on
+restore, unless `--restore-absent-scratch` declares the scratch absent:
+OpenVMM then attaches a writable scratch device of that geometry with no file,
+which reads zeros and fails every write.
 
 ## Code references
 
@@ -179,10 +210,10 @@ Key unsupported categories:
 - **VGA / GDMA** — marked `todo!()` (will panic on save).
 - **Virtio devices** — the `VirtioDevice` trait defaults
   `supports_save_restore()` to `false`. `virtio-blk`, `virtio-console`,
-  `virtio-pmem`, and `virtio-rng` override it to `true`. `virtio-net` enables
-  it only for resources with an explicit static identity and feature contract,
-  such as the microVM NIC; ordinary virtio-net resources remain
-  disabled.
+  `virtio-pmem`, `virtio-rng`, and `virtio-rtc` override it to `true`.
+  `virtio-net` enables it only for resources with an explicit static identity
+  and feature contract, such as the microVM NIC; ordinary virtio-net resources
+  remain disabled.
   The transport stores an opaque typed device-private payload in addition to
   common queue state. Devices with unsupported host-side session state, such
   as `virtio-9p`, leave save/restore disabled. `virtiofs` enables typed
@@ -192,10 +223,245 @@ Key unsupported categories:
   `VmbusSerialHost`, `Vmbfs` return `None` from
   `supports_save_restore()`.
 
+## VP state elements
+
+Each VP's saved state is a `virt.x86.VpSavedState`
+(`vmm_core/virt/src/x86/vp.rs`) with one optional field per element, such as the
+registers, the APIC, and `IA32_TSC_AUX`, each under a field number of its own. A
+save holds an element only where the partition has it, as for an MSR that the
+guest's CPUID enumerates, and a restore sets only the elements that the saved
+state holds, before any VP runs.
+
+An element that a later build adds needs no version, because the field is
+optional and the rules of [Save State](contrib/save-state.md) apply to it:
+
+- A saved state from a build that predates the element has no such field, so
+  restoring it leaves the VP's state as a new VP has it, the reset value, as it
+  did before the element.
+- A build that predates the element ignores the field in a saved state from a
+  later build, so the state is lost there too.
+
+Restoring across such builds therefore never fails on the element, but it can
+lose what the element preserves, silently. There is no version to check, and no
+reader refuses a saved state for an element that it does not know. Never change
+or reuse the number of an element's field. `IA32_TSC_DEADLINE`, in field 15, and
+`IA32_SPEC_CTRL`, in field 16, are such elements. A guest whose CPUID enumerates
+IBRS, STIBP, or SSBD keeps its speculation controls across a restore, but one
+restored from a snapshot of an earlier build, or by an earlier build, starts
+with them cleared, as every guest did before, until it next writes the MSR.
+
+The elements of this kind after `IA32_TSC_DEADLINE`, each a guest-writable MSR
+or group of MSRs that a VP holds and a fresh VP does not:
+
+| Field | Element | State | A save holds it when |
+| --- | --- | --- | --- |
+| 16 | `spec_ctrl` | `IA32_SPEC_CTRL` | the guest's CPUID enumerates IBRS, STIBP, or SSBD |
+| 17 | `umwait_control` | `IA32_UMWAIT_CONTROL` | the guest's CPUID enumerates WAITPKG |
+| 18 | `debug_ctl` | `IA32_DEBUGCTL` | the backend has it (KVM) |
+| 19 | `misc_msrs` | `IA32_MISC_ENABLE`, `MSR_MISC_FEATURES_ENABLES` (CPUID faulting), and `IA32_POWER_CTL` | the backend has them (KVM) |
+| 20 | `machine_check` | `IA32_MCG_STATUS`, `IA32_MCG_CTL`, and the control, status, address, miscellaneous, and CMCI control registers of each machine-check bank | the backend has them (KVM) |
+| 21 | `bndcfgs` | `IA32_BNDCFGS` | the guest's CPUID enumerates MPX |
+| 22 | `svm_msrs` | AMD's `VM_CR` and `VM_HSAVE_PA` | the backend has them (KVM on an AMD host) |
+| 23 | `osvw` | AMD's `OSVW_ID_LENGTH` and `OSVW_STATUS` | the guest's CPUID enumerates OSVW, and the backend keeps them (KVM on an AMD host) |
+
+A partition has an element only where the guest can have the state and the
+backend can access it, which the partition's capabilities record. The guest's
+CPUID decides the first for `spec_ctrl`, `umwait_control`, `bndcfgs`, and
+`osvw`; no CPUID bit decides it for the other elements, whose MSRs every CPU of
+the vendor has. For the KVM backend:
+
+- It can access an MSR only if the host's `KVM_GET_MSR_INDEX_LIST` lists it,
+  except for the ones below that KVM keeps without listing them, so a host
+  without the MSR, such as one without WAITPKG, holds no element for it instead
+  of failing every save. KVM lists `IA32_BNDCFGS` where it exposes MPX,
+  which it does on a host with MPX: the kernel still enables MPX's state
+  components in the host's XCR0 for KVM's guests, although it dropped MPX for
+  its own processes in Linux 5.6.
+- It can access none of them for an SNP guest, whose registers live in an
+  encrypted VMSA.
+- `IA32_DEBUGCTL` is an exception to the list. Every KVM virtualizes it, and
+  `KVM_GET_MSRS` and `KVM_SET_MSRS` reach it on every kernel that the time ABI
+  supports, Linux 5.16 and later: the vendor code fails a write only for a bit
+  that KVM does not support (VMX, which drops BTF and LBR instead) or that is
+  above bit 5 (SVM, which ignores the write without LBR virtualization). So 0
+  always restores, and so does what a guest holds, unless a newer kernel gave it
+  a bit, as Linux 6.17 gave it `RTM_DEBUG`, and the restore into an older kernel
+  fails. A kernel lists the MSR only since commit `3700f0788da6` ("KVM: SVM: Add
+  missing save/restore handling of LBR MSRs"), in Linux 7.1 and the stable
+  kernels that took it, such as 6.18.57, which found that KVM enumerated neither
+  `IA32_DEBUGCTL` nor the LBR MSRs for userspace to save. Following the list
+  would make a snapshot restore only on such a kernel, though almost every guest
+  holds 0.
+- KVM does not list the registers of the machine-check banks, so `machine_check`
+  follows `IA32_MCG_STATUS`, and the number of banks is the one that the VP's
+  `IA32_MCG_CAP` reports.
+- On an AMD host, KVM keeps a guest's `VM_CR` and `VM_HSAVE_PA` whatever the
+  guest's CPUID says, though no CPU profile enumerates SVM. It lists
+  `VM_HSAVE_PA`, and not `VM_CR`, but it lists `VM_HSAVE_PA` wherever the host
+  can read it, as an Intel host can under a hypervisor that reads it as 0,
+  where KVM has no `VM_CR`. So `svm_msrs` needs KVM to run on SVM, as the vendor
+  of its supported CPUID shows, as well as the MSR in its list. A guest can
+  only write a page address that it has to `VM_HSAVE_PA`, while KVM takes any
+  value from the host, and cannot set `VM_CR`'s `SVMDIS` while `EFER.SVME` is
+  set, which KVM refuses from the host only after it has set `SVMDIS`, so a
+  restore refuses either before it writes either MSR. Once a guest sets
+  `VM_CR`'s `SVMDIS`, KVM keeps `SVMDIS` and `LOCK` for the life of the vCPU,
+  so a VM reset leaves them set, as it did before the element; a restore into
+  a new VP sets them as the guest saved them.
+- KVM keeps the OSVW MSRs for a vCPU whose CPUID enumerates OSVW, as every AMD
+  CPU profile does, where KVM supports OSVW, as it does on an AMD host, and
+  lists neither, so `osvw` follows the guest's CPUID and KVM's supported CPUID.
+  A new VP holds values that KVM derives from the host's, which a snapshot
+  replaces with the ones that the guest saw, and which a VM reset puts back.
+
+The MSHV and WHP backends hold `umwait_control` and `bndcfgs` as registers of
+the VP, as they hold `spec_ctrl`, where the guest's CPUID enumerates WAITPKG or
+MPX, which the hypervisor then presents to the guest; MSHV clears them for an
+SNP guest, as KVM does. They do not have elements 18 through 20, and clear their
+capabilities: the Microsoft hypervisor keeps none of those registers for a guest
+to write (it drops the guest's writes of `IA32_DEBUGCTL` and `IA32_MISC_ENABLE`,
+raises #GP for `MSR_MISC_FEATURES_ENABLES` and `IA32_POWER_CTL`, and gives the
+guest no machine-check banks). They do not have elements 22 and 23 either: on
+WHP, OpenVMM serves a guest's accesses of the OSVW MSRs itself, reading them as
+0 and refusing writes, and neither backend reads AMD's SVM MSRs. OpenHCL does
+not have elements 17 through 23.
+
+A saved state restores only into a partition that has every element that it
+holds. A destination whose backend lacks one, such as a host whose KVM does not
+list `IA32_UMWAIT_CONTROL`, cannot give the guest the value that it saved, and
+`restore_all` does not drop the element: it checks every element of the saved
+state against the partition before it sets any of them, and refuses the restore
+with an error, in the phase `restore check`, that names the first element that
+the partition lacks. The refusal changes none of that VP's state, and the
+restore of the VM state checks its elements the same way. A snapshot reaches it
+only when it was edited or when the destination's backend cannot access an MSR
+that the capturing host's could, since a restore requires the backend and the
+CPU generation of the capture.
+
+A restore of the machine-check state sets the banks that the saved state lists
+and puts the VP's other banks back as `bind` left them: with every error enabled
+on a host that advertises CMCI, and disabled otherwise. It refuses a saved state
+that lists more banks than the VP has before it writes anything. The restore
+also fails for a state that holds a value that KVM refuses, such as a bank
+control other than 0 or all ones (bit 0 and bit 10 may be clear), which no guest
+writes, after it has written the registers that precede it.
+
+Some guest-writable state has no element: AMD's legacy performance counters,
+`0xc0010000` through `0xc0010007`, hold state only on an AMD host whose KVM
+virtual PMU is on. A time ABI guest has no PMU, so the KVM backend raises #GP
+for them instead (see [Time and CPU
+compatibility](../user_guide/openvmm/snapshots.md#time-and-cpu-compatibility)),
+and a snapshot of another guest does not hold their state.
+
+A snapshot from an earlier build holds none of elements 17 through 23, so a
+restore leaves those MSRs as `bind` set them, as it did before:
+`IA32_MISC_ENABLE` at the Microsoft hypervisor's value, the machine-check banks
+as a new VP has them, the OSVW MSRs at KVM's values for the host, and the other
+MSRs at 0. An earlier build ignores the elements of a later snapshot in the same
+way.
+
+### Fields of an element
+
+An element can gain an optional field under the same rules. The activity
+element (`virt.x86.Activity`, field 2) holds a VP's MP state, its pending and
+blocked NMIs, its interrupt shadow, and the event and interruption that it was
+about to take, and it has two optional fields: the count of pending NMIs and the
+kind of the interrupt shadow. KVM can hold two NMIs pending, when a second NMI
+reaches a VP before it has run, which the Boolean `nmi_pending` cannot say, so
+the activity records the count in its optional field 7, `nmi_pending_count`,
+when it is 2:
+
+- A saved state from a build that predates the field has none, and nor has a
+  state that holds at most one pending NMI, so restoring it sets the one
+  pending NMI that `nmi_pending` gives, as before. Only a KVM VP that holds two
+  pending NMIs saves the field, and only on Linux 6.4 and later, whose
+  `KVM_GET_VCPU_EVENTS` reports the count: an earlier kernel reports whether an
+  NMI is pending, so a save on it holds one and loses a second NMI, as before.
+- A build that predates the field ignores it in a saved state from a later
+  build, so it restores two pending NMIs as one: the guest loses an NMI,
+  silently.
+
+There is no version to check, and no reader refuses the field. Never change or
+reuse the number of a field.
+
+A restore never drops a count that it reads. A backend that holds at most one
+pending NMI refuses the activity, and KVM does for a count that it would cut
+down to what it holds: anything but 2, or 2 with NMIs blocked or an NMI being
+injected. Neither changes any state before it refuses, and only a damaged or
+crafted snapshot reaches either, since a snapshot restores only on the backend
+that captured it.
+
+An exception needs no field. KVM reports one that it has queued but not injected
+yet as pending and injected both, because OpenVMM does not enable
+`KVM_CAP_EXCEPTION_PAYLOAD`, and restores an exception only as injected, so a
+save records it as the activity's interruption alone and holds no event for it:
+
+- A saved state from a build that predates this holds the exception as both the
+  event and the interruption, and restoring it injects the exception once, as
+  before.
+- A build that predates this restores a later state's interruption as the
+  injected exception, as it restored the pair.
+
+A restore refuses any other pending exception, which KVM would drop, before it
+changes the activity. Only a damaged or crafted snapshot holds one.
+
+Nor does a software interruption need a field, since no save holds one. A
+Hyper-V VP that the hypervisor stops while it delivers a software interrupt
+(`INT n`), a software exception (`INT3` or `INTO`), or a privileged software
+exception (`INT1`) holds the event with the length of the instruction that
+raised it, which the activity has no place for, so MSHV and WHP refuse to save
+it rather than drop it, as they refuse a pending event other than an exception
+or an extint, or one whose vector is not 8 bits. KVM reports no such event: it
+has the guest run the instruction again.
+
+KVM on an Intel CPU can hold an interrupt shadow of either kind, which the
+Boolean `interrupt_shadow` cannot say: the shadow that a `MOV SS` or `POP SS`
+leaves also blocks NMIs and suppresses certain debug exceptions at the next
+instruction boundary, and the one that an `STI` leaves, with `IF` clear, does
+not. A restore of a shadow that is given no kind sets a `MOV SS` shadow, which
+errs on the safe side, and a restore of no shadow sets none, so the activity
+records the kind in its optional field 8, `interrupt_shadow_kind`, when the
+shadow is an `STI` shadow:
+
+- A saved state from a build that predates the field has none, and nor has a
+  state whose shadow is a `MOV SS` shadow, or that has no shadow, so restoring
+  it sets a `MOV SS` shadow if it has a shadow, and none if it has none, as
+  before, and a save encodes every such state byte for byte as an earlier build
+  did. Only KVM on an Intel CPU saves the field, for an `STI` shadow. An AMD CPU
+  has one kind of shadow, and the interrupt state register of MSHV and WHP has
+  one bit for both, so they save none.
+- A build that predates the field ignores it in a saved state from a later
+  build, so it restores an `STI` shadow as a `MOV SS` shadow, as before: an NMI
+  that the `STI` shadow would let through waits for one more instruction, and an
+  instruction breakpoint at that instruction, which a `MOV SS` shadow suppresses
+  on an Intel CPU and an `STI` shadow does not, is lost.
+
+A restore never drops a kind that it reads, but into AMD's one shadow. A backend
+that cannot hold the kind, MSHV, WHP, or OpenHCL's, refuses the activity, and
+KVM refuses a kind without a shadow. None changes any state before it refuses.
+KVM on an AMD CPU sets its one shadow for the kind, which reads back with none.
+Only a damaged or crafted snapshot reaches any of them: a snapshot restores only
+on the backend and the CPU generation that captured it, and an AMD capture
+records no kind.
+
 ## Extending the format
 
-When adding new fields to `SnapshotManifest`, use the next available mesh
-tag number, never a retired one; the struct definitions list the retired tags.
+The manifest, `SnapshotManifest`, shares its field numbers with upstream
+OpenVMM's manifest, version 1, as this table shows. The messages of the device
+state in `state.bin`, such as the `virt.x86.VpSavedState` of
+[VP state elements](#vp-state-elements), number their fields on their own.
+
+| Fields | Holder |
+| --- | --- |
+| 1-7 | Upstream's manifest: `version`, `created_at`, `openvmm_version`, `memory_size_bytes`, `vp_count`, `page_size`, and `architecture` |
+| 8-15 | This format: `state_size_bytes`, `machine_contract`, `format_magic`, `saved_state_schema_version`, `saved_state_root_type`, `snapshot_tier`, `restore_policy`, and `consumed_config_sections` |
+| 16, 17 | Free |
+| 18 | Upstream's `snapshot_id`, which its SaveVM API records |
+| 19, 20 | Reserved by upstream for `compatibility_bundle_digest` and `memory_artifacts` |
+| 21 and later | Free |
+
+When adding new fields to `SnapshotManifest`, use the next free mesh tag
+number, never 19 or 20.
 The protobuf encoding is forward-compatible: older readers will
 ignore unknown fields. However, removing or reordering existing fields is a
 breaking change. See [Save State](contrib/save-state.md) for the full set of

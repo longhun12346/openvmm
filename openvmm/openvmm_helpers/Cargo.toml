@@ -10,8 +10,10 @@ rust-version.workspace = true
 cpu_profile.workspace = true
 disk_backend_resources.workspace = true
 disk_vhd1.workspace = true
+disk_vmdk.workspace = true
 disklayer_vhdx.workspace = true
 get_resources.workspace = true
+guid = { workspace = true, features = ["mesh"] }
 hypervisor_resources.workspace = true
 net_backend_resources.workspace = true
 openvmm_defs.workspace = true
@@ -42,6 +44,7 @@ workspace = true
 features = ["Win32_Storage_FileSystem"]
 
 [dev-dependencies]
+pal_async.workspace = true
 sparse_mmap.workspace = true
 tempfile.workspace = true
 

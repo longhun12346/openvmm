@@ -20,11 +20,13 @@
 
 pub mod microvm;
 
+use crate::usb::UsbBackend;
 use anyhow::Context;
 use clap::Parser;
 use clap::ValueEnum;
 use cxl_spec::CfmwsWindowRestrictions;
 use guid::Guid;
+use net_backend_resources::mac_address::MacAddress;
 use openvmm_defs::config::DEFAULT_PCAT_BOOT_ORDER;
 use openvmm_defs::config::DeviceVtl;
 use openvmm_defs::config::PcatBootDevice;
@@ -36,35 +38,57 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use thiserror::Error;
 
+/// Runs `f` on a thread with a larger stack on Windows, where clap's deep
+/// stack usage in debug builds overflows the default.
+///
+/// In non-optimized builds, clap uses an embarrassing amount of stack space
+/// to construct the `Command` instance for `Options`, more than the Windows
+/// default of 1MB. This has been known since 2023:
+/// <https://github.com/clap-rs/clap/issues/5134>, but no one has stepped up
+/// to fix it.
+///
+/// Work around this by running the code on a thread with lots of stack
+/// space. This is easier and more reliable than configuring the PE binary to
+/// have a larger stack.
+fn on_big_stack<R: Send>(f: impl Send + FnOnce() -> R) -> R {
+    cfg_select! {
+        windows => with_big_stack(f),
+        _ => f(),
+    }
+}
+
+/// Runs `f` on a thread with a 4 MiB stack, enough for clap to construct the
+/// `Command` instance for `Options` in debug builds.
+#[cfg(any(windows, feature = "ttrpc", feature = "grpc"))]
+fn with_big_stack<R: Send>(f: impl Send + FnOnce() -> R) -> R {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(0x400000)
+            .spawn_scoped(s, f)
+            .unwrap()
+            .join()
+            .unwrap()
+    })
+}
+
 /// Parse CLI options, using a thread with a larger stack on Windows to avoid
 /// stack overflow in debug builds due to clap's deep stack usage.
 /// See <https://github.com/clap-rs/clap/issues/5134>.
 pub(crate) fn parse_options() -> Options {
-    // In non-optimized builds, clap uses an embarrassing amount of stack space
-    // to construct the `Command` instance for `Options`, more than the Windows
-    // default of 1MB. This has been known since 2023:
-    // <https://github.com/clap-rs/clap/issues/5134>, but no one has stepped up
-    // to fix it.
-    //
-    // Work around this by running the code on a thread with lots of stack
-    // space. This is easier and more reliable than configuring the PE binary to
-    // have a larger stack.
-    fn on_big_stack<R: Send>(f: impl Send + FnOnce() -> R) -> R {
-        if cfg!(windows) {
-            std::thread::scope(|s| {
-                std::thread::Builder::new()
-                    .stack_size(0x400000)
-                    .spawn_scoped(s, f)
-                    .unwrap()
-                    .join()
-                    .unwrap()
-            })
-        } else {
-            f()
-        }
-    }
-
     on_big_stack(Options::parse)
+}
+
+/// Returns the options of a command line that selects the microVM machine
+/// profile and nothing else, with every other option at its default, which
+/// the management RPC sets from a request.
+///
+/// The management RPC runs on a worker thread, whose default stack of 2 MiB
+/// is too small for clap in debug builds on every host, so the options are
+/// always parsed on a thread with a big stack.
+#[cfg(any(feature = "ttrpc", feature = "grpc"))]
+pub(crate) fn microvm_options() -> anyhow::Result<Options> {
+    with_big_stack(|| Options::try_parse_from(["openvmm", "--machine", "microvm"]))
+        .context("failed to build the microVM command-line options")
 }
 
 const DEFAULT_MEMORY_SIZE: u64 = 1024 * 1024 * 1024;
@@ -255,10 +279,11 @@ Examples:
 
     /// Restore VM from a snapshot directory (implies file-backed memory from
     /// the snapshot's memory.bin). Cannot be used with --memory-backing-file.
+    /// The same boot and device flags used at save time must also be supplied.
     #[clap(
         long,
         value_name = "DIR",
-        conflicts_with_all = ["deprecated_memory_backing_file", "numa", "kernel", "initrd"]
+        conflicts_with_all = ["deprecated_memory_backing_file", "numa"]
     )]
     pub restore_snapshot: Option<PathBuf>,
 
@@ -575,9 +600,18 @@ flags:
 options:
     `pcie_port=<name>`             present the disk using pcie under the specified port
     `serial=<value>`               1-20 printable ASCII bytes except comma and brackets
+    `num_queues=<count>`           request queues (1-256); overrides --virtio-blk-queues
 "#)]
     #[clap(long = "virtio-blk")]
     pub virtio_blk: Vec<DiskCli>,
+
+    /// Default request queues per native virtio-blk disk (1-256).
+    #[clap(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=256))]
+    pub virtio_blk_queues: u16,
+
+    /// Maximum in-flight requests per native virtio-blk queue.
+    #[clap(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..))]
+    pub virtio_blk_io_depth: u16,
 
     /// Attach a vhost-user device via a Unix socket.
     ///
@@ -620,6 +654,10 @@ options:
     /// Prefix with `uh:` to add this NIC via Mana emulation through OpenHCL,
     /// `vtl2:` to assign this NIC to VTL2, or `pcie_port=<port_name>:` to
     /// expose the NIC over emulated PCIe at the specified port.
+    /// Prefix with `mac=<XX-XX-XX-XX-XX-XX>:` to set the guest MAC address.
+    /// Prefix a virtio NIC with `rx_gso:` to advertise guest TCP segmentation
+    /// offload. This is disabled by default until mergeable receive buffers are
+    /// supported.
     ///
     /// For consomme, forward host ports into the guest with `hostfwd=`:
     ///   --net consomme:hostfwd=tcp::3389-:3389
@@ -672,7 +710,7 @@ options:
 
     /// configure SMMUv3 IOMMU for an aarch64 PCIe root complex (repeatable).
     ///
-    /// Syntax: `rc=<name>[,accel][,oas=auto|N]`.
+    /// Syntax: `rc=<name>[,accel][,oas=auto|N][,ssidsize=auto|N]`.
     #[cfg(guest_arch = "aarch64")]
     #[clap(long, value_name = "SMMU_CONFIG")]
     pub smmu: Vec<SmmuCli>,
@@ -846,6 +884,16 @@ The openhcl personality requires explicit --hv --vtl2."#
     #[clap(long, value_name = "PORT", requires("virtio_rng"))]
     pub virtio_rng_pcie_port: Option<String>,
 
+    /// add a virtio real-time clock device, optionally configured with
+    /// comma-separated options (bus=auto|mmio|pci|pcie:PORT|vpci)
+    #[clap(
+        long,
+        value_name = "OPTIONS",
+        num_args = 0..=1,
+        default_missing_value = ""
+    )]
+    pub virtio_rtc: Option<VirtioRtcCli>,
+
     /// virtio console device backed by a serial backend (/dev/hvc0 in guest)
     ///
     /// Accepts serial config (console | stderr | listen=\<path\> | connect=\<path\> |
@@ -883,6 +931,7 @@ The openhcl personality requires explicit --hv --vtl2."#
     /// Prefix with `uh:` to add this NIC via Mana emulation through OpenHCL,
     /// `vtl2:` to assign this NIC to VTL2, or `pcie_port=<port_name>:` to
     /// expose the NIC over emulated PCIe at the specified port.
+    /// Prefix with `mac=<XX-XX-XX-XX-XX-XX>:` to set the guest MAC address.
     #[clap(long)]
     pub virtio_net: Vec<NicConfigCli>,
 
@@ -1036,6 +1085,7 @@ flags:
     ///
     /// Prefix with `pcie_port=<port_name>:` to expose the nic over emulated PCIe
     /// at the specified port.
+    /// Prefix with `mac=<XX-XX-XX-XX-XX-XX>:` to set the guest MAC address.
     #[clap(long)]
     pub mana: Vec<NicConfigCli>,
 
@@ -1060,7 +1110,7 @@ flags:
     /// own hypervisor.
     ///
     /// Only supported on x86_64, and only by backends that support nested
-    /// virtualization (currently WHP and KVM). Requires host support.
+    /// virtualization (currently WHP, KVM, and MSHV). Requires host support.
     #[clap(long)]
     pub nested_virt: bool,
 
@@ -1414,6 +1464,45 @@ Options:
     #[clap(long, conflicts_with("pcat"))]
     pub pcie_remote: Vec<PcieRemoteCli>,
 
+    // TODO: Unhide both USB options once USB emulation is ready for use.
+    /// Attach an emulated xHCI USB controller to a PCIe port (repeatable).
+    #[clap(long, hide = true, value_name = "PORT_NAME", conflicts_with("pcat"))]
+    pub usb_xhci: Vec<UsbXhciCli>,
+
+    /// Attach a device backend to an xHCI USB controller (repeatable).
+    #[clap(
+        long,
+        hide = true,
+        value_name = "SPEC",
+        requires("usb_xhci"),
+        long_help = r#"Attach an initial USB device to a controller declared with --usb-xhci.
+
+Syntax: KIND[,on=PCIE_PORT][,connector=N][,OPTION=VALUE,...]
+
+With one controller, on defaults to its PCIe port; otherwise on is required.
+Connectors are one-based and optional. Explicit numbers are reserved first;
+omitted connectors use the first free number in command-line order.
+An empty controller needs no --usb-device options.
+
+Kinds: mock-loopback, mock-hid, mock-storage, mock-mutt, mock-supermutt,
+       winusb, winusb-all.
+
+The first four mocks accept vid=ID,pid=ID,serial=STRING overrides.
+IDs accept decimal or 0x-prefixed hexadecimal values.
+mock-storage also accepts blocks=N in 512-byte logical blocks.
+mock-supermutt accepts no device-specific options.
+winusb requires instance_id=ID, a Windows PnP instance ID.
+winusb-all selects eligible present devices at startup and assigns free
+connectors. It accepts optional on=PCIE_PORT, but no connector.
+
+Examples:
+    --usb-xhci rc0rp0 --usb-device mock-hid --usb-device mock-storage
+    --usb-device mock-storage,on=rc0rp0,connector=2,blocks=65536
+    --usb-device 'winusb,instance_id=USB\DEVICE\INSTANCE'
+    --usb-device winusb-all"#
+    )]
+    pub usb_device: Vec<UsbDeviceCli>,
+
     /// Assign a host PCI device to the guest via VFIO (Linux only)
     #[clap(long_help = r#"
 Assign a host PCI device to the guest via Linux VFIO.
@@ -1631,6 +1720,14 @@ pub struct UefiCli {
     pub diagnostics: Option<EfiDiagnosticsLogLevelCli>,
     #[kv(flag)]
     pub default_boot_always_attempt: bool,
+}
+
+/// Options for `--virtio-rtc`.
+#[derive(Clone, Debug, PartialEq, Eq, vmm_cli::KeyValueArgs)]
+pub struct VirtioRtcCli {
+    /// Bus to attach the device to (auto | mmio | pci | pcie:PORT | vpci).
+    #[kv(default = VirtioBusCli::Auto)]
+    pub bus: VirtioBusCli,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2448,14 +2545,14 @@ impl FromStr for RpcCli {
 #[derive(Clone)]
 pub struct VmgsCli {
     pub kind: DiskCliKind,
-    pub provision: ProvisionVmgs,
+    pub provision: ProvisionCondition,
 }
 
 #[derive(Copy, Clone)]
-pub enum ProvisionVmgs {
+pub enum ProvisionCondition {
     OnEmpty,
     OnFailure,
-    True,
+    Single,
 }
 
 impl FromStr for VmgsCli {
@@ -2469,9 +2566,9 @@ impl FromStr for VmgsCli {
         let kind = kind.parse()?;
 
         let provision = match opt {
-            None => ProvisionVmgs::OnEmpty,
-            Some("fmt-on-fail") => ProvisionVmgs::OnFailure,
-            Some("fmt") => ProvisionVmgs::True,
+            None => ProvisionCondition::OnEmpty,
+            Some("fmt-on-fail") => ProvisionCondition::OnFailure,
+            Some("fmt") => ProvisionCondition::Single,
             Some(opt) => anyhow::bail!("unknown option: '{opt}'"),
         };
 
@@ -2516,6 +2613,7 @@ pub struct DiskCli {
     pub underhill: Option<UnderhillDiskSource>,
     pub pcie_port: Option<String>,
     pub serial: Option<String>,
+    pub num_queues: Option<u16>,
     pub controller: Option<String>,
     pub nsid: Option<u32>,
     pub lun: Option<u8>,
@@ -2570,6 +2668,7 @@ struct DiskArgs {
     uh_nvme: bool,
     pcie_port: Option<String>,
     serial: Option<String>,
+    num_queues: Option<u16>,
     #[kv(key = "on")]
     controller: Option<String>,
     nsid: Option<u32>,
@@ -2594,10 +2693,15 @@ impl FromStr for DiskCli {
         let vtl = args.vtl;
         let pcie_port = args.pcie_port;
         let serial = args.serial;
+        let num_queues = args.num_queues;
         let controller = args.controller;
         let nsid = args.nsid;
         let lun = args.lun;
         let relay = args.relay.map(|r| (r.name, r.location));
+
+        if num_queues.is_some_and(|count| !(1..=256).contains(&count)) {
+            anyhow::bail!("`num_queues` must be between 1 and 256");
+        }
 
         if serial.as_ref().is_some_and(|serial| {
             serial.bytes().any(|byte| {
@@ -2657,6 +2761,7 @@ impl FromStr for DiskCli {
             underhill,
             pcie_port,
             serial,
+            num_queues,
             controller,
             nsid,
             lun,
@@ -2940,16 +3045,13 @@ impl FromStr for SerialConfigCli {
                 SerialConfigCli::NewConsole(first_value.map(|p| p.into()), window_name)
             }
             "listen" => match first_value {
-                Some(path) => {
-                    if let Some(tcp) = path.strip_prefix("tcp:") {
-                        let addr = tcp
-                            .parse()
-                            .map_err(|err| format!("invalid tcp address: {err}"))?;
-                        SerialConfigCli::Tcp(addr)
-                    } else {
-                        SerialConfigCli::Pipe(path.into())
-                    }
+                Some(path) if let Some(tcp) = path.strip_prefix("tcp:") => {
+                    let addr = tcp
+                        .parse()
+                        .map_err(|err| format!("invalid tcp address: {err}"))?;
+                    SerialConfigCli::Tcp(addr)
                 }
+                Some(path) => SerialConfigCli::Pipe(path.into()),
                 None => Err(
                     "invalid serial configuration: listen requires a value of tcp:addr or pipe",
                 )?,
@@ -3152,7 +3254,10 @@ impl FromStr for EndpointConfigCli {
 pub struct NicConfigCli {
     pub vtl: DeviceVtl,
     pub endpoint: EndpointConfigCli,
+    /// MAC address to expose to the guest. A random address is used if omitted.
+    pub mac_address: Option<MacAddress>,
     pub max_queues: Option<u16>,
+    pub enable_rx_gso: bool,
     pub underhill: bool,
     pub pcie_port: Option<String>,
 }
@@ -3162,7 +3267,9 @@ impl FromStr for NicConfigCli {
 
     fn from_str(mut s: &str) -> Result<Self, Self::Err> {
         let mut vtl = DeviceVtl::Vtl0;
+        let mut mac_address = None;
         let mut max_queues = None;
+        let mut enable_rx_gso = false;
         let mut underhill = false;
         let mut pcie_port = None;
         while let Some((opt, rest)) = s.split_once(':') {
@@ -3170,6 +3277,9 @@ impl FromStr for NicConfigCli {
                 match opt {
                     "queues" => {
                         max_queues = Some(val.parse().map_err(|_| "failed to parse queue count")?);
+                    }
+                    "mac" => {
+                        mac_address = Some(val.parse().map_err(|_| "failed to parse MAC address")?);
                     }
                     "pcie_port" => {
                         if val.is_empty() {
@@ -3185,6 +3295,7 @@ impl FromStr for NicConfigCli {
                         vtl = DeviceVtl::Vtl2;
                     }
                     "uh" => underhill = true,
+                    "rx_gso" => enable_rx_gso = true,
                     _ => break,
                 }
             }
@@ -3203,7 +3314,9 @@ impl FromStr for NicConfigCli {
         Ok(NicConfigCli {
             vtl,
             endpoint,
+            mac_address,
             max_queues,
+            enable_rx_gso,
             underhill,
             pcie_port,
         })
@@ -3692,6 +3805,215 @@ pub struct PcieGenericInitiatorCli {
     pub node: u32,
 }
 
+/// CLI configuration for an emulated xHCI controller.
+#[derive(Clone, Debug, PartialEq, vmm_cli::KeyValueArgs)]
+pub struct UsbXhciCli {
+    /// Name of the PCIe port used by the controller.
+    #[kv(positional)]
+    pub port_name: String,
+}
+
+/// USB vendor or product ID in decimal or hexadecimal notation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbIdCli(pub u16);
+
+impl FromStr for UsbIdCli {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self(
+            if let Some(hex) = value
+                .strip_prefix("0x")
+                .or_else(|| value.strip_prefix("0X"))
+            {
+                u16::from_str_radix(hex, 16).context("invalid hexadecimal USB ID")?
+            } else {
+                value.parse().context("invalid decimal USB ID")?
+            },
+        ))
+    }
+}
+
+/// A validated, one-based physical USB connector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbConnectorCli(u8);
+
+impl UsbConnectorCli {
+    /// The user-supplied one-based connector number.
+    pub fn number(self) -> u8 {
+        self.0
+    }
+}
+
+impl FromStr for UsbConnectorCli {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let connector = value.parse()?;
+        anyhow::ensure!(connector != 0, "USB connector numbers are one-based");
+        Ok(Self(connector))
+    }
+}
+
+/// Optional placement overrides for a single USB device.
+#[derive(Clone, Debug, vmm_cli::KeyValueArgs)]
+pub struct UsbDeviceLocationCli {
+    /// Controller's PCIe port; omitted when the sole controller should be selected.
+    pub on: Option<String>,
+    /// One-based USB connector; omitted to select the first free connector.
+    pub connector: Option<UsbConnectorCli>,
+}
+
+/// A concrete attachment or an automatic device-discovery request.
+#[derive(Clone, Debug)]
+pub enum UsbDeviceCli {
+    /// Attach one typed device with optional controller and connector overrides.
+    Device {
+        /// Controller and connector selection.
+        location: UsbDeviceLocationCli,
+        /// Backend-specific configuration.
+        backend: UsbBackend,
+    },
+    /// Discover WinUSB devices and attach them to free connectors.
+    WinUsbAll {
+        /// Controller's PCIe port; omitted when the sole controller should be selected.
+        on: Option<String>,
+    },
+}
+
+impl UsbDeviceCli {
+    /// Explicit controller PCIe port, or none when it should be inferred.
+    pub fn controller_pcie_port(&self) -> Option<&str> {
+        match self {
+            Self::Device { location, .. } => location.on.as_deref(),
+            Self::WinUsbAll { on } => on.as_deref(),
+        }
+    }
+}
+
+/// Connector selection and optional identity overrides shared by mock devices.
+#[derive(vmm_cli::KeyValueArgs)]
+struct UsbMockArgs {
+    /// Optional controller PCIe port and USB connector overrides.
+    #[kv(flatten)]
+    location: UsbDeviceLocationCli,
+    /// Optional USB vendor ID override.
+    vid: Option<UsbIdCli>,
+    /// Optional USB product ID override.
+    pid: Option<UsbIdCli>,
+    /// Optional serial-number override.
+    serial: Option<String>,
+}
+
+impl UsbMockArgs {
+    fn into_parts(
+        self,
+    ) -> (
+        UsbDeviceLocationCli,
+        usb_config_resources::UsbIdentityConfig,
+    ) {
+        (
+            self.location,
+            usb_config_resources::UsbIdentityConfig {
+                vendor_id: self.vid.map(|id| id.0),
+                product_id: self.pid.map(|id| id.0),
+                serial_number: self.serial,
+            },
+        )
+    }
+}
+
+/// Mock-storage arguments, including an optional capacity override.
+#[derive(vmm_cli::KeyValueArgs)]
+struct UsbStorageArgs {
+    /// Connector selection and optional device identity overrides.
+    #[kv(flatten)]
+    mock: UsbMockArgs,
+    /// Optional capacity in 512-byte logical blocks.
+    blocks: Option<u64>,
+}
+
+/// Explicit host-device selection for the `winusb` kind.
+#[derive(vmm_cli::KeyValueArgs)]
+struct UsbWinUsbArgs {
+    /// Optional controller PCIe port and USB connector overrides.
+    #[kv(flatten)]
+    location: UsbDeviceLocationCli,
+    /// Windows PnP instance ID of the host device to select.
+    instance_id: String,
+}
+
+/// Startup discovery arguments for the `winusb-all` kind.
+#[derive(vmm_cli::KeyValueArgs)]
+struct UsbWinUsbAllArgs {
+    /// Controller's PCIe port; omitted when the sole controller should be selected.
+    on: Option<String>,
+}
+
+impl FromStr for UsbDeviceCli {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        use usb_config_resources::*;
+        let (kind, options) = value.split_once(',').unwrap_or((value, ""));
+        let (location, backend) = match kind {
+            "mock-loopback" => {
+                let args: UsbMockArgs = options.parse()?;
+                let (location, identity) = args.into_parts();
+                (
+                    location,
+                    UsbBackend::Loopback(MockLoopbackConfig { identity }),
+                )
+            }
+            "mock-hid" => {
+                let args: UsbMockArgs = options.parse()?;
+                let (location, identity) = args.into_parts();
+                (location, UsbBackend::Hid(MockHidConfig { identity }))
+            }
+            "mock-storage" => {
+                let args: UsbStorageArgs = options.parse()?;
+                anyhow::ensure!(
+                    args.blocks != Some(0),
+                    "mock-storage blocks must be greater than zero"
+                );
+                let (location, identity) = args.mock.into_parts();
+                (
+                    location,
+                    UsbBackend::Storage(MockStorageConfig {
+                        identity,
+                        block_count: args.blocks,
+                    }),
+                )
+            }
+            "mock-mutt" => {
+                let args: UsbMockArgs = options.parse()?;
+                let (location, identity) = args.into_parts();
+                (location, UsbBackend::Mutt(MockMuttConfig { identity }))
+            }
+            "mock-supermutt" => (options.parse()?, UsbBackend::SuperMutt(MockSuperMuttConfig)),
+            "winusb" => {
+                let args: UsbWinUsbArgs = options.parse()?;
+                anyhow::ensure!(
+                    !args.instance_id.trim().is_empty() && !args.instance_id.contains('\0'),
+                    "WinUSB instance IDs must be nonempty and contain no NUL characters"
+                );
+                (
+                    args.location,
+                    UsbBackend::WinUsb(WinUsbConfig {
+                        instance_id: args.instance_id,
+                    }),
+                )
+            }
+            "winusb-all" => {
+                let args: UsbWinUsbAllArgs = options.parse()?;
+                return Ok(Self::WinUsbAll { on: args.on });
+            }
+            _ => anyhow::bail!("unknown USB device kind {kind:?}"),
+        };
+        Ok(Self::Device { location, backend })
+    }
+}
+
 /// CLI configuration for a PCIe remote device.
 #[derive(Clone, Debug, PartialEq, vmm_cli::KeyValueArgs)]
 pub struct PcieRemoteCli {
@@ -3803,46 +4125,75 @@ impl FromStr for VfioDeviceCli {
     }
 }
 
-/// CLI configuration for an SMMUv3 instance.
-///
-/// Syntax: `rc=<name>[,accel][,oas=auto|N]`. `oas` defaults to `auto`.
-#[cfg(guest_arch = "aarch64")]
-#[derive(Clone, Debug, vmm_cli::KeyValueArgs)]
-pub struct SmmuCli {
-    /// Name of the PCIe root complex this SMMU covers.
-    #[kv(key = "rc")]
-    pub rc_name: String,
-    /// Enable HW-accelerated nested translation (iommufd).
-    #[kv(flag)]
-    pub accel: bool,
-    /// Output address size policy.
-    #[kv(default)]
-    pub oas: SmmuOasCli,
-}
+cfg_select! {
+    guest_arch = "aarch64" => {
+        /// CLI configuration for an SMMUv3 instance.
+        ///
+        /// Syntax: `rc=<name>[,accel][,oas=auto|N][,ssidsize=auto|N]`.
+        /// Both `oas` and `ssidsize` default to `auto`.
+        #[derive(Clone, Debug, vmm_cli::KeyValueArgs)]
+        pub struct SmmuCli {
+            /// Name of the PCIe root complex this SMMU covers.
+            #[kv(key = "rc")]
+            pub rc_name: String,
+            /// Enable HW-accelerated nested translation (iommufd).
+            #[kv(flag)]
+            pub accel: bool,
+            /// Output address size policy.
+            #[kv(default)]
+            pub oas: SmmuOasCli,
+            /// SubstreamID width policy.
+            #[kv(default)]
+            pub ssidsize: SmmuSsidSizeCli,
+        }
 
-/// Output address size (OAS) policy parsed from `--smmu`.
-#[cfg(guest_arch = "aarch64")]
-#[derive(Clone, Copy, Debug, Default)]
-pub enum SmmuOasCli {
-    /// Advertise a fixed default OAS (see the `--smmu` docs for the sizing
-    /// policy and when a larger fixed OAS is required).
-    #[default]
-    Auto,
-    /// Fixed OAS in bits (one of 32, 36, 40, 42, 44, 48, 52).
-    Fixed(u8),
-}
+        /// Output address size (OAS) policy parsed from `--smmu`.
+        #[derive(Clone, Copy, Debug, Default)]
+        pub enum SmmuOasCli {
+            /// Advertise a fixed default OAS (see the `--smmu` docs for the sizing
+            /// policy and when a larger fixed OAS is required).
+            #[default]
+            Auto,
+            /// Fixed OAS in bits (one of 32, 36, 40, 42, 44, 48, 52).
+            Fixed(u8),
+        }
 
-#[cfg(guest_arch = "aarch64")]
-impl FromStr for SmmuOasCli {
-    type Err = anyhow::Error;
+        impl FromStr for SmmuOasCli {
+            type Err = anyhow::Error;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(if s == "auto" {
-            SmmuOasCli::Auto
-        } else {
-            SmmuOasCli::Fixed(s.parse().context("oas must be 'auto' or a number")?)
-        })
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Ok(if s == "auto" {
+                    SmmuOasCli::Auto
+                } else {
+                    SmmuOasCli::Fixed(s.parse().context("oas must be 'auto' or a number")?)
+                })
+            }
+        }
+
+        /// SubstreamID width (SSIDSIZE) policy parsed from `--smmu`.
+        #[derive(Clone, Copy, Debug, Default)]
+        pub enum SmmuSsidSizeCli {
+            /// Disable substreams in software mode; under acceleration, adopt the
+            /// host's width before device start freezes the capabilities.
+            #[default]
+            Auto,
+            /// Fixed width in bits (0..=20). Zero disables substreams.
+            Fixed(u8),
+        }
+
+        impl FromStr for SmmuSsidSizeCli {
+            type Err = anyhow::Error;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Ok(if s == "auto" {
+                    Self::Auto
+                } else {
+                    Self::Fixed(s.parse().context("ssidsize must be 'auto' or a number")?)
+                })
+            }
+        }
     }
+    _ => {}
 }
 
 /// CLI configuration for an iommufd context.
@@ -3863,12 +4214,9 @@ pub struct IommuCli {
 /// default_value code. As such - to encode the absence of the env-var, an empty
 /// OsString is returned.
 fn default_value_from_arch_env(name: &str) -> OsString {
-    let prefix = if cfg!(guest_arch = "x86_64") {
-        "X86_64"
-    } else if cfg!(guest_arch = "aarch64") {
-        "AARCH64"
-    } else {
-        return Default::default();
+    let prefix = cfg_select! {
+        guest_arch = "x86_64" => "X86_64",
+        guest_arch = "aarch64" => "AARCH64",
     };
     let prefixed = format!("{}_{}", prefix, name);
     std::env::var_os(name)
@@ -4002,6 +4350,162 @@ mod tests {
 
     use std::path::Path;
     use test_with_tracing::test;
+
+    #[test]
+    fn vmgs_provision_conditions() {
+        for (option, expected) in [
+            ("", ProvisionCondition::OnEmpty),
+            (",fmt-on-fail", ProvisionCondition::OnFailure),
+            (",fmt", ProvisionCondition::Single),
+        ] {
+            let vmgs: VmgsCli = format!("mem:VMGS_DEFAULT{option}").parse().unwrap();
+            assert!(matches!(
+                (vmgs.provision, expected),
+                (ProvisionCondition::OnEmpty, ProvisionCondition::OnEmpty)
+                    | (ProvisionCondition::OnFailure, ProvisionCondition::OnFailure)
+                    | (ProvisionCondition::Single, ProvisionCondition::Single)
+            ));
+        }
+    }
+
+    /// Controller arguments contain one PCIe port name and no device-specific options.
+    #[test]
+    fn test_parse_usb_controller() {
+        let controller = UsbXhciCli::from_str("rc0rp0").unwrap();
+        assert_eq!(controller.port_name, "rc0rp0");
+        assert!(UsbXhciCli::from_str("").is_err());
+        assert!(UsbXhciCli::from_str("rc0rp0,connector=1").is_err());
+    }
+
+    /// Bare mock kinds select the right variant and leave optional fields unset.
+    #[test]
+    fn test_parse_usb_mock_defaults() {
+        for kind in [
+            "mock-loopback",
+            "mock-hid",
+            "mock-storage",
+            "mock-mutt",
+            "mock-supermutt",
+        ] {
+            let UsbDeviceCli::Device { location, backend } = UsbDeviceCli::from_str(kind).unwrap()
+            else {
+                panic!("expected a device for {kind}");
+            };
+            assert_eq!(location.on, None);
+            assert_eq!(location.connector, None);
+            let identity = match (kind, backend) {
+                ("mock-loopback", UsbBackend::Loopback(config)) => config.identity,
+                ("mock-hid", UsbBackend::Hid(config)) => config.identity,
+                ("mock-storage", UsbBackend::Storage(config)) => {
+                    assert_eq!(config.block_count, None);
+                    config.identity
+                }
+                ("mock-mutt", UsbBackend::Mutt(config)) => config.identity,
+                ("mock-supermutt", UsbBackend::SuperMutt(_)) => continue,
+                _ => panic!("wrong backend variant for {kind}"),
+            };
+            assert_eq!(identity, usb_config_resources::UsbIdentityConfig::default());
+        }
+    }
+
+    /// Mock placement and identity overrides retain their parsed values for each kind.
+    #[test]
+    fn test_parse_usb_mock_overrides() {
+        for kind in ["mock-loopback", "mock-hid", "mock-storage", "mock-mutt"] {
+            let capacity = if kind == "mock-storage" {
+                ",blocks=4096"
+            } else {
+                ""
+            };
+            let selection = format!(
+                "{kind},on=usb0,connector=7,vid=0x1234,pid=65535,serial=SERIAL42{capacity}"
+            );
+            let UsbDeviceCli::Device { location, backend } =
+                UsbDeviceCli::from_str(&selection).unwrap()
+            else {
+                panic!("expected a device for {kind}");
+            };
+            assert_eq!(location.on.as_deref(), Some("usb0"));
+            assert_eq!(location.connector.map(UsbConnectorCli::number), Some(7));
+            let identity = match (kind, backend) {
+                ("mock-loopback", UsbBackend::Loopback(config)) => config.identity,
+                ("mock-hid", UsbBackend::Hid(config)) => config.identity,
+                ("mock-storage", UsbBackend::Storage(config)) => {
+                    assert_eq!(config.block_count, Some(4096));
+                    config.identity
+                }
+                ("mock-mutt", UsbBackend::Mutt(config)) => config.identity,
+                _ => panic!("wrong backend variant for {kind}"),
+            };
+            assert_eq!(identity.vendor_id, Some(0x1234));
+            assert_eq!(identity.product_id, Some(65535));
+            assert_eq!(identity.serial_number.as_deref(), Some("SERIAL42"));
+        }
+    }
+
+    /// Host-device IDs and optional placement remain distinct from discovery requests.
+    #[test]
+    fn test_parse_usb_host_selections() {
+        for (selection, expected_pcie_port, expected_connector) in [
+            (r"winusb,instance_id=USB\A&B C", None, None),
+            (
+                r"winusb,on=usb0,connector=3,instance_id=USB\A&B C",
+                Some("usb0"),
+                Some(3),
+            ),
+        ] {
+            let UsbDeviceCli::Device {
+                location,
+                backend: UsbBackend::WinUsb(config),
+            } = UsbDeviceCli::from_str(selection).unwrap()
+            else {
+                panic!("expected explicit WinUSB selection");
+            };
+            assert_eq!(location.on.as_deref(), expected_pcie_port);
+            assert_eq!(
+                location.connector.map(UsbConnectorCli::number),
+                expected_connector
+            );
+            assert_eq!(config.instance_id, r"USB\A&B C");
+        }
+        for (selection, expected_pcie_port) in
+            [("winusb-all", None), ("winusb-all,on=usb1", Some("usb1"))]
+        {
+            let UsbDeviceCli::WinUsbAll { on } = UsbDeviceCli::from_str(selection).unwrap() else {
+                panic!("expected WinUSB discovery request");
+            };
+            assert_eq!(on.as_deref(), expected_pcie_port);
+        }
+    }
+
+    /// Reject malformed values, repeated fields, and options belonging to another kind.
+    #[test]
+    fn test_parse_usb_invalid_options() {
+        for selection in [
+            "",
+            "unknown",
+            "usb0:hid",
+            "mock-hid,connector=0",
+            "mock-hid,connector=256",
+            "mock-hid,vid=0x10000",
+            "mock-hid,pid=bad",
+            "mock-hid,on=usb0,on=usb1",
+            "mock-hid,blocks=1",
+            "mock-hid,serial=",
+            "mock-storage,blocks=0",
+            "mock-supermutt,vid=1",
+            "winusb",
+            "winusb,instance_id=",
+            "winusb,instance_id=USB\0INSTANCE",
+            "winusb,instance_id=USB,serial=x",
+            "winusb-all,connector=1",
+        ] {
+            assert!(
+                UsbDeviceCli::from_str(selection).is_err(),
+                "accepted {selection:?}"
+            );
+        }
+    }
 
     /// `--version` reports the resolved build identity rather than clap's
     /// default, which would be the parser crate's own name and version.
@@ -4149,6 +4653,43 @@ mod tests {
         assert!(DiskCli::from_str("file:disk.vhd,pcie_port=p0,vtl2").is_err());
         assert!(DiskCli::from_str("file:disk.vhd,pcie_port=p0,uh").is_err());
         assert!(DiskCli::from_str("file:disk.vhd,pcie_port=p0,uh-nvme").is_err());
+    }
+
+    #[test]
+    fn test_parse_virtio_blk_queue_count() {
+        assert_eq!(DiskCli::from_str("mem:1G").unwrap().num_queues, None);
+        for count in [1, 2, 4, 256] {
+            let disk = format!("mem:1G,ro,pcie_port=p0,num_queues={count}");
+            assert_eq!(DiskCli::from_str(&disk).unwrap().num_queues, Some(count));
+        }
+        for count in ["0", "257", "65536", "-1", "", "many"] {
+            let disk = format!("mem:1G,num_queues={count}");
+            assert!(DiskCli::from_str(&disk).is_err(), "{disk}");
+        }
+    }
+
+    #[test]
+    fn test_virtio_blk_per_disk_queue_options() {
+        let opt = Options::try_parse_from([
+            "openvmm",
+            "--virtio-blk-queues",
+            "8",
+            "--virtio-blk",
+            "mem:1G,num_queues=4",
+            "--virtio-blk",
+            "mem:1G,num_queues=1",
+            "--virtio-blk",
+            "mem:1G",
+        ])
+        .unwrap();
+        assert_eq!(opt.virtio_blk_queues, 8);
+        assert_eq!(
+            opt.virtio_blk
+                .iter()
+                .map(|disk| disk.num_queues)
+                .collect::<Vec<_>>(),
+            [Some(4), Some(1), None]
+        );
     }
 
     #[test]
@@ -4442,6 +4983,8 @@ mod tests {
         assert!(SerialConfigCli::from_str("unknown").is_err());
         assert!(SerialConfigCli::from_str("file").is_err());
         assert!(SerialConfigCli::from_str("listen").is_err());
+        assert!(SerialConfigCli::from_str("listen=tcp:").is_err());
+        assert!(SerialConfigCli::from_str("listen=tcp:invalid").is_err());
         assert!(SerialConfigCli::from_str("connect").is_err());
     }
 
@@ -4602,10 +5145,19 @@ mod tests {
         // Test basic endpoint
         let config = NicConfigCli::from_str("none").unwrap();
         assert_eq!(config.vtl, DeviceVtl::Vtl0);
+        assert!(config.mac_address.is_none());
         assert!(config.max_queues.is_none());
+        assert!(!config.enable_rx_gso);
         assert!(!config.underhill);
         assert!(config.pcie_port.is_none());
         assert!(matches!(config.endpoint, EndpointConfigCli::None));
+
+        let config = NicConfigCli::from_str("rx_gso:tap:tap0").unwrap();
+        assert!(config.enable_rx_gso);
+        assert!(matches!(
+            config.endpoint,
+            EndpointConfigCli::Tap { ref name } if name == "tap0"
+        ));
 
         // Test with vtl2
         let config = NicConfigCli::from_str("vtl2:none").unwrap();
@@ -4617,6 +5169,14 @@ mod tests {
         let config = NicConfigCli::from_str("queues=4:none").unwrap();
         assert_eq!(config.max_queues, Some(4));
         assert!(config.pcie_port.is_none());
+        assert!(matches!(config.endpoint, EndpointConfigCli::None));
+
+        // Test with explicit MAC address
+        let config = NicConfigCli::from_str("mac=00-15-5d-12-12-13:none").unwrap();
+        assert_eq!(
+            config.mac_address,
+            Some(MacAddress::new([0x00, 0x15, 0x5d, 0x12, 0x12, 0x13]))
+        );
         assert!(matches!(config.endpoint, EndpointConfigCli::None));
 
         // Test with underhill
@@ -4632,6 +5192,7 @@ mod tests {
 
         // Test error cases
         assert!(NicConfigCli::from_str("queues=invalid:none").is_err());
+        assert!(NicConfigCli::from_str("mac=invalid:none").is_err());
         assert!(NicConfigCli::from_str("uh:vtl2:none").is_err()); // uh incompatible with vtl2
         assert!(NicConfigCli::from_str("pcie_port=rp0:vtl2:none").is_err());
         assert!(NicConfigCli::from_str("uh:pcie_port=rp0:none").is_err());
@@ -6332,6 +6893,33 @@ mod tests {
     }
 
     #[test]
+    fn test_virtio_rtc_cli() {
+        let opt = Options::try_parse_from(["openvmm"]).unwrap();
+        assert!(opt.virtio_rtc.is_none());
+
+        let opt =
+            Options::try_parse_from(["openvmm", "--virtio-rtc", "--processors", "2"]).unwrap();
+        assert_eq!(
+            opt.virtio_rtc,
+            Some(VirtioRtcCli {
+                bus: VirtioBusCli::Auto
+            })
+        );
+
+        let opt = Options::try_parse_from(["openvmm", "--virtio-rtc", "bus=pcie:rp0"]).unwrap();
+        assert_eq!(
+            opt.virtio_rtc,
+            Some(VirtioRtcCli {
+                bus: VirtioBusCli::Pcie("rp0".to_string())
+            })
+        );
+
+        for value in ["mmio", "bus", "bus=", "bus=pcie:", "bus=pcie:rp0,bus=mmio"] {
+            assert!(Options::try_parse_from(["openvmm", "--virtio-rtc", value]).is_err());
+        }
+    }
+
+    #[test]
     fn test_nvme_controller_cli_pcie() {
         let c = NvmeControllerCli::from_str("id=nvme0,pcie_port=p0").unwrap();
         assert_eq!(c.id, "nvme0");
@@ -6626,17 +7214,19 @@ mod tests {
     #[cfg(guest_arch = "aarch64")]
     #[test]
     fn test_smmu_cli_from_str() {
-        // Minimal: only rc=, oas defaults to auto, accel off.
+        // Minimal: only rc=, sizing policies default to auto, accel off.
         let s = SmmuCli::from_str("rc=pcie0").unwrap();
         assert_eq!(s.rc_name, "pcie0");
         assert!(!s.accel);
         assert!(matches!(s.oas, SmmuOasCli::Auto));
+        assert!(matches!(s.ssidsize, SmmuSsidSizeCli::Auto));
 
         // accel flag.
         let s = SmmuCli::from_str("rc=pcie0,accel").unwrap();
         assert_eq!(s.rc_name, "pcie0");
         assert!(s.accel);
         assert!(matches!(s.oas, SmmuOasCli::Auto));
+        assert!(matches!(s.ssidsize, SmmuSsidSizeCli::Auto));
 
         // Explicit oas=auto.
         let s = SmmuCli::from_str("rc=pcie0,oas=auto").unwrap();
@@ -6647,10 +7237,11 @@ mod tests {
         assert!(matches!(s.oas, SmmuOasCli::Fixed(52)));
 
         // All keys/flags together, order independent.
-        let s = SmmuCli::from_str("oas=48,accel,rc=pcie1").unwrap();
+        let s = SmmuCli::from_str("ssidsize=12,oas=48,accel,rc=pcie1").unwrap();
         assert_eq!(s.rc_name, "pcie1");
         assert!(s.accel);
         assert!(matches!(s.oas, SmmuOasCli::Fixed(48)));
+        assert!(matches!(s.ssidsize, SmmuSsidSizeCli::Fixed(12)));
 
         // Missing required rc=.
         assert!(SmmuCli::from_str("accel").is_err());
@@ -6670,5 +7261,29 @@ mod tests {
 
         // Unknown flag.
         assert!(SmmuCli::from_str("rc=pcie0,turbo").is_err());
+    }
+
+    #[cfg(guest_arch = "aarch64")]
+    #[test]
+    fn test_smmu_cli_ssidsize() {
+        for accel in ["", ",accel"] {
+            let s = SmmuCli::from_str(&format!("rc=pcie0,ssidsize=auto{accel}")).unwrap();
+            assert!(matches!(s.ssidsize, SmmuSsidSizeCli::Auto));
+
+            // Device configuration validates supported widths, not the parser.
+            for bits in [0, 14, 20, 21, 255] {
+                let s = SmmuCli::from_str(&format!("rc=pcie0,ssidsize={bits}{accel}")).unwrap();
+                assert!(matches!(s.ssidsize, SmmuSsidSizeCli::Fixed(n) if n == bits));
+            }
+        }
+
+        for value in ["256", "-1", "1.5", "", "big", "AUTO"] {
+            assert!(
+                SmmuCli::from_str(&format!("rc=pcie0,ssidsize={value}")).is_err(),
+                "accepted invalid ssidsize={value}"
+            );
+        }
+        assert!(SmmuCli::from_str("ssidsize=12").is_err());
+        assert!(SmmuCli::from_str("rc=pcie0,ssidsize=auto,ssidsize=12").is_err());
     }
 }

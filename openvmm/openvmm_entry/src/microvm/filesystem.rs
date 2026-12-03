@@ -929,31 +929,31 @@ pub(crate) fn microvm_filesystem_from_snapshot(
     openvmm_helpers::snapshot::microvm::snapshot_microvm_filesystem_config(saved)
 }
 
-pub(crate) fn microvm_filesystem_slot_from_snapshot(
+/// Validates that a snapshot reserves the microVM's virtio-fs slot.
+pub(crate) fn validate_microvm_filesystem_slot(
     contract: &openvmm_helpers::snapshot::microvm::SnapshotMachineContract,
-) -> anyhow::Result<bool> {
-    let has_device = contract
-        .devices
-        .iter()
-        .any(|device| device.stable_id == MICROVM_FILESYSTEM_STABLE_ID);
-    match contract.microvm_filesystem_slot_version {
-        0 => Ok(has_device),
-        openvmm_helpers::snapshot::microvm::MICROVM_FILESYSTEM_SLOT_VERSION => {
-            anyhow::ensure!(
-                has_device,
-                "snapshot advertises a restore-attachable microVM filesystem slot but omits its fixed device"
-            );
-            Ok(true)
-        }
-        version => anyhow::bail!(
-            "snapshot microVM filesystem slot capability version {version} is unsupported"
-        ),
-    }
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        contract.microvm_filesystem_slot_version
+            == openvmm_helpers::snapshot::microvm::MICROVM_FILESYSTEM_SLOT_VERSION,
+        "snapshot microVM filesystem slot capability version {} is unsupported",
+        contract.microvm_filesystem_slot_version
+    );
+    anyhow::ensure!(
+        contract
+            .devices
+            .iter()
+            .any(|device| device.stable_id == MICROVM_FILESYSTEM_STABLE_ID),
+        "snapshot advertises a restore-attachable microVM filesystem slot but omits its fixed device"
+    );
+    Ok(())
 }
 
 /// Returns the effective filesystem that `request` attaches. A restore must
 /// supply exactly the snapshot's filesystem, unless the snapshot's slot is
-/// dormant, in which case one `--mount` may bind a new filesystem to it.
+/// dormant, in which case the restore may bind a new filesystem to it, which
+/// it validates as a cold boot does: one `--mount`, or, at the restore of a
+/// platform snapshot, which `prepare_restore` checks, an aggregate.
 pub(super) fn effective_microvm_filesystem(
     request: Option<MicrovmFilesystemRequest<'_>>,
     policy: MicrovmFilesystemPolicyPaths<'_>,
@@ -966,32 +966,22 @@ pub(super) fn effective_microvm_filesystem(
             .transpose();
     };
 
-    let has_device = microvm_filesystem_slot_from_snapshot(restore)?;
+    validate_microvm_filesystem_slot(restore)?;
     let saved_attachment = restore
         .attachments
         .iter()
         .find(|attachment| attachment.stable_id == MICROVM_FILESYSTEM_STABLE_ID);
     anyhow::ensure!(
-        saved_attachment.is_some() == restore.microvm_filesystem.is_some()
-            && (restore.microvm_filesystem_slot_version
-                == openvmm_helpers::snapshot::microvm::MICROVM_FILESYSTEM_SLOT_VERSION
-                || has_device == restore.microvm_filesystem.is_some()),
+        saved_attachment.is_some() == restore.microvm_filesystem.is_some(),
         "snapshot microVM filesystem slot, policy, and attachment inventories disagree"
     );
     let Some(saved) = &restore.microvm_filesystem else {
         let Some(request) = request else {
             return Ok(None);
         };
-        anyhow::ensure!(
-            restore.microvm_filesystem_slot_version
-                == openvmm_helpers::snapshot::microvm::MICROVM_FILESYSTEM_SLOT_VERSION,
-            "snapshot does not support restore-time microVM filesystem attachment"
-        );
-        // Only the dormant slot exists in the snapshot's machine.
-        anyhow::ensure!(
-            matches!(request, MicrovmFilesystemRequest::Single(_)),
-            "a dormant-slot snapshot can attach only a --mount on restore"
-        );
+        // The snapshot's machine has only the dormant slot, whose device and
+        // command line stay as captured whatever the restore binds to it, so
+        // the restore builds the filesystem as a cold boot does.
         return microvm_filesystem_from_request(request, policy, owner).map(Some);
     };
     let request =
@@ -1044,7 +1034,7 @@ pub(super) fn effective_microvm_filesystem(
     } else {
         anyhow::ensure!(
             !saved.canonical_host_path.is_empty(),
-            "snapshot filesystem canonical host path is missing; this snapshot predates path-bound filesystem restore"
+            "snapshot filesystem canonical host path is missing"
         );
         anyhow::ensure!(
             effective.root_path == saved.canonical_host_path,
@@ -1073,6 +1063,7 @@ mod tests {
 
     const VMM: openvmm_defs::microvm::MicrovmFilesystemOwner =
         openvmm_defs::microvm::MicrovmFilesystemOwner::Vmm;
+    #[cfg(guest_arch = "x86_64")]
     const DENIED: openvmm_defs::microvm::MicrovmFilesystemPathKind =
         openvmm_defs::microvm::MicrovmFilesystemPathKind::Denied;
 
@@ -1149,7 +1140,6 @@ mod tests {
         openvmm_defs::microvm::append_microvm_virtio_discovery(
             &mut command_line,
             None,
-            true,
             &filesystem
                 .iter()
                 .map(|filesystem| filesystem.config.clone())
@@ -1178,7 +1168,6 @@ mod tests {
             openvmm_helpers::snapshot::microvm::MICROVM_BOOT_LAYOUT_VERSION,
             command_line,
             None,
-            true,
             filesystem.map(|filesystem| {
                 openvmm_helpers::snapshot::microvm::MicrovmFilesystemSource {
                     config: &filesystem.config,
@@ -1217,6 +1206,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn filesystem_denied_paths_are_canonical_and_root_scoped() {
         let root = tempfile::tempdir().unwrap();
@@ -1365,9 +1355,10 @@ mod tests {
     }
 
     #[test]
-    fn filesystem_restore_rejects_mount_for_legacy_snapshot_without_slot() {
+    fn filesystem_restore_rejects_an_unsupported_slot_version() {
         let root = tempfile::tempdir().unwrap();
-        let contract = network_contract();
+        let mut contract = dormant_filesystem_contract();
+        contract.microvm_filesystem_slot_version += 1;
         let options = restore_mount_options(root.path(), "ro");
         let error = match single_filesystem(
             options.microvm.microvm_mount.as_ref(),
@@ -1376,12 +1367,13 @@ mod tests {
             Some(&contract),
         ) {
             Err(error) => error,
-            Ok(_) => panic!("legacy snapshot unexpectedly accepted a restore-time mount"),
+            Ok(_) => panic!("an unsupported slot version accepted a restore-time mount"),
         };
         assert!(
             error
                 .to_string()
-                .contains("does not support restore-time microVM filesystem attachment")
+                .contains("slot capability version 2 is unsupported"),
+            "{error:#}"
         );
     }
 
@@ -1401,6 +1393,7 @@ mod tests {
         }
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn mount_owner_defaults_to_the_vmm_and_requires_a_mount() {
         let root = tempfile::tempdir().unwrap();
@@ -1507,8 +1500,7 @@ mod tests {
         };
         assert!(error.to_string().contains("--mount-owner vmm"));
 
-        // Snapshots record VMM ownership as an empty mode, like those that
-        // predate the field.
+        // Snapshots record VMM ownership as an empty mode.
         let contract = filesystem_contract(root.path());
         assert_eq!(contract.microvm_filesystem.as_ref().unwrap().owner_mode, "");
         assert!(single_filesystem(requested, &[], caller, Some(&contract)).is_err());
@@ -1701,6 +1693,7 @@ mod tests {
         }
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn aggregate_children_share_the_fixed_slot() {
         use openvmm_defs::microvm::MicrovmFilesystemAccess;
@@ -1758,6 +1751,7 @@ mod tests {
         assert_ne!(changed.attachment, filesystem.attachment);
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn aggregate_requires_unique_valid_children() {
         let first = tempfile::tempdir().unwrap();
@@ -1843,6 +1837,7 @@ mod tests {
         }
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn aggregate_children_may_expose_files() {
         use openvmm_defs::microvm::MicrovmFilesystemAccess::ReadOnly;
@@ -2000,30 +1995,218 @@ mod tests {
     }
 
     #[test]
-    fn restore_attaches_an_aggregate_only_where_the_snapshot_did() {
+    fn restore_attaches_an_aggregate_only_to_a_dormant_slot() {
         let workspace = tempfile::tempdir().unwrap();
         let toolcache = tempfile::tempdir().unwrap();
         let children = workspace_and_toolcache(workspace.path(), toolcache.path(), "ro");
-        let restore = ["--restore-snapshot", "snapshot"];
+        let options = aggregate_options(&children, &["--restore-snapshot", "snapshot"]);
 
-        // A dormant slot binds only a single directory on restore.
-        let error = options_filesystem(
-            &aggregate_options(&children, &restore),
-            Some(&dormant_filesystem_contract()),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("only a --mount"), "{error:#}");
+        // A dormant slot binds the aggregate.
+        let filesystem =
+            options_filesystem(&options, Some(&dormant_filesystem_contract())).unwrap();
+        assert!(filesystem.config.is_aggregate());
+
+        // Every snapshot has the dormant slot, a snapshot with a NIC too.
+        let filesystem = options_filesystem(&options, Some(&network_contract())).unwrap();
+        assert!(filesystem.config.is_aggregate());
 
         // A snapshot of a single directory requires that directory.
-        let error = options_filesystem(
-            &aggregate_options(&children, &restore),
-            Some(&filesystem_contract(workspace.path())),
-        )
-        .unwrap_err();
+        let error =
+            options_filesystem(&options, Some(&filesystem_contract(workspace.path()))).unwrap_err();
         assert!(
             error.to_string().contains("requires the --mount"),
             "{error:#}"
         );
+    }
+
+    /// Resolves the aggregate that `children` and the access-policy options
+    /// `policy` request with `owner`, at a cold boot and at a restore that
+    /// binds it to a dormant slot.
+    fn cold_and_dormant_aggregates(
+        children: &[String],
+        policy: &[&str],
+        owner: openvmm_defs::microvm::MicrovmFilesystemOwner,
+    ) -> [anyhow::Result<EffectiveMicrovmFilesystem>; 2] {
+        let mut restore = policy.to_vec();
+        restore.extend(["--restore-snapshot", "snapshot"]);
+        let dormant = dormant_filesystem_contract();
+        [
+            (aggregate_options(children, policy), None),
+            (aggregate_options(children, &restore), Some(&dormant)),
+        ]
+        .map(|(options, contract)| {
+            effective_microvm_filesystem(
+                MicrovmFilesystemRequest::from_options(&options),
+                MicrovmFilesystemPolicyPaths {
+                    denied: &options.microvm.microvm_mount_deny,
+                    allowed: &options.microvm.microvm_mount_allow,
+                    writable: &options.microvm.microvm_mount_write,
+                },
+                owner,
+                contract,
+            )
+            .and_then(|filesystem| filesystem.context("the options request no filesystem"))
+        })
+    }
+
+    #[test]
+    fn dormant_slot_restore_attaches_an_aggregate_as_a_cold_boot_does() {
+        use openvmm_defs::microvm::MicrovmFilesystemAccess::ReadOnly;
+        use openvmm_defs::microvm::MicrovmFilesystemAccess::ReadWrite;
+        use openvmm_defs::microvm::MicrovmFilesystemChildKind::Directory;
+        use openvmm_defs::microvm::MicrovmFilesystemChildKind::File;
+
+        let workspace = policy_share();
+        let toolcache = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let settings = files.path().join("settings.json");
+        let output = files.path().join("output.txt");
+        fs_err::write(&settings, b"{}").unwrap();
+        fs_err::write(&output, b"").unwrap();
+        let children = [
+            format!("work,{},rw", workspace.path().display()),
+            format!("tools,{},ro", toolcache.path().display()),
+            format!("settings,{},ro,file", settings.display()),
+            format!("output,{},rw,file", output.display()),
+        ];
+        let path = |relative: &str| workspace.path().join(relative).display().to_string();
+        let (logs, payloads, out, log) = (
+            path("logs"),
+            path("logs/payloads"),
+            path("out"),
+            path("build.log"),
+        );
+        let policy = [
+            "--mount-deny",
+            &logs,
+            "--mount-allow",
+            &payloads,
+            "--mount-write",
+            &out,
+            "--mount-write",
+            &log,
+        ];
+        let [cold, restored] = cold_and_dormant_aggregates(&children, &policy, VMM);
+        let (cold, restored) = (cold.unwrap(), restored.unwrap());
+        assert_eq!(
+            restored
+                .config
+                .children
+                .iter()
+                .map(|child| (child.name.as_str(), child.kind, child.access))
+                .collect::<Vec<_>>(),
+            [
+                ("work", Directory, ReadWrite),
+                ("tools", Directory, ReadOnly),
+                ("settings", File, ReadOnly),
+                ("output", File, ReadWrite),
+            ]
+        );
+        let work = &restored.config.children[0];
+        assert_eq!(work.denied_paths, ["logs"]);
+        assert_eq!(work.allowed_paths, ["logs/payloads"]);
+        assert_eq!(work.writable_paths, ["build.log", "out"]);
+        // The restore resolves the roots, identities, and policy of the cold
+        // boot.
+        assert_eq!(restored.config, cold.config);
+        assert_eq!(restored.attachment, cold.attachment);
+        assert_eq!(restored.children, cold.children);
+    }
+
+    #[test]
+    fn dormant_slot_restore_refuses_the_aggregates_that_a_cold_boot_refuses() {
+        let parent = tempfile::tempdir().unwrap();
+        let work = parent.path().join("work");
+        let nested = work.join("nested");
+        fs_err::create_dir_all(&nested).unwrap();
+        let settings = parent.path().join("settings.json");
+        fs_err::write(&settings, b"{}").unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let directory = |name: &str, path: &Path| format!("{name},{},rw", path.display());
+        let file = |name: &str, path: &Path| format!("{name},{},ro,file", path.display());
+        let settings_path = settings.display().to_string();
+        let outside_path = outside.path().display().to_string();
+        for (children, policy, expected) in [
+            // Host paths that overlap.
+            (
+                vec![directory("work", &work), directory("nested", &nested)],
+                vec![],
+                "must not overlap",
+            ),
+            (
+                vec![
+                    directory("parent", parent.path()),
+                    file("settings", &settings),
+                ],
+                vec![],
+                "must not overlap",
+            ),
+            // Host objects of another kind than the child's.
+            (
+                vec![format!("work,{},rw,file", work.display())],
+                vec![],
+                "not a regular file",
+            ),
+            (
+                vec![format!("settings,{},ro", settings.display())],
+                vec![],
+                "not a plain directory",
+            ),
+            // A repeated name.
+            (
+                vec![directory("same", &work), directory("same", other.path())],
+                vec![],
+                "not unique",
+            ),
+            // Policy paths that no child takes.
+            (
+                vec![file("settings", &settings)],
+                vec!["--mount-deny", settings_path.as_str()],
+                "exposes the file",
+            ),
+            (
+                vec![directory("work", &work)],
+                vec!["--mount-deny", outside_path.as_str()],
+                "outside the filesystem export roots",
+            ),
+            (
+                vec![directory("work", &work)],
+                vec!["--mount-deny", "nested"],
+                "absolute host path",
+            ),
+        ] {
+            let [cold, restored] = cold_and_dormant_aggregates(&children, &policy, VMM);
+            let (cold, restored) = (cold.unwrap_err(), restored.unwrap_err());
+            assert!(format!("{cold:#}").contains(expected), "{cold:#}");
+            assert_eq!(format!("{restored:#}"), format!("{cold:#}"));
+        }
+    }
+
+    #[test]
+    fn dormant_slot_restore_applies_the_owner_of_a_cold_boot() {
+        let work = tempfile::tempdir().unwrap();
+        let children = [format!("work,{},rw", work.path().display())];
+        let [cold, restored] = cold_and_dormant_aggregates(
+            &children,
+            &[],
+            openvmm_defs::microvm::MicrovmFilesystemOwner::Caller,
+        );
+        // Caller ownership needs a Linux host and roots that root does not
+        // own, so a cold boot may refuse it here; the restore must then refuse
+        // it too.
+        match (cold, restored) {
+            (Ok(cold), Ok(restored)) => {
+                assert!(restored.config.owner.is_caller());
+                assert_eq!(restored.config, cold.config);
+            }
+            (Err(cold), Err(restored)) => {
+                assert_eq!(format!("{restored:#}"), format!("{cold:#}"));
+            }
+            (cold, restored) => {
+                panic!("the cold boot and the restore disagree: {cold:?} and {restored:?}")
+            }
+        }
     }
 
     #[test]
@@ -2097,6 +2280,7 @@ mod tests {
         mount_options(&[format!("/workspace,{},{mode}", root.display())], policy)
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn mount_allow_and_mount_write_build_the_access_policy() {
         let root = policy_share();
@@ -2203,6 +2387,7 @@ mod tests {
         assert!(error.contains("invalid denied path"), "{error}");
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn host_paths_may_contain_commas() {
         use openvmm_defs::microvm::MicrovmFilesystemAccess;

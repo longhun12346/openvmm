@@ -122,6 +122,7 @@ fn select_instantiated_vps<T>(
 #[derive(Default)]
 pub(super) struct SnapshotRestore {
     /// The time ABI inputs of a restore, validated by the controller.
+    #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
     pub(super) time_abi: Option<openvmm_defs::time_abi::RestoreTimeInput>,
     /// VP prefix instantiated for an explicit MSHV restore-time activation
     /// target.
@@ -134,7 +135,8 @@ pub(super) struct SnapshotRestore {
     ready_sink: Option<File>,
     /// Timeout for the post-restore input gate, when required.
     pub(super) gate_timeout: Option<Duration>,
-    /// Deadline for the guest to acknowledge the post-restore input gate.
+    /// Deadline for the guest to acknowledge the post-restore input gate,
+    /// which an acknowledgement in time clears.
     pub(super) gate_deadline: Option<Instant>,
     /// Profile span covering the post-restore input gate.
     pub(super) gate_profile: Option<ProfileSpan>,
@@ -216,9 +218,22 @@ impl SnapshotRestore {
         }
     }
 
-    /// Ends the `restore/guest_repair` profile phase when the guest
-    /// acknowledges a gated restore.
-    pub(super) fn restore_acknowledged(&mut self) {
+    /// Handles the guest's acknowledgement of a gated restore, and returns
+    /// whether it came in time, before the gate's deadline, which bounds only
+    /// the acknowledgement. An acknowledgement in time stops the deadline and
+    /// ends the `restore/guest_repair` profile phase. Host input stays gated:
+    /// the snapshot boundary at which the guest acknowledged, which has no
+    /// deadline of its own, holds the VM until the snapshot controller
+    /// releases the boundary or rolls it back. A late acknowledgement changes
+    /// nothing.
+    pub(super) fn restore_acknowledged(&mut self) -> bool {
+        if self
+            .gate_deadline
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            return false;
+        }
+        self.gate_deadline = None;
         // The guest selects the packet before it acknowledges the restore, so
         // handle a selection that the run loop has not handled yet first.
         if let Some(result) = self
@@ -234,6 +249,7 @@ impl SnapshotRestore {
         if let Some(repair) = self.repair_profile.take() {
             repair.complete("restore", "guest_repair", Default::default());
         }
+        true
     }
 }
 
@@ -271,7 +287,8 @@ impl LoadedVm {
     /// Prepares to restore `saved_state` into the loaded VM: checks that a
     /// time ABI restore has partition state, and starts the profile span of
     /// the restore. A time ABI restore drops the VPs' saved TSC values, which
-    /// its synchronized TSC set supersedes.
+    /// its synchronized TSC set supersedes, and holds their LAPIC timers until
+    /// it advances them.
     pub(super) async fn begin_snapshot_restore(
         &mut self,
         #[cfg_attr(not(guest_arch = "x86_64"), expect(unused_variables))] saved_state: &SavedState,
@@ -282,7 +299,7 @@ impl LoadedVm {
             let time_abi_restore = self.snapshot_restore.time_abi.is_some();
             validate_snapshot_restore_partition_presence(saved_state, time_abi_restore)?;
             if time_abi_restore {
-                self.inner.partition_unit.omit_saved_tsc().await;
+                self.inner.partition_unit.prepare_time_abi_restore().await;
             }
         }
         Ok(ProfileSpan::start())
@@ -312,16 +329,15 @@ impl LoadedVm {
     /// post-restore input gate, the restore readiness event, and the release
     /// of the restored VPs around the start.
     pub(super) async fn start_state_units(&mut self) -> anyhow::Result<()> {
-        if let Some(timeout) = self.snapshot_restore.gate_timeout {
+        if self.snapshot_restore.gate_timeout.is_some() {
             self.state_units
-                .quiesce_input_for_save(timeout)
+                .quiesce_input_for_save()
                 .await
                 .context("failed to establish post-restore input gate")?;
             self.snapshot_restore.input_gated = true;
         }
         let device_start = ProfileSpan::start();
-        self.state_units
-            .start()
+        self.start_units()
             .await
             .context("VM state units failed to start")?;
         if self.snapshot_restore.restored_from_snapshot && openvmm_defs::profile::enabled() {
@@ -348,7 +364,14 @@ impl LoadedVm {
                 }
             });
             if let Err(error) = signal_result {
-                self.state_units.stop().await;
+                // A unit that does not stop stays running while the VM is
+                // paused, and the worker then tears the VM down.
+                if let Err(stop_error) = self.state_units.stop().await {
+                    tracing::error!(
+                        error = stop_error.as_ref() as &dyn std::error::Error,
+                        "failed to stop the state units after the restore readiness event failed"
+                    );
+                }
                 return Err(error).context("failed to publish restore readiness event");
             }
         }
@@ -367,9 +390,11 @@ impl LoadedVm {
     /// input gate in time.
     pub(super) async fn handle_restore_gate_timeout(&mut self) {
         tracing::error!("post-restore input gate acknowledgement timed out");
-        if self.running {
-            self.state_units.stop().await;
-            self.running = false;
+        if let Err(error) = self.pause().await {
+            tracing::error!(
+                error = error.as_ref() as &dyn std::error::Error,
+                "failed to stop the VM after the post-restore input gate timed out"
+            );
         }
     }
 }
@@ -527,6 +552,44 @@ mod tests {
             assert!(matches!(
                 restore.next_event(&driver).await,
                 RestoreEvent::GateExpired
+            ));
+        });
+    }
+
+    #[test]
+    fn acknowledgement_stops_the_gate_deadline() {
+        pal_async::DefaultPool::run_with(async |driver| {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut restore = SnapshotRestore {
+                gate_deadline: Some(deadline),
+                gate_profile: Some(ProfileSpan::start()),
+                input_gated: true,
+                ..Default::default()
+            };
+            assert!(restore.restore_acknowledged());
+            // The snapshot controller holds the acknowledgement past the
+            // deadline, which bounds only the acknowledgement.
+            PolledTimer::new(&driver).sleep_until(deadline).await;
+            assert!(restore.next_event(&driver).now_or_never().is_none());
+            // Host input stays gated until the controller releases the
+            // acknowledgement's boundary.
+            assert!(restore.input_gated);
+        });
+    }
+
+    #[test]
+    fn late_acknowledgement_keeps_the_expired_gate_deadline() {
+        pal_async::DefaultPool::run_with(async |driver| {
+            let mut restore = SnapshotRestore {
+                gate_deadline: Some(Instant::now()),
+                gate_profile: Some(ProfileSpan::start()),
+                input_gated: true,
+                ..Default::default()
+            };
+            assert!(!restore.restore_acknowledged());
+            assert!(matches!(
+                restore.next_event(&driver).now_or_never(),
+                Some(RestoreEvent::GateExpired)
             ));
         });
     }

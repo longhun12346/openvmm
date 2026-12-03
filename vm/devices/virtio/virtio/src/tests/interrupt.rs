@@ -322,7 +322,7 @@ async fn mmio_ack_before_completion_inner(driver: DefaultDriver, register_doorbe
 
 #[async_test]
 async fn mmio_shared_status_save_restore_and_reset(driver: DefaultDriver) {
-    use vmcore::save_restore::SaveRestore;
+    use vmcore::save_restore::AsyncSaveRestore;
 
     const STATUS_GPA: u64 = 0xfeed_0000;
 
@@ -377,7 +377,7 @@ async fn mmio_shared_status_save_restore_and_reset(driver: DefaultDriver) {
     );
     assert!(!source_target.is_high(0));
     source.stop().await;
-    let saved = source.save().unwrap();
+    let saved = source.save().await.unwrap();
     assert_eq!(
         saved.interrupt_status,
         VIRTIO_MMIO_INTERRUPT_STATUS_CONFIG_CHANGE
@@ -399,7 +399,7 @@ async fn mmio_shared_status_save_restore_and_reset(driver: DefaultDriver) {
         },
     )
     .unwrap();
-    destination.restore(saved).unwrap();
+    destination.restore(saved).await.unwrap();
     assert_eq!(
         test_mem.memory_map_get_u32(STATUS_GPA),
         VIRTIO_MMIO_INTERRUPT_STATUS_CONFIG_CHANGE

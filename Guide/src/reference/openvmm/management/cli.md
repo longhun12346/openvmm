@@ -39,7 +39,11 @@ describes the source definitions.
 
   The kernel must be an uncompressed ELF64 image. The profile owns the base command line
   (`earlycon=xe9 console=hvc0 reboot=t panic=-1`) and switches the primary
-  console to `hvc1` when `--virtio-console` is present. It appends
+  console to `hvc1` when `--virtio-console` is present. The portb console,
+  `hvc0`, takes no host input, so an interactive guest console needs
+  `--virtio-console console`; without a boot console on the terminal, portb
+  writes to stdout, and OpenVMM discards keystrokes until Ctrl-Q opens the
+  REPL. It appends
   `nr_cpus=<capacity>` from the validated processor topology. It reserves a 1-GiB
   MMIO gap from 3 to 4 GiB and exposes only PIC/IOAPIC, PIT, a CMOS RTC
   anchored to UTC,
@@ -52,26 +56,37 @@ describes the source definitions.
   rejects a longer command line, or one with an embedded NUL, rather than let
   the guest truncate it.
 
-  One virtio-fs slot is exposed at MMIO `0xd0001000`, IRQ 6 and remains
+  One virtio-fs slot is exposed at MMIO `0xd0001000`, IRQ 17 and remains
   dormant when neither `--mount` nor `--mount-aggregate` is given; either one
   binds HostFs to it;
   one optional `--virtio-console <BACKEND>` is exposed at MMIO `0xd0002000`,
-  IRQ 7 as the boot/log console (`hvc1`); and `--microvm-sandbox-block`
-  exposes fixed distro, runtime, custom, and scratch slots starting at MMIO
-  `0xd0003000`. The profile also reserves MMIO `0xd0007000`, IRQ 3 for the
-  dedicated control console (`hvc2`), selected by the host-owned
-  `nvx_control_tty=hvc2` token. The reserved slot and resource identity do not
-  expose a live control endpoint. Both consoles
+  IRQ 18 as the boot/log console (`hvc1`); and `--microvm-sandbox-block`
+  exposes the fixed `distro` slot at MMIO `0xd0003000`, IRQ 19 and the fixed
+  `scratch` slot at MMIO `0xd0006000`, IRQ 22. The windows between them and
+  IRQs 20 and 21 stay unassigned. The profile also reserves MMIO `0xd0007000`,
+  IRQ 23 for the dedicated control console (`hvc2`), selected by the host-owned
+  `nvx_control_tty=hvc2` token. Each virtio-mmio window, `0xd0000000 + n *
+  0x1000`, interrupts on its own IOAPIC input, `16 + n`, with active-high edges
+  on every backend; the PIC sees none of these inputs, and the ISA IRQs carry
+  only the PIT (IRQ 0) and the RTC (IRQ 8). The reserved slot and resource
+  identity do not expose a live control endpoint. Both consoles
   remain virtio-console devices from the guest's perspective. Ordinary
-  `--virtio-blk` is rejected. All use split rings. Firmware, ACPI, SMBIOS, PCI,
-  VMBus, UARTs, graphics, isolation, nested virtualization, and other devices
-  are rejected. Linux discovers contiguous APIC IDs and the IOAPIC from Intel
-  MP 1.4 tables at `0x0` and `0x400`; `boot_params` is at `0x2000`, the command
-  line starts at `0x20000`, and no ACPI or SMBIOS data is exposed. Host-driven
-  save/restore, pulse-save/restore, and worker restart remain unavailable.
+  `--virtio-blk` is rejected. All use split rings, and each offers an exact
+  feature mask of virtio 1.0 features: the NIC its MAC address; the block
+  roles a segment limit, block size, flush, and topology, and `distro`
+  read-only; and every device but the NIC indirect descriptors and event-index
+  notification suppression. No device offers `VIRTIO_F_ACCESS_PLATFORM`, since
+  the microVM has no IOMMU, and no console offers its size. Firmware, ACPI,
+  SMBIOS, PCI, VMBus, UARTs, graphics, isolation, nested virtualization, and
+  other devices are rejected. Linux discovers contiguous APIC IDs, the IOAPIC,
+  and the routing of its 24 inputs from Intel MP 1.4 tables at `0x0` and
+  `0x400`; `boot_params` is at
+  `0x2000`, the command line starts at `0x20000`, and no ACPI or SMBIOS data is
+  exposed. Host-driven save/restore, pulse-save/restore, and worker restart
+  remain unavailable.
 
   `microvm` may also expose a dedicated control virtio-console at MMIO
-  `0xd0007000`, IRQ 3. It requires the boot virtio-console, preserves
+  `0xd0007000`, IRQ 23. It requires the boot virtio-console, preserves
   `console=hvc1`, and publishes `nvx_control_tty=hvc2`. The profile fixes
   boot-before-control discovery order and rejects user overrides that could
   change it.
@@ -90,13 +105,10 @@ describes the source definitions.
   `--restore-snapshot`. Any other `nvx_overlay_upper` token, including a bare
   or repeated one, is rejected.
 
-  ```admonish warning title="microVM migration"
-  The canonical `microvm` spelling now selects the contract formerly exposed
-  as `microvm-v2`; the `microvm-v2` selector and the former ABI-v1 behavior are
-  removed. Snapshot ABI and boot layout remain numeric value 2.
-  ```
+  Snapshots record microVM ABI value 1 and boot layout value 1, and restore
+  refuses a snapshot of any other value.
 * `--net <IPv4/PREFIX>`: With `--machine microvm`, attach one virtio-net NIC
-  at MMIO `0xd0000000`. KVM and MSHV use IRQ 10; WHP uses IRQ 5. Prefixes
+  at MMIO `0xd0000000`, IRQ 16, on every backend. Prefixes
   `/1` through `/30` are accepted. The first usable subnet address becomes
   the gateway; network, broadcast, and gateway addresses cannot be assigned
   to the guest. Guest and gateway MAC addresses are derived as
@@ -166,8 +178,9 @@ describes the source definitions.
   each announced port, relaying only peers whose addresses are not globally
   reachable. Globally reachable peers are refused, and so is the host itself
   unless `--host-loopback allow` admits it. Replies to admitted peers pass
-  regardless of the egress policy. Snapshot capture and restore reject ingress
-  `allow`, because its listeners are live host attachments.
+  regardless of the egress policy. Snapshot capture rejects ingress `allow`,
+  because its listeners are live host attachments, and so does a restore,
+  unless it installs a new policy with `--restore-network-policy`.
 
   Egress `allow` may accompany `--block-host`; egress `deny` may accompany
   `--allow-host` or `--allow-endpoint`. Contradictory default and rule
@@ -213,12 +226,21 @@ describes the source definitions.
   loopback at each announced port, never displacing a host listener that
   already holds the port. Replies to the host pass regardless of the egress
   policy. With `--network-ingress allow`, the listeners published to the
-  host's private networks admit the host instead. Snapshot capture and restore
-  reject explicit `allow`, because its listeners are live host attachments.
+  host's private networks admit the host instead. Explicit `allow` requires an
+  IPv4 network of `/29` or larger: Consomme presents host peers to the guest
+  at addresses of the guest's subnet, which a `/30`, holding only the gateway
+  and the guest, cannot spare. OpenVMM rejects explicit `allow` on a `/30`
+  before it opens host resources, and at a restore with
+  `--restore-network-policy` of a NIC captured on one, before any vCPU runs.
+  Snapshot capture rejects explicit `allow`, because its listeners are live
+  host attachments, and so does a restore, unless it installs a new policy
+  with `--restore-network-policy`.
   Omitting the option preserves the existing guest-gateway-to-host-loopback
   mapping, from the IPv4 gateway to host IPv4 loopback and from the IPv6
-  gateway to host IPv6 loopback, without publishing guest ports. `deny` blocks
-  general gateway and host-local destinations and rejects every
+  gateway to host IPv6 loopback, without publishing guest ports. The guest
+  then reaches every host-loopback listener that its egress policy permits,
+  which is why microVM consoles take no TCP endpoint; see `--virtio-console`.
+  `deny` blocks general gateway and host-local destinations and rejects every
   `--host-loopback-forward`.
 
   `--network-proxy <IPv4:TCP-PORT>` preserves one exact proxy endpoint when
@@ -230,22 +252,27 @@ describes the source definitions.
   `--host-loopback-forward <tcp|udp:HOST-PORT:GUEST-PORT>` binds one localhost
   port and forwards it into the guest, possibly to another guest port. It
   requires explicit `--host-loopback allow`; duplicate bindings and more than
-  64 forwards are rejected before resources are opened. Live forwards are
-  process-local attachments and are rejected for snapshot capture or restore.
+  64 forwards are rejected before resources are opened. A port that OpenVMM
+  cannot bind, such as one that another socket holds, fails the VM's launch
+  with the stable code `E_PORT_FORWARD_BIND`, which leads OpenVMM's fatal
+  error. Live forwards are process-local attachments: snapshot capture rejects
+  them, and so does a restore, unless it installs a new policy with
+  `--restore-network-policy`.
 
   Networked snapshots record the `portable` profile, drain accepted TX and
   endpoint-ready RX at the capture boundary, rewind unused guest RX
   descriptors, and recreate a fresh Consomme endpoint generation on restore.
-  Restore of a networked snapshot requires `--network-profile portable` and
-  the same active egress policy rules. The policy digest binds the saved static
-  identity, including the IPv6 identity, and its derived ARP next hops, which
-  are reconstructed before vCPUs start. A snapshot whose network predates IPv6
-  restores IPv4-only, with its original digest. Native sockets and NAT flow
-  tables are not serialized. The capture
+  Restore of a networked snapshot requires `--network-profile portable` and,
+  unless `--restore-network-policy` replaces the complete deny-all of a
+  platform snapshot or of a snapshot without a tier, the same active egress
+  policy rules. The policy digest binds the
+  saved static identity, including the IPv6 identity, and its derived ARP
+  next hops, which are reconstructed before vCPUs start. Native
+  sockets and NAT flow tables are not serialized. The capture
   protocol does not retain pre-capture endpoint completions; restored guest
   software must establish new host-side flows.
 * `--mount <GUEST_TARGET,HOST_PATH[,ro|rw]>`: With `--machine microvm`, attach
-  one no-DAX HostFs device at MMIO `0xd0001000`, IRQ 6, with tag `microvm`.
+  one no-DAX HostFs device at MMIO `0xd0001000`, IRQ 17, with tag `microvm`.
   `--mount` may appear once. The default mode is read-only; `rw` must be
   explicit. The guest target ends at the first comma, and the mode follows
   the last comma, so a host path may contain commas when the mode is given.
@@ -347,9 +374,14 @@ describes the source definitions.
   same guest target and the same `--mount-child` options, in the same order,
   with the same canonical host paths, kinds, modes, and policy paths.
   A snapshot captured without a filesystem may remain dormant or bind one new
-  `--mount` to the slot. The resumed
-  guest must then explicitly run `mount -t virtiofs microvm <GUEST_TARGET>`
-  because its cold-boot mount hook has already completed.
+  `--mount` to the slot; a platform snapshot may instead bind a new
+  `--mount-aggregate` with its `--mount-child`, `--mount-deny`,
+  `--mount-allow`, `--mount-write`, and `--mount-owner` options, which
+  OpenVMM validates as it would at a cold boot. Either keeps the slot's device
+  and the captured command line, which has no `virtfs_*` token, so the resumed
+  guest must learn the guest target from its host and explicitly run
+  `mount -t virtiofs microvm <GUEST_TARGET>`, because its cold-boot mount hook
+  has already completed.
   See [virtio-fs](../../devices/virtio/virtio-fs.md).
 * `--snapshot-destination <DIR>`: Publish a microVM snapshot when the guest
   writes to PMIO port `0x605`. The destination must not exist and its parent
@@ -360,12 +392,16 @@ describes the source definitions.
   `DIR`. After a successful commit, the source VM terminates without executing
   the instruction after the snapshot `out`.
 
-  `--snapshot-quiesce-timeout-ms <MILLISECONDS>` sets the bounded quiesce
-  timeout and defaults to 5000. The same bound applies to delivering portb
-  output before quiescing; output still undelivered when it expires, or
-  accepted while no portb peer is connected, is saved in the snapshot and
-  written by the restored VM. A request with no configured destination is
-  ignored and the guest continues. Capture requires 1, 2, 4, or 8 vCPUs,
+  The capture has no deadline, from gating host input at the snapshot boundary
+  through the commit: the process that launches OpenVMM bounds it by ending
+  OpenVMM, which logs each state unit that has not answered after five seconds.
+  If a device fails to stop its host input, OpenVMM resumes host input and the
+  guest continues without a snapshot, unless resuming fails too, which ends the
+  VM. Delivering portb output waits for a connected peer to read it; output
+  that portb has not delivered, because no peer is connected or a write to the
+  endpoint failed, is saved in the snapshot and written by the restored VM.
+  A request with no configured destination is ignored and the guest
+  continues. Capture requires 1, 2, 4, or 8 vCPUs,
   KVM, MSHV, or WHP, and shared file-backed RAM. Sandbox block media must
   be cached regular raw files with nonzero 512-byte-aligned geometry. An
   attached virtio console saves accepted but undelivered input and the offset
@@ -392,7 +428,8 @@ describes the source definitions.
   mounted, it freezes the workload cgroup with a bounded wait, syncs, freezes
   the scratch filesystem, and asks OpenVMM to drain queues and atomically
   publish `scratch.img`. `/sbin/nvx-snapshot --fresh-scratch` is for a
-  pre-mount boundary and records that restore must supply a fresh scratch.
+  pre-mount boundary and records that restore must supply a fresh scratch,
+  or declare it absent with `--restore-absent-scratch`.
 * `--microvm-workload-identity <UID:GID>`: Add a fixed non-root numeric
   workload identity to the host-owned microVM command line. UID and GID zero
   are rejected. The guest workload supervisor must resolve both values in the
@@ -441,19 +478,39 @@ describes the source definitions.
   options in the same order. It must reproduce the manifest's exact canonical
   host paths, guest target, and `ro`/`rw` modes while also supplying live
   roots with the same saved identities. A snapshot advertising the dormant
-  slot may instead accept one new `--mount`; snapshots without that
-  capability reject additive attachment.
+  slot may instead accept one new `--mount`, and a platform snapshot also a
+  new `--mount-aggregate`; snapshots without that capability reject additive
+  attachment.
+
+  Restore completes the restoration of every device while the VM is stopped,
+  before any vCPU starts, even when the VM stays paused: invalid
+  device-private state, or a saved virtio-fs object that OpenVMM cannot
+  reopen, fails the restore itself rather than a later resume. The resume
+  waits for the devices to start their queues before any vCPU runs: a queue
+  that fails to start fails the resume, as
+  [Snapshots](../../../user_guide/openvmm/snapshots.md#restoring-a-snapshot)
+  describes.
 
   When the snapshot contains virtio-net, restore also requires
   `--network-profile portable`; the snapshot's profile and canonical egress
-  policy must match the supplied portable configuration.
+  policy must match the supplied portable configuration, unless
+  `--restore-network-policy` installs a new policy on a platform snapshot or
+  a snapshot without a tier.
 
-  For sandbox-block snapshots, restore repeats each read-only
-  `--microvm-sandbox-block` argument. Its role, access, geometry, and SHA-256
-  must match the manifest. A paired snapshot supplies scratch internally from
-  a verified process-private copy of `scratch.img`; passing another scratch is
+  For sandbox-block snapshots, restore repeats the read-only `distro`
+  `--microvm-sandbox-block` argument. Its role, access, and geometry must
+  match the manifest, and a `workload-start` or `instance-checkpoint`
+  snapshot, which binds its blocks to a storage generation, also requires that
+  generation through `--restore-generation-id`; OpenVMM never reads a block to
+  identify it. A platform snapshot has two exceptions: its `distro` layer is
+  unbound, and it keeps the captured capacity over an image that may be
+  shorter. Such an image must have the
+  captured logical and physical block sizes, reads past its end return zeros,
+  and OpenVMM never resizes, pads, or writes it; a longer image is rejected.
+  A paired snapshot supplies scratch internally from
+  a process-private copy of `scratch.img`; passing another scratch is
   rejected. A fresh-scratch snapshot instead requires a writable scratch
-  argument with matching geometry.
+  argument with matching geometry, or `--restore-absent-scratch`.
 
   `--restore-memory <SIZE>` selects the total RAM for this launch. It requires
   an expansion-capable snapshot and a 128-MiB-aligned value from the exact
@@ -461,27 +518,13 @@ describes the source definitions.
   copy-on-write mapping of `memory.bin`; selected expansion ranges use fresh
   zeroed private backing. Expansion implies the post-restore repair gate.
 
-  ```bash
-  openvmm --machine microvm --hypervisor kvm \
-    --restore-snapshot snapshot
-  ```
-* `--restore-ready-path <PATH>`: Connect to an existing Unix domain socket on
-  Linux or a `//./pipe/...` named pipe on Windows and write exactly
-  `OPENVMM_RESTORE_READY_V1\n` once all restored state, required attachments,
-  and execution-owned workers are ready. Ungated restores flush the event
-  before releasing the restored vCPU. Gated microVM restores flush it after the
-  guest acknowledges post-restore repair and external input is re-enabled,
-  while the restored vCPU remains stopped.
-  It is valid only with `--restore-snapshot` and is process-local; it is not
-  saved in the snapshot. A connection, write, or flush failure aborts startup
-  and stops the VM. The peer must accept and read the event while startup is
-  in progress; Windows flush completion waits for the named-pipe peer to
-  consume the complete frame.
-* `--restore-entropy`: Accepted for compatibility; it has no effect. Every
-  microVM restore makes restore packet version 4 available on the private
+  Every microVM restore makes the restore packet available on the private
   portb restore channel. The packet carries 64 bytes of fresh entropy, the
-  online-VP target, the memory-expansion ranges, the downtime, and the TSC
-  rate deviation; the guest must consume it and explicitly reseed its RNG.
+  online-VP target, the memory-expansion ranges, the downtime, the TSC rate
+  deviation, at a restore that replaces the network policy of a snapshot
+  without a tier, the network settings of the restore's policy, and, at a
+  platform restore with `--restore-activation-record`, the clone's activation
+  record; the guest must consume it and explicitly reseed its RNG.
   [Snapshots](../../../user_guide/openvmm/snapshots.md) documents its format,
   the portb status bits, and the time sample.
   Every microVM portb device also reports generation-ID support in status bit
@@ -491,17 +534,87 @@ describes the source definitions.
   On restore, it is the first 16 bytes of the restore packet's fresh entropy,
   allowing the guest repair path to update clone identity without additional
   port I/O.
-* `--restore-processors <COUNT>`: For an opt-in microVM snapshot, bring the
-  contiguous VP prefix `0..COUNT-1` online before restore readiness. The
-  snapshot's manifest VP count remains immutable capacity and must still match
-  `--processors`. The target must be 1, 2, 4, or 8 and satisfy
+
+  ```bash
+  openvmm --machine microvm --hypervisor kvm \
+    --restore-snapshot snapshot
+  ```
+* `--restore-ready-path <PATH>`: Connect to an existing Unix domain socket on
+  Linux or a `//./pipe/...` named pipe on Windows and write exactly
+  `OPENVMM_RESTORE_READY_V1\n` once all restored state, required attachments,
+  and execution-owned workers are ready, and flush it before releasing a
+  restored vCPU. Gated microVM restores flush it while host input is still
+  gated: the guest's post-restore repair and its acknowledgement follow the
+  event.
+  It is valid only with `--restore-snapshot` and is process-local; it is not
+  saved in the snapshot. A connection, write, or flush failure aborts startup
+  and stops the VM. The peer must accept and read the event while startup is
+  in progress; Windows flush completion waits for the named-pipe peer to
+  consume the complete frame.
+* `--restore-processors <COUNT>`: For an opt-in microVM snapshot, have the
+  guest's post-restore repair bring the contiguous VP prefix `0..COUNT-1`
+  online. The snapshot's manifest VP count remains immutable capacity and must
+  still match `--processors`. The target must be 1, 2, 4, or 8 and satisfy
   `boot-online <= target <= capacity`. This option sets the restore packet's
   online-VP target and implies the post-restore gate. Snapshots without
-  activation metadata reject it. An
+  activation metadata reject it; platform snapshots opt in as untiered
+  snapshots do, with a canonical `maxcpus=` at capture. An
   explicit MSHV restore instantiates and binds only the requested prefix while
   validating the full saved VP inventory; that reduced-prefix process cannot
   be saved again. MSHV restores without this option, and KVM and WHP restores,
   instantiate the full VP capacity.
+* `--restore-absent-scratch`: Restore a platform snapshot's fresh scratch
+  without a file. OpenVMM attaches the scratch device at the length and block
+  sizes that the manifest records. The device stays writable, as the guest
+  negotiated it and as the restore contract requires, but has nowhere to keep
+  data: reads return zeros, and every write fails with an I/O error, so no
+  write is dropped or kept in host memory. Only a platform snapshot's fresh
+  scratch may be absent. OpenVMM rejects the option before any vCPU starts
+  for a cold boot, for a paired snapshot or one without sandbox blocks, and
+  together with a scratch `--microvm-sandbox-block`. A scratch file, when given
+  instead, keeps the exact captured length.
+* `--restore-network-policy`: Restore the NIC of a platform snapshot, or of a
+  snapshot without a tier, with the network policy of this restore's options
+  rather than the captured one. The snapshot must be a NIC template: one whose
+  NIC was captured with a complete deny-all policy, `--network-egress deny`
+  and `--host-loopback deny` without egress rules, `--network-proxy`, or
+  ingress. Its guest learned no DNS server and announces no listeners, and its
+  endpoint held no flows, listeners, or forwards, so its restores may each
+  install their own policy, including `--network-ingress allow`, explicit
+  `--host-loopback allow`, and `--host-loopback-forward`. A snapshot without a
+  tier may hold a workload that has already run, but under the complete
+  deny-all that workload had no connectivity, so nothing in the snapshot
+  depends on the policy, and such a restore grants the workload connectivity
+  that it never had. OpenVMM validates the policy as at a cold boot, binds it
+  to the captured identity, which the NIC keeps, and installs it, with its
+  forwards bound, before any vCPU runs; a policy that fails validation, or a
+  forward that cannot bind its port (`E_PORT_FORWARD_BIND`), fails the restore.
+  A restore that wants no connectivity passes the template's own deny-all. The
+  restore cannot readdress the NIC. OpenVMM rejects the option before any vCPU
+  starts for a cold boot, for a `workload-start` or `instance-checkpoint`
+  snapshot, for a snapshot without a NIC, and for a NIC captured with any
+  other policy. The guest keeps its captured command line, so it learns its DNS
+  server and whether to announce its listeners after the restore: a platform
+  clone from its host, and the guest of a snapshot without a tier from the
+  restore packet, which carries them, and whose restore gates host input until
+  the guest acknowledges that it applied them.
+* `--restore-activation-record <PATH>`: End the restore packet of a platform
+  snapshot's clone with the bytes of this file, the clone's activation record,
+  which gives the clone the settings of its own launch. The file holds 1 to
+  1024 bytes, which OpenVMM reads before any vCPU runs and passes to the guest
+  without interpreting them, so they must carry no secret. The restore gates
+  host input until the guest acknowledges it, which the guest does once it has
+  read the packet. OpenVMM rejects the option before any vCPU starts for a
+  cold boot, for a snapshot of another tier or without a tier, and for a file
+  that is empty or longer than 1024 bytes.
+* `--restore-generation-id <32-HEX-DIGITS>`: State the immutable storage
+  generation of this restore's sandbox blocks. A `workload-start` or
+  `instance-checkpoint` snapshot binds its read-only layers and paired scratch
+  to the generation that its capture recorded, and its restore requires the
+  same one: OpenVMM rejects a missing or different generation before it
+  materializes scratch or starts a vCPU. A platform snapshot binds no block, so
+  its restore checks no generation. OpenVMM rejects the option for a cold boot
+  and for a snapshot without sandbox blocks.
 * `--restore-gate-timeout-ms <MILLISECONDS>`: Bound microVM guest repair and
   gate acknowledgement after restore. The default is 60000 milliseconds.
 * `--cpu-profile <ID>`: Select the microVM's pinned CPU profile, `auto`
@@ -530,32 +643,41 @@ describes the source definitions.
 * `--snapshot-tier <TIER>`: Required for snapshot capture with sandbox blocks. Choose
   `platform`, `workload-start`, or `instance-checkpoint`. The first two are
   reusable clone policies; instance checkpoints use single-use resume policy.
-* `--snapshot-block-identity <MODE>`: Select `sha256` (the default) or
-  `generation`. SHA-256 computes and verifies every bound block. Generation
-  mode requires `--snapshot-generation-id <32-HEX-DIGITS>` and records that
-  caller-authenticated immutable storage generation instead of scanning block
-  bytes. The caller must keep the generation bound to the exact immutable
-  artifacts supplied at restore.
+  A `platform` capture's kernel command line may hold only the tokens that all
+  its clones share: those that OpenVMM writes, `nvx_sandbox=1`, a canonical
+  `maxcpus=`, and these guest kernel tuning parameters, each at most once:
+  `mitigations=off`, `mitigations=auto`, or `mitigations=auto,nosmt`,
+  `no_timer_check`, `quiet`, and `loglevel=0` to `loglevel=7`. Capture and
+  every restore refuse any other token.
+* `--snapshot-generation-id <32-HEX-DIGITS>`: Supply the immutable storage
+  generation of the capture's sandbox blocks. A `workload-start` or
+  `instance-checkpoint` capture requires it and records it as the identity of
+  every read-only layer and of the paired scratch, instead of reading them; a
+  restore must state it again with `--restore-generation-id`. A platform
+  capture binds no block and records none. The storage owner must keep the
+  generation bound to the exact immutable artifacts supplied at restore.
 * `--snapshot-scratch-restore-mode <MODE>`: Record `private-copy`,
   `copy-on-write`, or `direct-claimed` for paired scratch. Private copy is the
   default and may fall back to sparse copying. Copy-on-write is available only
   on Linux, is valid only for workload-start clones, and fails if the
   destination filesystem cannot reflink. Direct-claimed is valid only for
-  single-use instance checkpoints and requires the snapshot filesystem to
-  support exact-file hard links; it does not fall back to copying.
+  single-use instance checkpoints: the restore attaches the snapshot's own
+  `scratch.img` in place, without copying it or giving it another name, and
+  the guest writes it only after the restore's claim.
 
 A committed snapshot contains `manifest.bin`, `state.bin`, `memory.bin`, and
 optionally the manifest-declared `scratch.img`. Restore rejects unknown files,
-symlinks, malformed or oversized data, length or applicable scratch-digest
-mismatches, and incompatible machine contracts before starting a vCPU.
+symlinks, malformed or oversized data, length mismatches, a missing or
+different storage generation, the `sha256` block identity of earlier releases,
+and incompatible machine contracts before starting a vCPU.
 `memory.bin` uses a private writable copy-on-write mapping. Paired scratch uses
 the materialization policy recorded at capture; clone-policy snapshots never
 attach the source artifact writable, while direct attachment requires an
 atomic single-use resume claim.
 
-Versions 3 through 6 do not embed or validate checksums for `state.bin` or `memory.bin`;
-legacy version 2 checksum fields are accepted without re-hashing their
-payloads. This format does not detect same-length payload changes,
+The format embeds no checksums of `state.bin`, `memory.bin`, `scratch.img`, or
+the read-only layers, and OpenVMM never reads them to verify their contents.
+This format does not detect same-length payload changes,
 authenticate, or encrypt a snapshot. Treat all three artifacts as sensitive
 guest state and protect the directory with host access controls.
 * `--memory <SPEC>`: Configure guest RAM. Defaults to `size=1G`.
@@ -598,6 +720,9 @@ guest state and protect the directory with host access controls.
   --memory size=4G,file=path/to/memory.bin
   --memory size=4G,thp=off
   ```
+* `--restore-snapshot <DIR>`: Restore RAM and device state from a snapshot.
+  Pass the same boot and device flags used at save time. Uses
+  `<DIR>/memory.bin` and conflicts with explicit memory backing files.
 * `--hv`: Exposes Hyper-V enlightenments. VMBus is enabled by default
   when `--hv` is active; pass `--no-vmbus` to suppress VMBus while keeping
   enlightenments.
@@ -693,6 +818,9 @@ guest state and protect the directory with host access controls.
   KVM SNP does not support Hyper-V enlightenments.
   The IGVM must use VTL0, no shared GPA boundary, and no relocation metadata.
 
+  For SNP Linux-direct IGVM images, see
+  [SEV-SNP IGVM Boot](../../devices/firmware/linux_direct.md#sev-snp-igvm-boot).
+
   SNP does not support UEFI, VTL2, or hugetlb-backed memory. In addition to
   the minimal emulated chipset and serial console, optional devices are
   limited to virtio devices attached through PCIe.
@@ -714,12 +842,14 @@ guest state and protect the directory with host access controls.
   `--isolation snp`.
 * `--nested-virt`: Expose hardware virtualization (VMX/SVM) to the guest so it
   can run its own hypervisor (Hyper-V, KVM, etc.). Only supported on `x86_64`,
-  and only by backends that support nested virtualization (currently WHP and
-  KVM); requesting it with a backend that does not support it fails early. The
-  host must expose virtualization extensions to the VM running OpenVMM. When
-  enabled, a guest may detect nested virtualization and turn on features such
-  as Virtual Secure Mode (VSM), which can hurt performance and interfere with
-  VMBus devices; nested virt cannot currently be combined with `--hv`/VMBus or
+  and only by backends that support nested virtualization (currently WHP,
+  KVM, and MSHV); requesting it with a backend that does not support it fails
+  early.
+  The host must expose virtualization extensions to the VM running OpenVMM.
+  When enabled, a guest may detect nested virtualization and turn on features
+  such as Virtual Secure Mode (VSM), which can hurt performance and interfere
+  with VMBus devices; nested virt cannot currently be combined with
+  `--hv`/VMBus or
   `--hypervisor whp:user_mode_apic`.
 * `--uefi [OPTIONS]`: Boot using `mu_msvm` UEFI. Options are comma-separated:
   * `firmware=<FILE>`: Path to the UEFI firmware file (`MSVM.fd`). If omitted, the default is read from `OPENVMM_UEFI_FIRMWARE`, then from `X86_64_OPENVMM_UEFI_FIRMWARE` or `AARCH64_OPENVMM_UEFI_FIRMWARE`.
@@ -778,12 +908,16 @@ guest state and protect the directory with host access controls.
 * `--disk file:<DISK>,on=<name>`: Attaches a disk to the named
   controller. The `DISK` argument can be:
   * A flat binary disk image
-  * A VHD file with an extension of .vhd (Windows host only)
-  * A VHDX file with an extension of .vhdx
+  * A fixed VHD1 file with a `.vhd` extension on any supported host
+  * A dynamic or differencing VHD1 file with a `.vhd` extension on Windows
+  * A VHDX file with a `.vhdx` extension
 
   On Linux, raw files and block devices use the `disk_blockdevice` backend
   (io_uring-based async I/O) by default. Append `;direct` to the path to
   bypass the OS page cache, e.g. `--disk file:/dev/sdb;direct,on=scsi0`.
+  OpenVMM selects VHD handling from the file extension. Fixed VHD1 disks
+  require the default cached I/O mode on every host. VHDX disks also require
+  cached I/O on Linux.
 * `--numa <PARAMS>`: Configure a guest NUMA node (repeatable, one per
   node). Mutually exclusive with `--memory`. Each `--numa` specifies one
   guest NUMA node with its own memory backing and optional VP assignment.
@@ -865,6 +999,13 @@ guest state and protect the directory with host access controls.
 * `--virtio-rng-bus <BUS>`: Select the bus for the virtio-rng device. Accepted
   values are `auto`, `mmio`, `pci`, `pcie:PORT`, and `vpci`. Defaults to
   `auto`. `--virtio-rng-pcie-port` overrides this option.
+* `--virtio-rtc [bus=BUS]`: Add a Virtio 1.4 RTC device with one read-only
+  `UTC_MAYBE_SMEARED` clock backed by host wall time. Readings use nanosecond
+  units; cross-timestamping and alarms are not supported. The guest needs a
+  Virtio RTC driver. The optional `bus` accepts `auto`, `mmio`, `pci`,
+  `pcie:PORT`, or `vpci`; bare `--virtio-rtc` uses `auto`. No device is added
+  unless the option is supplied. For example, use
+  `--virtio-rtc bus=pcie:rp0` to attach it to the named PCIe port `rp0`.
 * `--virtio-vsock-path <PATH>`: Add a virtio-vsock device using the OpenVMM
   hybrid Unix socket relay.
 * `--virtio-vsock-bus <mmio|pci|pcie[:PORT]>`: Select the bus for a
@@ -914,27 +1055,41 @@ Serial devices can be configured to appear as different devices inside the guest
   behaves normally.
 * `--virtio-console <BACKEND>`: Expose a virtio console device. It normally
   appears as `/dev/hvc0`. Under `--machine microvm`, it occupies fixed MMIO
-  `0xd0002000`, IRQ 7, and is selected as `/dev/hvc1`; the raw portb path
-  remains available as `hvc0` for early output and recovery.
+  `0xd0002000`, IRQ 18, and is selected as `/dev/hvc1`; the raw portb path
+  remains available as `hvc0` for early output and failure reports, and takes
+  no host input.
 
   A microVM accepts these explicit attachment policies:
 
-  * `listen=PATH` or `listen=tcp:IP:PORT`: save the canonical endpoint and
-    recreate the optional listener on restore. Unix sockets must be beside the
-    snapshot directory. Windows pipes use the
-    `//./pipe/openvmm-microvm-<NAME>` namespace. TCP ports must be nonzero.
-    TCP addresses must be loopback addresses. A restore caller can resupply
-    `--virtio-console listen=<FRESH-ENDPOINT>` with `--restore-snapshot` to
-    replace the saved listener identity while preserving the attachment
-    contract. Omitting the option recreates the saved listener endpoint.
-  * `connect=PATH` or `connect=tcp:IP:PORT`: require a client connection before
-    vCPUs start. Cold boot and restore use a five-second timeout. The
-    restore command must explicitly resupply the matching client attachment.
+  * `listen=PATH`: save the canonical endpoint and recreate the optional
+    listener on restore. Unix sockets must be beside the snapshot directory.
+    Windows pipes use the `//./pipe/openvmm-microvm-<NAME>` namespace. A
+    restore caller can resupply `--virtio-console listen=<FRESH-ENDPOINT>` with
+    `--restore-snapshot` to replace the saved listener identity while
+    preserving the attachment contract. Omitting the option recreates the
+    saved listener endpoint.
+  * `connect=PATH`: require a client connection before vCPUs start. Cold boot
+    and restore use a five-second timeout. The restore command must explicitly
+    resupply the matching client attachment.
   * `console`: require the restore caller to supply the same inherited terminal
     attachment. Portb recovery output moves to stderr while the terminal is
-    attached to `hvc1`.
+    attached to `hvc1`. A guest-requested exit writes the boot console output
+    that the device accepted before OpenVMM exits.
   * `none`: keep the device present and explicitly discard guest TX while
-    disconnected.
+    disconnected. A restore caller can supply
+    `--virtio-console listen=<FRESH-ENDPOINT>`, a Unix socket beside the
+    snapshot directory or a `//./pipe/openvmm-microvm-<NAME>` pipe, to read the
+    restored guest's console. The listener keeps discarding guest TX while no
+    client is connected, so the guest never waits for a client. A restore
+    refuses every other replacement of a disconnected console.
+
+  A microVM refuses TCP endpoints, `listen=tcp:IP:PORT` and
+  `connect=tcp:IP:PORT`, and a snapshot whose boot console has one. Unless
+  `--host-loopback deny` is given, a guest's gateway maps the guest's TCP flows
+  onto host loopback, so any guest on the host whose egress policy permits the
+  port could connect to a loopback TCP listener, its own console's or another
+  VM's, or to the listener that a client endpoint connects to. The boot console
+  does not authenticate its client, so such a guest would drive the console.
 
   A generic byte stream guarantees no replay up to OpenVMM's backend write
   boundary; it cannot prove that the remote application consumed bytes without
@@ -942,7 +1097,7 @@ Serial devices can be configured to appear as different devices inside the guest
 
 * `--microvm-control-console <BACKEND>`: With `--machine microvm`, expose a
   second independent single-port virtio console at fixed MMIO `0xd0007000`, IRQ
-  3. `--virtio-console` is required on a fresh boot and remains the only kernel
+  23. `--virtio-console` is required on a fresh boot and remains the only kernel
   console. The control device normally appears as the profile-owned
   `nvx_control_tty=hvc2`.
 
@@ -973,6 +1128,9 @@ Serial devices can be configured to appear as different devices inside the guest
   logs, snapshots, or attachment identities. The first host record must prove
   that capability. Peer identity is checked first. Authentication must complete
   within `--microvm-control-auth-timeout-ms` (default 5000, range 1 to 60000).
+  The timeout counts only while OpenVMM reads host input: while a snapshot
+  boundary or a gated microVM restore holds host input, it is suspended, and
+  it starts over when the input is released.
   A stalled or failed authentication attempt closes the connection without a
   protocol Error record and without changing the broker epoch.
 
@@ -1015,8 +1173,8 @@ The `BACKEND` argument is the same for all serial devices:
       up to listen on the given path. Serial input and output is relayed to this
       pipe/socket.
   * `listen=tcp:IP:PORT`: As with `listen=PATH`, but listen for TCP
-      connections on the given IP address and port. A microVM requires a
-      loopback IP such as `127.0.0.1` or `::1`.
+      connections on the given IP address and port. A microVM's consoles
+      refuse it and `connect=tcp:IP:PORT`; see `--virtio-console`.
   * `connect=PATH`: Connect to an existing named pipe or Unix socket.
   * `connect=tcp:IP:PORT`: Connect to an existing TCP listener.
 
@@ -1050,13 +1208,17 @@ a supervisor can tell the exit reasons apart.
 For microVMs, a process-status shutdown through port `0x604`, or a power event
 configured to exit, drains previously accepted portb console output before the
 process exits. This includes the host stdout/stderr relay, not just the device's
-transmit buffer. Draining is bounded to five seconds; an output error or timeout
+transmit buffer. When `--virtio-console console` attaches the boot console to
+the terminal, the drain also writes the boot console output that the device
+accepted before the shutdown, which the host relay has yet to write to stdout.
+Draining is bounded to five seconds; an output error or timeout
 is reported as a failure rather than a successful exit with truncated output.
 In RPC-server mode, a drain failure also fails pending `WaitVm` requests and
 terminates the server with an error instead of leaving it uninitialized.
 A guest-requested snapshot capture instead flushes accepted portb output to its
-endpoint before quiescing, without closing it because the capture can still roll
-back; see `--snapshot-destination`.
+endpoint, and the boot console's terminal output, before quiescing, without
+closing them because the capture can still roll back; see
+`--snapshot-destination`.
 
 * `--crash-dump-path <PATH>`: when the guest triple-faults, write a
   WinDbg-compatible `.vmrs` dump of the VM's processor state and guest memory to
@@ -1201,6 +1363,34 @@ PCIe root port. The syntax varies slightly between device types:
 The optional `serial` value accepts 1-20 printable ASCII bytes except commas
 and brackets. If omitted, OpenVMM uses the disk ID or `openvmm-virtio-blk`.
 
+Native virtio-blk concurrency is opt-in. Each disk accepts `num_queues=<COUNT>`
+to select 1-256 request queues. When omitted, `--virtio-blk-queues <COUNT>`
+supplies the default (1). `--virtio-blk-io-depth <COUNT>` limits in-flight
+requests per queue (default 64). Additional queues require the guest to negotiate
+`VIRTIO_BLK_F_MQ`; guests without it use queue 0. Queues use the default shared
+executor. These options apply to native `--virtio-blk` disks, not vhost-user
+devices.
+
+For example, four queues with the same aggregate 64-request limit per disk
+as the default configuration:
+
+```sh
+--virtio-blk-queues 4 --virtio-blk-io-depth 16
+```
+
+Different disks can override the default independently, including selecting
+a single queue:
+
+```sh
+--virtio-blk-queues 4 \
+  --virtio-blk file:/path/to/boot.raw,num_queues=1 \
+  --virtio-blk file:/path/to/data.raw,num_queues=8
+```
+
+The in-flight limit is per queue: eight queues at the default depth 64 allow
+512 concurrent requests per disk. This limit is separate from the virtqueue
+descriptor-ring size.
+
 **CXL test endpoint** (comma-separated option): `--cxl-test`
 
 ```sh
@@ -1214,10 +1404,15 @@ The `mem:<len>` value sets the emulated HDM size and allocates backing memory.
 **NICs** (colon-prefixed): `--net`, `--virtio-net`, `--mana`
 
 ```sh
+--net mac=00-15-5d-12-12-13:consomme
 --virtio-net pcie_port=rp0:tap:tap0  # TAP is Linux-only
 --net pcie_port=rp0:consomme
 --mana pcie_port=rp0:tap:tap0        # TAP is Linux-only
 ```
+
+Use `mac=<XX-XX-XX-XX-XX-XX>:` to set the MAC address exposed to the guest.
+If it is omitted, OpenVMM generates a random MAC address. This prefix can be
+combined with the other NIC prefixes.
 
 **Filesystems and other virtio devices** (colon-prefixed):
 `--virtio-fs`, `--virtio-fs-shmem`, `--virtio-9p`, `--virtio-pmem`
@@ -1234,6 +1429,12 @@ For `--virtio-rng` and `--virtio-console`, use their separate PCIe port flags:
 ```sh
 --virtio-rng --virtio-rng-pcie-port rp0
 --virtio-console console --virtio-console-pcie-port rp0
+```
+
+For `--virtio-rtc`, select the named PCIe port in its options:
+
+```sh
+--virtio-rtc bus=pcie:rp0
 ```
 
 **vhost-user devices** (comma-separated option, Linux only): `--vhost-user`
@@ -1266,8 +1467,8 @@ translation for DMA and MSI addresses. See
 
 The syntax is a comma-separated key/value list:
 
-```sh
---smmu rc=<name>[,accel][,oas=auto|N]
+```bash
+--smmu rc=<name>[,accel][,oas=auto|N][,ssidsize=auto|N]
 ```
 
 - `rc=<name>` (required): the PCIe root complex this SMMU covers.
@@ -1278,15 +1479,20 @@ The syntax is a comma-separated key/value list:
   Without it, assigning a VFIO device behind an SMMU is rejected.
 - `oas=auto|N` (optional): the SMMU's output address size (OAS) in bits.
   `auto` (the default) starts at 48 bits, which covers typical configurations.
-  Under `accel`, a device attached before VM start changes it to the physical
-  SMMU's OAS. VM start freezes the advertised value, so later hotplug validates
-  against it rather than changing it. Very large RAM or an explicitly pinned
+  Under `accel`, a cold-plug device changes it to the physical SMMU's OAS.
+  Device start freezes the value, so later hotplug validates against it rather
+  than changing it. Very large RAM or an explicitly pinned
   high MMIO/ECAM base can exceed 48 bits, requiring an explicit larger `oas=`
   (e.g. `oas=52`). A fixed `N` must be one of the SMMUv3-legal encodings: `32`,
   `36`, `40`, `42`, `44`, `48`, or `52`, and cannot exceed the physical
   SMMU's OAS under `accel`.
+- `ssidsize=auto|N` (optional): the SMMU's SubstreamID width in bits,
+  advertised in `IDR1.SSIDSIZE`. `auto` (the default) uses 0 in software mode
+  or the cold-plug host SMMU's width under `accel`. A fixed `N` is 0–20,
+  where 0 disables substreams, and must not exceed the host's width under
+  `accel`. The advertised width is fixed at device start.
 
-```sh
+```bash
 # Enable an emulated SMMU on root complex rc0
 --smmu rc=rc0
 
@@ -1295,6 +1501,9 @@ The syntax is a comma-separated key/value list:
 
 # Pin the output address size to 48 bits
 --smmu rc=rc0,oas=48
+
+# Disable substreams even when the host supports them
+--smmu rc=rc0,accel,ssidsize=0
 
 # Assign a VFIO device behind an accelerated SMMU
 --smmu rc=rc0,accel --iommu id=iommu0 \
@@ -1323,7 +1532,7 @@ named root complex. The flag is repeatable — use one `--intel-vtd` per
 root complex that should have an IOMMU. The guest discovers VT-d units
 via the ACPI DMAR table (not PCI config space).
 
-```sh
+```bash
 # Enable Intel VT-d on root complex rc0
 --intel-vtd rc0
 
@@ -1333,3 +1542,45 @@ via the ACPI DMAR table (not PCI config space).
 
 Mutually exclusive with `--amd-iommu` within the same VM (only one x86
 IOMMU type can be active).
+
+VT-d advertises legacy and scalable second-stage translation by default;
+there is no separate scalable-mode or accessed/dirty CLI flag. Both modes
+support 39-bit (3-level) and 48-bit (4-level) addresses, 4KB/2MB/1GB pages,
+pass-through, and interrupt remapping for MSI and IOAPIC routes. Legacy mode
+accepts 128-bit or 256-bit queued invalidations; scalable mode requires
+256-bit descriptors.
+
+The scalable profile advertises SMTS, SSTS, SMPWCS, SSADS, and RPS. Requests
+without a PASID use the context entry's implied `RID_PASID`, including
+nonzero values. Explicitly PASID-tagged requests, first-stage and nested
+translation, ATS, PRI, and supervisor requests are not supported. The
+implementation version remains 1.0; use CAP/ECAP, not VER, for discovery.
+
+Accessed/dirty tracking is optional and controlled by each PASID table
+entry's `SSADE` bit. With tracking enabled, translation atomically sets
+accessed (bit 8) on visited second-stage entries and dirty (bit 9) on an
+accepted write's leaf, before performing DMA. A later DMA operation failure
+does not undo those flags. Legacy translation and pass-through never set
+them. Updates require coherent page-table access (`PWSNP=1`); a required
+non-snooping update faults with reason `0x7c`, and an atomic-update failure
+faults with `0x7d`.
+
+Flags are sticky until guest software clears them. Quiesce relevant DMA,
+clear the flags, perform the required translation-cache invalidations, and
+wait for completion before resuming DMA. The emulator does not cache page
+walks, but software must still follow the architectural invalidation
+protocol. Unsynchronized clearing or reading does not provide a race-free
+dirty snapshot, and no migration bitmap API is provided.
+
+Linux 6.18 and Ubuntu 24.04's 6.8 kernel document `intel_iommu=on,sm_on`
+to request scalable mode and `intel_iommu=on,sm_off` to force legacy mode.
+These are guest kernel options, not OpenVMM options. For UEFI boots, configure
+them in the guest bootloader; a direct-boot kernel command line does not
+configure the disk's kernel. Scalable mode alone does not enable `SSADE`.
+OpenVMM inspection exposes the SRTP-latched `translation_table_mode` (0 for
+legacy, 1 for scalable), rather than just the pending RTADDR value.
+
+See the [`intel_vtd` crate documentation][intel-vtd-rustdoc] for implementation
+details.
+
+[intel-vtd-rustdoc]: https://openvmm.dev/rustdoc/linux/intel_vtd/index.html

@@ -6,6 +6,7 @@
 use super::policy::PathVisibility;
 use super::policy::SubtreePolicy;
 use super::saved_state::MAX_PATH_BYTES;
+use super::saved_state::SavedObjectIdentity;
 use super::state::relative_path_encoded_len;
 use super::state::validate_relative_path;
 use crate::inode::VirtioFsInode;
@@ -28,16 +29,12 @@ impl VirtioFsVolume {
         policy: SubtreePolicy,
         pinned_identities: HashMap<(u64, u64), Option<PathBuf>>,
         exposed_file: Option<PathBuf>,
-    ) -> Self {
-        Self {
-            volume: Arc::new(volume),
-            id,
-            readonly,
-            strict_paths,
-            policy,
-            pinned_identities,
-            exposed_file,
-        }
+    ) -> lx::Result<Self> {
+        let mut volume = Self::with_exposed_file(volume, id, readonly, exposed_file)?;
+        volume.strict_paths = strict_paths;
+        volume.policy = policy;
+        volume.pinned_identities = pinned_identities;
+        Ok(volume)
     }
 
     pub(crate) fn strict_paths(&self) -> bool {
@@ -93,6 +90,12 @@ impl VirtioFsVolume {
         !self.readonly && self.policy.is_writable(path)
     }
 
+    /// Returns whether the guest may modify `path` and every path below it, as
+    /// a rename of the entry at `path` does.
+    pub(crate) fn subtree_writable(&self, path: &Path) -> bool {
+        !self.readonly && self.policy.is_subtree_writable(path)
+    }
+
     /// Returns whether the access policy makes some visible path read-only.
     pub(crate) fn restricts_writes(&self) -> bool {
         self.policy.restricts_writes()
@@ -145,6 +148,18 @@ impl VirtioFsInode {
         Ok(inode)
     }
 
+    /// Returns the identity of this inode's own object, which a snapshot
+    /// records for the inode: the object that the guest reached when it got
+    /// the node, or that a restore bound the node to, which the node's guest
+    /// inode number numbers.
+    pub(crate) fn object_identity(&self) -> SavedObjectIdentity {
+        SavedObjectIdentity {
+            device_id: self.device_nr(),
+            inode_id: self.inode_nr(),
+            kind: self.file_type(),
+        }
+    }
+
     /// Checks that a microVM inode used as a directory is reached without
     /// crossing a symbolic link, including at its final component.
     ///
@@ -185,14 +200,12 @@ impl VirtioFsInode {
         if !self.volume.strict_paths() {
             return Ok(());
         }
-        // Operations use the primary path, which outlives the aliases when the
-        // object is unlinked, so it must be validated as well.
-        let mut paths = self.aliases();
-        let primary = self.clone_path();
-        if !paths.contains(&primary) {
-            paths.push(primary);
-        }
-        for path in paths {
+        // An operation reaches the object through its primary path, and only
+        // while that is one of the names that the guest knows for the object
+        // (see `VirtioFsInode::object_path`), so only those names need the
+        // check: not the former name that the primary path keeps once the
+        // guest has removed them all, where another object may since be.
+        for path in self.aliases() {
             validate_relative_path(&path, true)?;
             self.volume.ensure_path_allowed(&path)?;
             let component_count = path.components().count();
@@ -213,6 +226,9 @@ impl VirtioFsInode {
                     self.volume.ensure_object_allowed(&path, &stat)?;
                 }
             }
+            // A name that once reached the guest's entry may since reach
+            // another entry by that entry's other name.
+            ensure_stored_names(&self.volume, &path, lx::Error::ENOENT)?;
         }
         Ok(())
     }
@@ -242,6 +258,75 @@ pub(crate) fn reject_symlink_stat(volume: &VirtioFsVolume, stat: &lx::Stat) -> l
 
 pub(crate) fn child_name_disallowed(volume: &VirtioFsVolume, name: &[u8]) -> bool {
     volume.strict_paths() && (name.contains(&b'\\') || name.contains(&b':'))
+}
+
+/// Returns whether the guest reaches an existing entry of `volume` only by the
+/// names under which the host stores it.
+///
+/// The access policy and the guest's names for an object are exact names, as
+/// on Linux, but Windows also resolves a name in another case, unless its
+/// directory is case sensitive, and the 8.3 short name of a long name. Such a
+/// name could reach an entry that the policy protects under its own name, so
+/// on a strict volume on Windows, the guest reaches an existing entry only by
+/// the names that the host stores. A volume that exposes a file reaches
+/// nothing else, by the name that the host gave it, not the guest, so its
+/// names go unchecked.
+fn checks_stored_names(volume: &VirtioFsVolume) -> bool {
+    cfg!(windows) && volume.strict_paths() && volume.exposed_file().is_none()
+}
+
+/// Returns the path under whose names the host stores the entry that `path`
+/// reaches, if it reaches one and [`checks_stored_names`] holds.
+fn stored_path(volume: &VirtioFsVolume, path: &Path) -> lx::Result<Option<PathBuf>> {
+    #[cfg(windows)]
+    if checks_stored_names(volume) {
+        return volume.volume.stored_path(path);
+    }
+    let _ = (volume, path);
+    Ok(None)
+}
+
+/// Rejects with `error` a path that reaches an existing entry by other names
+/// than the ones under which the host stores it (see [`checks_stored_names`]).
+pub(crate) fn ensure_stored_names(
+    volume: &VirtioFsVolume,
+    path: &Path,
+    error: lx::Error,
+) -> lx::Result<()> {
+    if stored_path(volume, path)?.is_some_and(|stored| stored != path) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Rejects a rename whose source or target reaches an existing entry by other
+/// names than the ones under which the host stores it (see
+/// [`checks_stored_names`]): the source with `ENOENT`, as if nothing had its
+/// name, and the target, which the rename would replace, with `EACCES`, unless
+/// the target is the source in another case, whose name the rename then
+/// changes.
+pub(crate) fn ensure_stored_rename_names(
+    volume: &VirtioFsVolume,
+    old_path: &Path,
+    new_path: &Path,
+) -> lx::Result<()> {
+    if !checks_stored_names(volume) {
+        return Ok(());
+    }
+    // A missing source fails the rename here, as it would on the host, since
+    // its target goes unchecked: the guest could create the source before the
+    // host renames it, and the rename would then replace whatever another
+    // name of the target reaches.
+    let Some(old) = stored_path(volume, old_path)? else {
+        return Err(lx::Error::ENOENT);
+    };
+    if old != old_path {
+        return Err(lx::Error::ENOENT);
+    }
+    if stored_path(volume, new_path)?.is_some_and(|new| new != new_path && new != old) {
+        return Err(lx::Error::EACCES);
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_child_path(volume: &VirtioFsVolume, path: &Path) -> lx::Result<()> {

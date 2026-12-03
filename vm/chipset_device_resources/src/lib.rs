@@ -13,8 +13,9 @@ use std::ops::RangeInclusive;
 use vm_resource::CanResolveTo;
 use vm_resource::kind::ChipsetDeviceHandleKind;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::device_state::InputGateWait;
 use vmcore::line_interrupt::LineInterrupt;
-use vmcore::save_restore::ProtobufSaveRestore;
+use vmcore::save_restore::AsyncProtobufSaveRestore;
 use vmcore::vm_task::VmTaskDriverSource;
 use vmcore::vmtime::VmTimeSource;
 
@@ -90,38 +91,42 @@ pub trait ConfigureChipsetDevice: Send {
 }
 
 #[async_trait]
-trait DynChipsetDevice: ChipsetDevice + ProtobufSaveRestore + InspectMut {
+trait DynChipsetDevice: ChipsetDevice + AsyncProtobufSaveRestore + InspectMut {
     fn start(&mut self);
-    async fn start_fallible(&mut self) -> anyhow::Result<()>;
-    async fn quiesce_input(&mut self) -> anyhow::Result<()>;
-    async fn resume_input(&mut self) -> anyhow::Result<()>;
+    async fn confirm_start(&mut self) -> anyhow::Result<()>;
+    fn quiesce_input(&mut self) -> InputGateWait;
+    fn resume_input(&mut self) -> InputGateWait;
     async fn stop(&mut self);
     async fn reset(&mut self);
+    async fn teardown(self: Box<Self>);
     async fn advance_time(&mut self, duration: std::time::Duration) -> anyhow::Result<()>;
     fn advances_time(&self) -> bool;
 }
 
 #[async_trait]
-impl<T: ChangeDeviceState + ChipsetDevice + ProtobufSaveRestore + InspectMut> DynChipsetDevice
+impl<T: ChangeDeviceState + ChipsetDevice + AsyncProtobufSaveRestore + InspectMut> DynChipsetDevice
     for T
 {
     fn start(&mut self) {
-        ChangeDeviceState::start(self)
+        self.start()
     }
-    async fn start_fallible(&mut self) -> anyhow::Result<()> {
-        ChangeDeviceState::start_fallible(self).await
+    async fn confirm_start(&mut self) -> anyhow::Result<()> {
+        ChangeDeviceState::confirm_start(self).await
     }
-    async fn quiesce_input(&mut self) -> anyhow::Result<()> {
-        ChangeDeviceState::quiesce_input(self).await
+    fn quiesce_input(&mut self) -> InputGateWait {
+        ChangeDeviceState::quiesce_input(self)
     }
-    async fn resume_input(&mut self) -> anyhow::Result<()> {
-        ChangeDeviceState::resume_input(self).await
+    fn resume_input(&mut self) -> InputGateWait {
+        ChangeDeviceState::resume_input(self)
     }
     async fn stop(&mut self) {
         self.stop().await
     }
     async fn reset(&mut self) {
         self.reset().await
+    }
+    async fn teardown(self: Box<Self>) {
+        (*self).teardown().await
     }
     async fn advance_time(&mut self, duration: std::time::Duration) -> anyhow::Result<()> {
         self.advance_time(duration).await
@@ -139,7 +144,7 @@ pub struct ResolvedChipsetDevice(pub ErasedChipsetDevice);
 #[inspect(transparent(mut))]
 pub struct ErasedChipsetDevice(Box<dyn DynChipsetDevice>);
 
-impl<T: ChangeDeviceState + ChipsetDevice + ProtobufSaveRestore + InspectMut> From<T>
+impl<T: ChangeDeviceState + ChipsetDevice + AsyncProtobufSaveRestore + InspectMut> From<T>
     for ResolvedChipsetDevice
 {
     fn from(value: T) -> Self {
@@ -152,16 +157,16 @@ impl ChangeDeviceState for ErasedChipsetDevice {
         self.0.start()
     }
 
-    async fn start_fallible(&mut self) -> anyhow::Result<()> {
-        self.0.start_fallible().await
+    async fn confirm_start(&mut self) -> anyhow::Result<()> {
+        self.0.confirm_start().await
     }
 
-    async fn quiesce_input(&mut self) -> anyhow::Result<()> {
-        self.0.quiesce_input().await
+    fn quiesce_input(&mut self) -> InputGateWait {
+        self.0.quiesce_input()
     }
 
-    async fn resume_input(&mut self) -> anyhow::Result<()> {
-        self.0.resume_input().await
+    fn resume_input(&mut self) -> InputGateWait {
+        self.0.resume_input()
     }
 
     async fn stop(&mut self) {
@@ -170,6 +175,10 @@ impl ChangeDeviceState for ErasedChipsetDevice {
 
     async fn reset(&mut self) {
         self.0.reset().await
+    }
+
+    async fn teardown(self) {
+        self.0.teardown().await
     }
 
     async fn advance_time(&mut self, duration: std::time::Duration) -> anyhow::Result<()> {
@@ -223,17 +232,18 @@ impl ChipsetDevice for ErasedChipsetDevice {
     }
 }
 
-impl ProtobufSaveRestore for ErasedChipsetDevice {
-    fn save(
+#[async_trait]
+impl AsyncProtobufSaveRestore for ErasedChipsetDevice {
+    async fn save(
         &mut self,
     ) -> Result<vmcore::save_restore::SavedStateBlob, vmcore::save_restore::SaveError> {
-        self.0.save()
+        self.0.save().await
     }
 
-    fn restore(
+    async fn restore(
         &mut self,
         state: vmcore::save_restore::SavedStateBlob,
     ) -> Result<(), vmcore::save_restore::RestoreError> {
-        self.0.restore(state)
+        self.0.restore(state).await
     }
 }

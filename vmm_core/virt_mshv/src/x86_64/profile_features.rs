@@ -201,7 +201,7 @@ mod tests {
     ];
 
     fn profile(id: &str) -> &'static CpuProfile {
-        cpu_profile::pinned(id).unwrap_or_else(|| panic!("profile {id} is not pinned"))
+        cpu_profile::pinned(id).unwrap_or_else(|error| panic!("{error}"))
     }
 
     fn has(features: &HvFeatures, word: HvFeatureWord, mask: u64) -> bool {
@@ -456,8 +456,11 @@ mod hw {
 
     fn probe_partition(mshv: &Mshv, features: HvFeatures) -> Result<Probe, String> {
         let args = super::super::time_abi::with_features(
-            super::super::partition_create_args(&virt::ProtoPartitionIsolation::None, false, false)
-                .unwrap(),
+            super::super::partition_create_args(
+                &virt::ProtoPartitionIsolation::None,
+                super::super::PartitionCreateOptions::default(),
+            )
+            .unwrap(),
             features,
         );
         let vmfd = crate::create_vm_with_retry(mshv, &args).map_err(|e| e.to_string())?;

@@ -38,7 +38,7 @@ use virtio::transport::VirtioMmioDevice;
 use virtio_resources::console::attachment::VirtioConsoleDisconnectPolicy;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::line_interrupt::LineInterrupt;
-use vmcore::save_restore::SaveRestore;
+use vmcore::save_restore::AsyncSaveRestore;
 use vmcore::save_restore::SavedStateBlob;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
@@ -176,7 +176,7 @@ async fn saved_state_validator_rejects_tx_offset_past_descriptor(driver: Default
 }
 
 #[async_test]
-async fn inactive_transport_restore_defers_console_private_state(driver: DefaultDriver) {
+async fn inactive_transport_restore_applies_console_private_state(driver: DefaultDriver) {
     let source_harness = TestHarness::new(&driver);
     let mut source = VirtioMmioDevice::new(
         Box::new(source_harness.device),
@@ -189,8 +189,8 @@ async fn inactive_transport_restore_defers_console_private_state(driver: Default
     )
     .unwrap();
     source.stop().await;
-    let mut saved = source.save().unwrap();
-    let staged_rx = b"deferred console input".to_vec();
+    let mut saved = source.save().await.unwrap();
+    let staged_rx = b"restored console input".to_vec();
     saved.device_state = Some(SavedStateBlob::new(crate::saved_state::SavedState {
         schema_version: crate::saved_state::SAVED_STATE_VERSION,
         columns: 123,
@@ -212,21 +212,8 @@ async fn inactive_transport_restore_defers_console_private_state(driver: Default
         0x1000,
     )
     .unwrap();
-    destination.restore(saved).unwrap();
-    destination.start_fallible().await.unwrap();
-    destination.stop().await;
-    let staged = destination.save().unwrap();
-    let staged_private = staged
-        .device_state
-        .as_ref()
-        .unwrap()
-        .parse::<crate::saved_state::SavedState>()
-        .unwrap();
-    assert_eq!(staged_private.columns, 123);
-    assert_eq!(staged_private.rows, 45);
-    assert_eq!(staged_private.staged_rx, staged_rx);
-
-    destination.start_fallible().await.unwrap();
+    destination.restore(saved).await.unwrap();
+    // The restore applies the private state before the device starts.
     let mut config = [0; 4];
     match destination.mmio_read(0x100, &mut config) {
         IoResult::Defer(token) => token.read_future(&mut config).await.unwrap(),
@@ -235,7 +222,20 @@ async fn inactive_transport_restore_defers_console_private_state(driver: Default
     assert_eq!(u16::from_ne_bytes(config[..2].try_into().unwrap()), 123);
     assert_eq!(u16::from_ne_bytes(config[2..].try_into().unwrap()), 45);
 
-    let mut invalid = staged;
+    destination.start();
+    destination.stop().await;
+    let restored = destination.save().await.unwrap();
+    let restored_private = restored
+        .device_state
+        .as_ref()
+        .unwrap()
+        .parse::<crate::saved_state::SavedState>()
+        .unwrap();
+    assert_eq!(restored_private.columns, 123);
+    assert_eq!(restored_private.rows, 45);
+    assert_eq!(restored_private.staged_rx, staged_rx);
+
+    let mut invalid = restored;
     invalid.device_state = Some(SavedStateBlob::new(crate::saved_state::SavedState {
         schema_version: crate::saved_state::SAVED_STATE_VERSION,
         columns: 80,
@@ -256,7 +256,7 @@ async fn inactive_transport_restore_defers_console_private_state(driver: Default
         0x1000,
     )
     .unwrap();
-    assert!(invalid_destination.restore(invalid).is_err());
+    assert!(invalid_destination.restore(invalid).await.is_err());
 }
 
 #[async_test]
@@ -269,7 +269,7 @@ async fn direct_and_broker_saved_state_schemas_are_not_interchangeable(driver: D
     let direct_state: crate::saved_state::SavedState = direct_saved.parse().unwrap();
     assert_eq!(
         direct_state.schema_version,
-        crate::saved_state::DIRECT_SAVED_STATE_VERSION
+        crate::saved_state::SAVED_STATE_VERSION
     );
     assert!(direct_state.broker.is_none());
 
@@ -283,7 +283,7 @@ async fn direct_and_broker_saved_state_schemas_are_not_interchangeable(driver: D
     let broker_state: crate::saved_state::SavedState = broker_saved.parse().unwrap();
     assert_eq!(
         broker_state.schema_version,
-        crate::saved_state::BROKER_SAVED_STATE_VERSION
+        crate::saved_state::SAVED_STATE_VERSION
     );
     assert!(broker_state.broker.is_some());
 
@@ -294,12 +294,12 @@ async fn direct_and_broker_saved_state_schemas_are_not_interchangeable(driver: D
 }
 
 #[async_test]
-async fn direct_schema_v1_allows_staged_rx_without_receive_queue(driver: DefaultDriver) {
+async fn direct_state_allows_staged_rx_without_receive_queue(driver: DefaultDriver) {
     let (io, _) = new_mock_serial();
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
     let device = VirtioConsoleDevice::new(&driver_source, Box::new(io));
     let state = crate::saved_state::SavedState {
-        schema_version: crate::saved_state::DIRECT_SAVED_STATE_VERSION,
+        schema_version: crate::saved_state::SAVED_STATE_VERSION,
         columns: 0,
         rows: 0,
         partial_transmit: 0,
@@ -326,7 +326,7 @@ async fn oversized_saved_state_is_rejected_before_nested_decode(driver: DefaultD
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
     let device = VirtioConsoleDevice::new(&driver_source, Box::new(io));
     let state = crate::saved_state::SavedState {
-        schema_version: crate::saved_state::DIRECT_SAVED_STATE_VERSION,
+        schema_version: crate::saved_state::SAVED_STATE_VERSION,
         columns: 0,
         rows: 0,
         partial_transmit: 0,

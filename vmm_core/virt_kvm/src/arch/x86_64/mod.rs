@@ -3,16 +3,25 @@
 
 //! This module implements support for KVM on x86_64.
 
-#![cfg(all(target_os = "linux", guest_arch = "x86_64"))]
-
 mod cpu_contract;
 mod extint;
 mod fingerprint;
+mod gif;
+mod init_sipi;
+mod lapic_timer;
+mod machine_check;
+mod msr_state;
+mod pkru;
 mod regs;
+mod shadow;
+mod smm;
 pub(crate) mod snp;
+#[cfg(test)]
+mod test_guest;
 mod time_abi;
 mod vm_state;
 mod vp_state;
+mod xsave;
 
 pub(crate) use time_abi::KvmTimeAbi;
 pub(crate) use vp_state::seg_reg;
@@ -140,6 +149,16 @@ fn gb_pages_supported() -> bool {
         && safe_intrinsics::cpuid(GB_PAGE_LEAF, 0).edx & GB_PAGE_FLAG != 0
 }
 
+/// Checks KVM's Hyper-V CPUID leaves for the `use_apic_msrs` recommendation.
+///
+/// Missing or unrelated leaves are treated as no recommendation.
+fn kvm_recommends_hyperv_apic_msrs(cpuid: &[kvm::kvm_cpuid_entry2]) -> bool {
+    cpuid.iter().any(|leaf| {
+        leaf.function == hvdef::HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION
+            && hvdef::HvEnlightenmentInformation::from(u128::from(leaf.eax)).use_apic_msrs()
+    })
+}
+
 impl virt::Hypervisor for Kvm {
     type ProtoPartition<'a> = KvmProtoPartition<'a>;
     type Partition = KvmPartition;
@@ -209,6 +228,9 @@ impl virt::Hypervisor for Kvm {
         // Query which MCE capability bits this host allows us to set so that
         // bind() can advertise CMCI to the guest where supported (Intel).
         let supported_mce_cap = self.kvm.supported_mce_cap()?;
+        // The MSRs that KVM can save and restore for a vCPU, which are the
+        // ones that the host has.
+        let msr_index_list = self.kvm.msr_index_list()?;
         // Determine the CPU vendor from CPUID leaf 0.
         let vendor = supported_cpuid
             .iter()
@@ -302,6 +324,17 @@ impl virt::Hypervisor for Kvm {
                 return Err(KvmError::Vtl2NotSupported);
             }
 
+            // `build` claims a SynIC route for each VP in the routing table,
+            // which must hold them all: refuse more VPs here, before creating
+            // the VM, rather than panic there after creating every VP.
+            let vp_count = config.processor_topology.vp_count();
+            if vp_count > MAX_SYNIC_VPS {
+                return Err(KvmError::TooManyVps {
+                    vp_count,
+                    max: MAX_SYNIC_VPS,
+                });
+            }
+
             let split_u128 = |x: u128| -> [u32; 4] {
                 let bytes = x.to_le_bytes();
                 [
@@ -369,6 +402,8 @@ impl virt::Hypervisor for Kvm {
                     HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION,
                     split_u128(
                         HvEnlightenmentInformation::new()
+                            // Advertise enlightened APIC access only when KVM recommends it.
+                            .with_use_apic_msrs(kvm_recommends_hyperv_apic_msrs(&kvm_hv_cpuid))
                             .with_deprecate_auto_eoi(true)
                             .with_long_spin_wait_count(0xffffffff) // no spin wait notifications
                             .into(),
@@ -486,6 +521,7 @@ impl virt::Hypervisor for Kvm {
             cpuid: cpuid_entries,
             nested_virt,
             supported_mce_cap,
+            msr_index_list,
             cpu_surface,
         })
     }
@@ -502,6 +538,9 @@ pub struct KvmProtoPartition<'a> {
     /// MCE capability bits (`IA32_MCG_CAP`) the host allows setting, from
     /// `KVM_X86_GET_MCE_CAP_SUPPORTED`.
     supported_mce_cap: u64,
+    /// The MSRs that KVM can save and restore for a vCPU, from
+    /// `KVM_GET_MSR_INDEX_LIST`.
+    msr_index_list: Vec<u32>,
     /// The CPU surface KVM supports, for the time ABI's CPU profile.
     cpu_surface: Option<virt::time_abi::surface::SupportedCpuSurface>,
 }
@@ -532,6 +571,12 @@ impl ProtoPartition for KvmProtoPartition<'_> {
         {
             return Err(SnpError::InvalidVmsaGpa(config.bsp.gpa).into());
         }
+
+        // What the host's KVM keeps beyond the MSRs that it lists, as its
+        // supported CPUID says: whether it runs on SVM and supports OSVW.
+        let kvm_support = msr_state::KvmSupport::from_supported_cpuid(|leaf, subleaf| {
+            self.cpuid.result(leaf, subleaf, &[0; 4])
+        });
 
         let cpuid = match &self.config.time_abi {
             Some(time_abi) => time_abi::partition_cpuid(&time_abi.cpuid),
@@ -577,21 +622,11 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             self.vm.add_vp(vp_info.apic_id)?;
         }
 
-        let mut caps = if self.config.time_abi.is_some() {
-            // The identity leaves must not make the partition model Hyper-V
-            // or the KVM clock.
-            virt::PartitionCapabilities::from_cpuid(
-                self.config.processor_topology,
-                &mut virt::time_abi::identity::capabilities_cpuid(&mut |function, index| {
-                    cpuid.result(function, index, &[0; 4])
-                }),
-            )
-        } else {
-            virt::PartitionCapabilities::from_cpuid(
-                self.config.processor_topology,
-                &mut |function, index| cpuid.result(function, index, &[0; 4]),
-            )
-        }
+        let mut caps = partition_capabilities(
+            self.config.processor_topology,
+            &cpuid,
+            self.config.time_abi.is_some(),
+        )
         .map_err(KvmError::Capabilities)?;
         let time_abi = match &self.config.time_abi {
             Some(config) => {
@@ -625,6 +660,17 @@ impl ProtoPartition for KvmProtoPartition<'_> {
 
         caps.can_freeze_time = false;
         caps.nested_virt = self.nested_virt;
+        caps.normalizes_restored_state = true;
+        // KVM can save SPEC_CTRL only if the host has it, and cannot read an
+        // SNP guest's from its encrypted VMSA.
+        caps.spec_ctrl &=
+            self.sev.is_none() && self.msr_index_list.contains(&x86defs::X86X_MSR_SPEC_CTRL);
+        msr_state::set_capabilities(
+            &mut caps,
+            &self.msr_index_list,
+            kvm_support,
+            self.sev.is_some(),
+        );
 
         let mut gsi_routing = GsiRouting::new();
 
@@ -634,7 +680,8 @@ impl ProtoPartition for KvmProtoPartition<'_> {
         }
 
         if self.config.hv_config.is_some() {
-            // Setup GSI routes for signaling the synic.
+            // Setup GSI routes for signaling the synic. `new_partition`
+            // refused more VPs than the table has routes for.
             // TODO: set this up on every SINT, not just the VMBus one.
             for vp in self.config.processor_topology.vps() {
                 let index = vp.vp_index.index();
@@ -664,6 +711,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
                 unreachable!()
             }
         };
+        let smm_address_space = memory_backing_mode.maps_smm_address_space(&self.vm)?;
 
         let partition = Arc::new(KvmPartitionInner {
             kvm: self.vm,
@@ -698,6 +746,9 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             cpuid,
             reserved_vps_per_socket: self.config.processor_topology.reserved_vps_per_socket(),
             mce_cmci_supported: x86defs::McgCap::from(self.supported_mce_cap).cmci_p(),
+            host_vmx: !kvm_support.svm,
+            lapic_preemption_timer: lapic_timer::kvm_may_use_preemption_timer(),
+            smm_address_space,
             synic_ports: Default::default(),
             time_abi,
         });
@@ -827,7 +878,75 @@ fn strip_psfd_leaf(cpuid: &CpuidLeafSet) -> Option<CpuidLeaf> {
     }
 }
 
+/// Returns the capabilities of a partition with `cpuid`, which are those of a
+/// time ABI partition if `time_abi`, or fails if they describe an XSAVE layout
+/// that this backend cannot hold.
+fn partition_capabilities(
+    processor_topology: &ProcessorTopology,
+    cpuid: &CpuidLeafSet,
+    time_abi: bool,
+) -> Result<virt::PartitionCapabilities, virt::PartitionCapabilitiesError> {
+    let mut lookup = |function, index| cpuid.result(function, index, &[0; 4]);
+    let caps = if time_abi {
+        // The identity leaves must not make the partition model Hyper-V or
+        // the KVM clock.
+        virt::PartitionCapabilities::from_cpuid(
+            processor_topology,
+            &mut virt::time_abi::identity::capabilities_cpuid(&mut lookup),
+        )
+    } else {
+        virt::PartitionCapabilities::from_cpuid(processor_topology, &mut lookup)
+    }?;
+    check_xsave_layout(&caps)?;
+    Ok(caps)
+}
+
+/// The length of the buffer of `KVM_GET_XSAVE` and `KVM_SET_XSAVE`.
+const KVM_XSAVE_LEN: u32 = size_of::<kvm::kvm_xsave>() as u32;
+
+/// Checks that this backend can hold the XSAVE layout that `caps` describes.
+/// A host's own CPUID always passes, but a restored CPU profile can describe
+/// any layout.
+///
+/// The backend converts between the compact area of [`virt::x86::vp::Xsave`],
+/// which it builds from `compact_len` in whole words, and the standard area of
+/// `KVM_GET_XSAVE`, which has [`KVM_XSAVE_LEN`] bytes. So each component must
+/// end within the standard area, and the compact area must hold them all in
+/// whole words, or the conversion panics.
+fn check_xsave_layout(
+    caps: &virt::x86::X86PartitionCapabilities,
+) -> Result<(), virt::x86::X86PartitionCapabilitiesError> {
+    use virt::x86::X86PartitionCapabilitiesError as Error;
+
+    let xsave = &caps.xsave;
+    let components = xsave.features | xsave.supervisor_features;
+    let standard = xsave.standard_len_for(components);
+    if standard > KVM_XSAVE_LEN {
+        return Err(Error::XSaveLengthTooLarge {
+            required: standard,
+            supported: KVM_XSAVE_LEN,
+        });
+    }
+    let advertised = xsave.compact_len;
+    let compact = xsave.compact_len_for(components);
+    if advertised < compact || !advertised.is_multiple_of(8) {
+        return Err(Error::XSaveLengthTooSmall {
+            advertised,
+            required: compact
+                .max(advertised)
+                .checked_next_multiple_of(8)
+                .unwrap_or(u32::MAX),
+        });
+    }
+    Ok(())
+}
+
 const VMBUS_BASE_GSI: u32 = virt::irqcon::IRQ_LINES as u32;
+
+/// The most VPs that a partition with Hyper-V enlightenments can have: the
+/// SynIC of each VP has a route of its own, the GSI [`VMBUS_BASE_GSI`] plus
+/// its VP index, which must be in the routing table.
+const MAX_SYNIC_VPS: u32 = crate::gsi::NUM_GSIS as u32 - VMBUS_BASE_GSI;
 
 #[derive(Debug, Inspect)]
 pub struct KvmVpInner {
@@ -994,6 +1113,12 @@ impl virt::BindProcessor for KvmProcessorBinder {
     type Error = KvmError;
 
     fn bind(&mut self) -> Result<Self::Processor<'_>, Self::Error> {
+        // Before this thread's first KVM_RUN, give it Linux's default PKRU if its
+        // PKRU is 0, so that a save keeps the guest's PKRU; see the `pkru`
+        // module. The processor holds a runner, which is not Send, so every
+        // later KVM_RUN of the VP runs on this thread.
+        pkru::raise_zero_thread_pkru();
+
         let inner = &self.partition.vps[self.vpindex.index() as usize];
         let vp_info = inner.vp_info;
         let kvm = self.partition.kvm.vp(vp_info.apic_id);
@@ -1021,11 +1146,13 @@ impl virt::BindProcessor for KvmProcessorBinder {
             hv1_emulator::x86::MISC_ENABLE.into(),
         )])?;
 
-        // Set IA32_FEATURE_CONTROL on Intel processors. KVM initializes
-        // this MSR to 0; set the lock bit (as Hyper-V does) so that the
-        // MSR reads as locked, and enable VMX outside SMX if the guest
-        // has VMX in CPUID.
-        if self.partition.caps.vendor.is_intel_compatible() {
+        // Set IA32_FEATURE_CONTROL for a guest whose CPUID names Intel. KVM
+        // initializes this MSR to 0; set the lock bit (as Hyper-V does) so
+        // that the MSR reads as locked, and enable VMX outside SMX if the
+        // guest has VMX in CPUID. Only KVM on VMX has the MSR: KVM on SVM, as
+        // on an AMD host, refuses the write whatever the guest's vendor,
+        // unless `kvm.ignore_msrs` has it ignore the write instead.
+        if self.partition.host_vmx && self.partition.caps.vendor.is_intel_compatible() {
             let ecx = x86defs::cpuid::VersionAndFeaturesEcx::from(
                 self.partition
                     .cpuid
@@ -1119,6 +1246,15 @@ impl virt::BindProcessor for KvmProcessorBinder {
             time_abi.set_arch_capabilities(&kvm)?;
         }
 
+        // KVM gives the vCPU OSVW values that it derives from the host's, and
+        // lets them be read only once the vCPU's CPUID enumerates OSVW.
+        let osvw_at_bind = self
+            .partition
+            .caps
+            .osvw
+            .then(|| msr_state::osvw(&kvm))
+            .transpose()?;
+
         let mut vp = KvmProcessor {
             partition: &self.partition,
             inner,
@@ -1133,6 +1269,8 @@ impl virt::BindProcessor for KvmProcessorBinder {
             siefp_overlay: OverlayPage::default(),
             vmtime: &mut self.vmtime,
             interrupt_window_stale: true,
+            timer_at_stop: None,
+            osvw_at_bind,
         };
 
         // 1. Reset the APIC state to clear the directed EOI bit, which is
@@ -1200,9 +1338,37 @@ pub struct KvmProcessor<'a> {
     /// Whether the VP state may have changed since KVM last reported the
     /// interrupt window in `kvm_run`.
     interrupt_window_stale: bool,
+    /// The VP's LAPIC timer when the VP last stopped, until it runs again or
+    /// its LAPIC state is set.
+    #[inspect(skip)]
+    timer_at_stop: Option<lapic_timer::TimerAtStop>,
+    /// AMD's OSVW MSRs as KVM gave them to the vCPU, deriving them from the
+    /// host's, where the partition holds them, which a reset puts back.
+    #[inspect(skip)]
+    osvw_at_bind: Option<virt::x86::vp::Osvw>,
 }
 
 impl KvmProcessor<'_> {
+    /// Resets the VP's state to what a new VP holds. The state's reset value
+    /// of the OSVW MSRs is 0, a CPU's before its firmware runs, but a new vCPU
+    /// holds the values that KVM derives from the host's, which a reboot's
+    /// firmware would write again, so the reset puts those back.
+    fn reset_state(&mut self) -> Result<(), virt::state::StateError<KvmError>> {
+        let vp_info = self.inner.vp_info;
+        let osvw_at_bind = self.osvw_at_bind;
+        let mut state = self.access_state(Vtl::Vtl0);
+        state.reset_all(&vp_info)?;
+        if let Some(osvw) = osvw_at_bind {
+            state
+                .set_osvw(&osvw)
+                .map_err(|err| virt::state::StateError::Access {
+                    phase: "reset osvw",
+                    err,
+                })?;
+        }
+        Ok(())
+    }
+
     /// Delivers any pending PIC interrupt.
     ///
     /// The VP must be known to be stopped and must have an open interrupt
@@ -1322,11 +1488,11 @@ impl hv1_emulator::VtlProtectAccess for KvmNoVtlProtections<'_> {
         gpn: u64,
         _check_perms: hvdef::HvMapGpaFlags,
         _new_perms: Option<hvdef::HvMapGpaFlags>,
-    ) -> Result<guestmem::LockedPages, HvError> {
+    ) -> Result<guestmem::UserLockedPages, HvError> {
         // Overlay pages are written through the returned locked pages, so lock
         // them for write.
         self.0
-            .lock_gpns(guestmem::AccessType::Write, false, &[gpn])
+            .lock_user_gpns(guestmem::AccessType::Write, &[gpn])
             .map_err(|_| HvError::OperationDenied)
     }
 
@@ -1342,6 +1508,10 @@ pub(crate) struct KvmMsi {
 }
 
 impl KvmMsi {
+    /// Converts `request` to the form that KVM takes, or returns `None` for a
+    /// request that KVM must not get: one whose address is not in the MSI
+    /// window, or whose delivery mode is remote read (011), which KVM takes as
+    /// its paravirtual kick.
     pub(crate) fn new(request: MsiRequest) -> Option<Self> {
         // TODO: validate the high bits of the request as well, across the codebase.
         let request_address = MsiAddress::from(request.address as u32);
@@ -1349,6 +1519,19 @@ impl KvmMsi {
             return None;
         }
         let request_data = MsiData::from(request.data);
+
+        // Delivery mode 011 (remote read) is reserved for an MSI and for an
+        // IO-APIC redirection entry, which a guest or a device can still set.
+        // KVM takes it as its paravirtual kick, which sets the target VP's
+        // `pv_unhalted`: KVM_GET_MP_STATE then reports a halted VP as
+        // runnable, and a running VP's next HLT returns at once. The saved
+        // state holds neither, so a restore would lose the wake-up. Drop the
+        // request instead of passing it on. The other reserved mode, 110,
+        // which KVM takes as a startup IPI, stays: the SIPI that it latches
+        // goes at the next read of the MP state, and a capture checks for it.
+        if DeliveryMode(request_data.delivery_mode()) == DeliveryMode::REMOTE_READ {
+            return None;
+        }
 
         // Although architecturally the destination mode bit is only supposed to
         // be considered when the redirection hint bit is set, KVM always gets
@@ -1389,7 +1572,7 @@ impl KvmPartitionInner {
             tracelimit::warn_ratelimited!(
                 address = request.address,
                 data = request.data,
-                "invalid MSI address"
+                "invalid MSI address or delivery mode"
             );
             return;
         };
@@ -1460,7 +1643,7 @@ impl IoApicRouting for KvmPartitionInner {
                         irq,
                         address = request.address,
                         data = request.data,
-                        "invalid MSI address for IO-APIC route"
+                        "invalid MSI address or delivery mode for IO-APIC route"
                     );
                     None
                 }
@@ -1735,42 +1918,51 @@ impl<'p> Processor for KvmProcessor<'p> {
                 .sync_invariant_control(&self.kvm)
                 .map_err(|err| dev.fatal_error(KvmRunVpError::TimeAbi(err).into()))?;
         }
+        // Whether KVM may hold interrupts that it has not delivered to the
+        // VP's LAPIC since the VP last ran, which it must deliver before the
+        // VP stops.
+        let mut undelivered = true;
         loop {
             self.inner.needs_yield.maybe_yield().await;
-            stop.check()?;
-
-            if self.partition.hv1_enabled {
-                // Deliver pending synic messages now, while KVM is not
-                // accessing the message page.
-                if let Some(next) = self.try_deliver_synic_messages() {
-                    self.vmtime.set_timeout_if_before(next)
-                } else {
-                    self.vmtime.cancel_timeout();
-                }
+            let stopping = stop.check().is_err();
+            if stopping && !undelivered {
+                stop.check()?;
             }
 
-            // Check for pending PIC interrupts, once KVM has reported the
-            // interrupt window for the current VP state (see below).
-            //
-            // Check and clear this with a relaxed ordering since `evaluate_vp`
-            // (called when this is set) will force the VP to exit, causing us
-            // to re-check.
-            if !self.interrupt_window_stale
-                && self.inner.request_interrupt_window.load(Ordering::Relaxed)
-            {
-                self.inner
-                    .request_interrupt_window
-                    .store(false, Ordering::Relaxed);
-                if self.runner.check_or_request_interrupt_window() {
-                    self.deliver_pic_interrupt(dev)
-                        .map_err(|e| dev.fatal_error(e.into()))?;
+            if !stopping {
+                if self.partition.hv1_enabled {
+                    // Deliver pending synic messages now, while KVM is not
+                    // accessing the message page.
+                    if let Some(next) = self.try_deliver_synic_messages() {
+                        self.vmtime.set_timeout_if_before(next)
+                    } else {
+                        self.vmtime.cancel_timeout();
+                    }
                 }
-            }
 
-            // Arm the timer. If it has expired, then loop around to scan for
-            // synic messages again.
-            if poll_fn(|cx| Poll::Ready(self.vmtime.poll_timeout(cx).is_ready())).await {
-                continue;
+                // Check for pending PIC interrupts, once KVM has reported the
+                // interrupt window for the current VP state (see below).
+                //
+                // Check and clear this with a relaxed ordering since
+                // `evaluate_vp` (called when this is set) will force the VP to
+                // exit, causing us to re-check.
+                if !self.interrupt_window_stale
+                    && self.inner.request_interrupt_window.load(Ordering::Relaxed)
+                {
+                    self.inner
+                        .request_interrupt_window
+                        .store(false, Ordering::Relaxed);
+                    if self.runner.check_or_request_interrupt_window() {
+                        self.deliver_pic_interrupt(dev)
+                            .map_err(|e| dev.fatal_error(e.into()))?;
+                    }
+                }
+
+                // Arm the timer. If it has expired, then loop around to scan
+                // for synic messages again.
+                if poll_fn(|cx| Poll::Ready(self.vmtime.poll_timeout(cx).is_ready())).await {
+                    continue;
+                }
             }
 
             // Run the VP and handle exits until `evaluate_vp` is called or the
@@ -1787,21 +1979,36 @@ impl<'p> Processor for KvmProcessor<'p> {
                 && self.inner.request_interrupt_window.load(Ordering::Relaxed);
             let mut pending_exit = false;
             loop {
+                let stopping = stop.check().is_err();
+                let mut delivering = false;
                 let exit = if refresh_interrupt_window
                     || self.inner.eval.load(Ordering::Relaxed)
-                    || stop.check().is_err()
+                    || stopping
                 {
                     // Break out of the loop as soon as there is no pending exit
                     // and no pending refresh of the interrupt window.
                     let refresh_pending = refresh_interrupt_window && self.interrupt_window_stale;
-                    if !pending_exit && !refresh_pending {
+                    if stopping && undelivered {
+                        // Have KVM deliver the interrupts that it holds, which
+                        // also completes any pending exit, but read the LAPIC
+                        // timer first, so that the stopped VP's LAPIC state
+                        // reports an expired timer exactly (see `lapic_timer`).
+                        if self.timer_at_stop.is_none() {
+                            self.timer_at_stop = lapic_timer::TimerAtStop::read(&self.kvm);
+                        }
+                        delivering = true;
+                        self.runner.deliver_pending_interrupts()
+                    } else if !pending_exit && !refresh_pending {
                         self.inner.eval.store(false, Ordering::Relaxed);
                         break;
+                    } else {
+                        // Complete the current exit.
+                        self.runner.complete_exit()
                     }
-                    // Complete the current exit.
-                    self.runner.complete_exit()
                 } else {
                     // Run the VP.
+                    undelivered = true;
+                    self.timer_at_stop = None;
                     self.runner.run()
                 };
                 // KVM reports the interrupt window for the current VP state
@@ -1816,6 +2023,13 @@ impl<'p> Processor for KvmProcessor<'p> {
                     kvm::Exit::Interrupted => {
                         tracing::trace!("interrupted");
                         pending_exit = false;
+                        if delivering {
+                            // KVM must deliver again if it may have recorded
+                            // an expiry of the LAPIC timer only since.
+                            undelivered = self.timer_at_stop.as_mut().is_some_and(|timer| {
+                                timer.await_expiry(&self.kvm, self.partition.lapic_preemption_timer)
+                            });
+                        }
                     }
                     kvm::Exit::InterruptWindow => {
                         self.deliver_pic_interrupt(dev)
@@ -1980,8 +2194,8 @@ impl<'p> Processor for KvmProcessor<'p> {
                         dr6,
                         dr7,
                     } => {
-                        if dr6 & x86defs::DR6_BREAKPOINT_MASK != 0 {
-                            let i = dr6.trailing_zeros() as usize;
+                        if let Some(i) = (dr6 & x86defs::DR6_BREAKPOINT_MASK).lowest_one() {
+                            let i = i as usize;
                             let bp = HardwareBreakpoint::from_dr7(dr7, self.guest_debug_db[i], i);
                             return Err(VpHaltReason::HwBreak(bp));
                         } else if dr6 & x86defs::DR6_SINGLE_STEP != 0 {
@@ -2052,9 +2266,12 @@ impl<'p> Processor for KvmProcessor<'p> {
 
     fn flush_async_requests(&mut self) {}
 
+    fn has_pending_init_sipi(&mut self) -> Result<bool, KvmError> {
+        init_sipi::has_pending_init_sipi(&self.kvm)
+    }
+
     fn reset(&mut self) -> Result<(), impl std::error::Error + Send + Sync + 'static> {
-        let vp_info = self.inner.vp_info;
-        self.access_state(Vtl::Vtl0).reset_all(&vp_info)
+        self.reset_state()
     }
 
     fn access_state(&mut self, vtl: Vtl) -> Self::StateAccess<'_> {
@@ -2188,5 +2405,518 @@ impl GuestEventPort for KvmGuestEventPort {
 impl SignalMsi for KvmPartitionInner {
     fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
         self.request_msi(MsiRequest { address, data });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KvmMsi;
+    use super::check_xsave_layout;
+    use super::kvm_recommends_hyperv_apic_msrs;
+    use super::partition_capabilities;
+    use hvdef::HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION;
+    use hvdef::HV_CPUID_FUNCTION_MS_HV_FEATURES;
+    use hvdef::HvEnlightenmentInformation;
+    use test_with_tracing::test;
+    use virt::CpuidLeaf;
+    use virt::CpuidLeafSet;
+    use virt::irqcon::MsiRequest;
+    use virt::x86::X86PartitionCapabilities;
+    use virt::x86::X86PartitionCapabilitiesError as Error;
+    use vm_topology::processor::TopologyBuilder;
+    use vm_topology::processor::x86::X2ApicState;
+
+    /// Returns the CPUID of a CPU with XSAVE whose components from 2 are
+    /// `(size, offset)`.
+    fn xsave_cpuid(components: &[(u32, u32)]) -> CpuidLeafSet {
+        let mut leaves = vec![
+            CpuidLeaf::new(0, [0xd, 0x756e_6547, 0x6c65_746e, 0x4965_6e69]),
+            CpuidLeaf::new(1, [0, 0, (1 << 26) | (1 << 21), 0]),
+            CpuidLeaf::new(0xd, [(1 << (components.len() + 2)) - 1, 0, u32::MAX, 0]).indexed(0),
+        ];
+        leaves.extend((2..).zip(components).map(|(index, &(size, offset))| {
+            CpuidLeaf::new(0xd, [size, offset, 0, 0]).indexed(index)
+        }));
+        CpuidLeafSet::new(leaves)
+    }
+
+    /// Returns the capabilities that a partition has with the XSAVE layout
+    /// `components`, of a time ABI partition if `time_abi`.
+    fn capabilities(
+        components: &[(u32, u32)],
+        time_abi: bool,
+    ) -> Result<X86PartitionCapabilities, Error> {
+        let topology = TopologyBuilder::new_x86()
+            .x2apic(X2ApicState::Supported)
+            .build(1)
+            .unwrap();
+        partition_capabilities(&topology, &xsave_cpuid(components), time_abi)
+    }
+
+    #[test]
+    fn partitions_hold_the_xsave_layouts_that_cpus_describe() {
+        // No XSAVE components, and a component that ends at the end of KVM's
+        // buffer.
+        for time_abi in [false, true] {
+            for components in [&[][..], &[(64, 4096 - 64)][..]] {
+                capabilities(components, time_abi).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn partitions_hold_the_xsave_layouts_of_the_pinned_profiles() {
+        let topology = TopologyBuilder::new_x86()
+            .x2apic(X2ApicState::Supported)
+            .build(1)
+            .unwrap();
+        for profile in cpu_profile::pinned_profiles() {
+            let effective = virt::time_abi::cpuid::effective_cpuid(profile, &topology).unwrap();
+            let cpuid = virt::time_abi::cpuid::backend_cpuid(&effective);
+            partition_capabilities(&topology, &cpuid, true)
+                .unwrap_or_else(|error| panic!("{}: {error}", profile.id()));
+        }
+    }
+
+    #[test]
+    fn partitions_refuse_the_xsave_layouts_that_kvm_cannot_hold() {
+        for time_abi in [false, true] {
+            // A component that ends past KVM's buffer, or past 2^32 bytes.
+            let error = capabilities(&[(64, 4096 - 63)], time_abi).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::XSaveLengthTooLarge {
+                        required: 4097,
+                        supported: 4096
+                    }
+                ),
+                "{error}"
+            );
+            let error = capabilities(&[(0x100, 0xffff_ff00)], time_abi).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::XSaveLengthTooLarge {
+                        required: u32::MAX,
+                        supported: 4096
+                    }
+                ),
+                "{error}"
+            );
+
+            // A compact length that is not in whole words.
+            let error = capabilities(&[(4, 576)], time_abi).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::XSaveLengthTooSmall {
+                        advertised: 580,
+                        required: 584
+                    }
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn xsave_layout_needs_a_compact_length_that_holds_its_components() {
+        // A compact length that is short of the legacy area and the header,
+        // not in whole words, or short of the components.
+        for (components, compact_len, required) in [
+            (&[][..], 0, 576),
+            (&[][..], 575, 576),
+            (&[][..], 577, 584),
+            (&[][..], u32::MAX, u32::MAX),
+            (&[(64, 576)][..], 632, 640),
+        ] {
+            let mut caps = capabilities(components, false).unwrap();
+            caps.xsave.compact_len = compact_len;
+            let error = check_xsave_layout(&caps).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::XSaveLengthTooSmall { advertised, required: r }
+                        if advertised == compact_len && r == required
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_recommends_apic_msrs_when_kvm_does() {
+        let recommendation =
+            u128::from(HvEnlightenmentInformation::new().with_use_apic_msrs(true)) as u32;
+        let other_enlightenment =
+            u128::from(HvEnlightenmentInformation::new().with_deprecate_auto_eoi(true)) as u32;
+
+        // A missing enlightenment-information leaf is not a recommendation.
+        assert!(!kvm_recommends_hyperv_apic_msrs(&[]));
+
+        // test various combinations of CPUID entries
+        for (function, eax, expected) in [
+            // The correct leaf without the recommendation bit must be rejected.
+            (HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION, 0, false),
+            // Other enlightenment bits must not be mistaken for this recommendation.
+            (
+                HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION,
+                other_enlightenment,
+                false,
+            ),
+            // The recommendation bit is meaningful only in the correct leaf.
+            (HV_CPUID_FUNCTION_MS_HV_FEATURES, recommendation, false),
+            // The correct leaf with the recommendation bit must be accepted.
+            (
+                HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION,
+                recommendation,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                kvm_recommends_hyperv_apic_msrs(&[kvm::kvm_cpuid_entry2 {
+                    function,
+                    eax,
+                    ..Default::default()
+                }]),
+                expected
+            );
+        }
+
+        // The search must continue when the relevant leaf is not first.
+        assert!(kvm_recommends_hyperv_apic_msrs(&[
+            kvm::kvm_cpuid_entry2 {
+                function: HV_CPUID_FUNCTION_MS_HV_FEATURES,
+                eax: recommendation,
+                ..Default::default()
+            },
+            kvm::kvm_cpuid_entry2 {
+                function: HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION,
+                eax: recommendation,
+                ..Default::default()
+            },
+        ]));
+    }
+
+    /// Returns the MSI request that has the given fields, in the layout of the
+    /// Intel SDM's message address and data registers (Vol. 3A, 11.11): the
+    /// destination ID in bits 19:12 of the address, with the destination mode
+    /// in bit 2 and the redirection hint in bit 3, which only lowest priority
+    /// sets; and the vector in bits 7:0 of the data, the delivery mode in bits
+    /// 10:8, the level in bit 14, and the trigger mode in bit 15. The
+    /// destination mode is also in bit 11 of the data, as the IO-APIC's
+    /// conversion of a redirection entry leaves it.
+    fn msi_request(
+        mode: u8,
+        trigger_level: bool,
+        assert: bool,
+        logical: bool,
+        destination: u8,
+        vector: u8,
+    ) -> MsiRequest {
+        let address = 0xfee0_0000
+            | u32::from(destination) << 12
+            | u32::from(mode == 1) << 3
+            | u32::from(logical) << 2;
+        let data = u32::from(vector)
+            | u32::from(mode) << 8
+            | u32::from(logical) << 11
+            | u32::from(assert) << 14
+            | u32::from(trigger_level) << 15;
+        MsiRequest {
+            address: address.into(),
+            data,
+        }
+    }
+
+    /// Every request in the delivery mode `mode` that has a combination of the
+    /// trigger mode, the level, the destination mode, a destination, and a
+    /// vector, from the values that the tests cover: both of each flag, and
+    /// the lowest, a middle, and the highest destination and vector.
+    fn msi_requests(mode: u8) -> Vec<MsiRequest> {
+        let mut requests = Vec::new();
+        for trigger_level in [false, true] {
+            for assert in [false, true] {
+                for logical in [false, true] {
+                    for destination in [0, 5, 0xff] {
+                        for vector in [0, 0x40, 0xff] {
+                            requests.push(msi_request(
+                                mode,
+                                trigger_level,
+                                assert,
+                                logical,
+                                destination,
+                                vector,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        requests
+    }
+
+    #[test]
+    fn kvm_does_not_get_the_reserved_remote_read_delivery_mode() {
+        // KVM takes delivery mode 011 as its paravirtual kick, which sets a
+        // wake-up that the saved state cannot hold, so no request in it may
+        // reach KVM, by an MSI, an IO-APIC route, or an irqfd route.
+        for request in msi_requests(3) {
+            assert!(KvmMsi::new(request).is_none(), "{request:x?} reaches KVM");
+        }
+    }
+
+    #[test]
+    fn kvm_gets_every_other_delivery_mode_unchanged() {
+        // Every other mode reaches KVM as it did, and the message that KVM
+        // takes is the request itself. That includes 110, which the Intel SDM
+        // also reserves for an MSI and KVM takes as a startup IPI, which
+        // `has_pending_init_sipi` covers and the INIT and SIPI contract tests
+        // send as an MSI.
+        for mode in [0, 1, 2, 4, 5, 6, 7] {
+            for request in msi_requests(mode) {
+                let msi = KvmMsi::new(request).unwrap_or_else(|| panic!("{request:x?} is dropped"));
+                assert_eq!(
+                    (msi.address_lo, msi.address_hi, msi.data),
+                    (request.address as u32, 0, request.data),
+                    "{request:x?}"
+                );
+            }
+        }
+    }
+}
+
+/// Tests against the host's KVM, with a real-mode guest that halts.
+#[cfg(test)]
+mod kvm_tests {
+    use super::KvmMsi;
+    use super::test_guest::GuestRam;
+    use kvm::Exit;
+    use kvm::Kvm;
+    use kvm::Partition;
+    use kvm::VmType;
+    use kvm::kvm_cpuid_entry2;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use test_with_tracing::test;
+    use virt::irqcon::DeliveryMode;
+    use virt::irqcon::MsiRequest;
+
+    const CODE_GPA: u64 = 0x1000;
+    const WOKE_PORT: u8 = 0x80;
+    /// Enabled, in x2APIC mode, and the BSP flag.
+    const APIC_BASE: u64 = 0xfee0_0d00;
+
+    /// Gives KVM an MSI that has this address, high address, and data.
+    fn send_msi(partition: &Partition, address_lo: u32, address_hi: u32, data: u32) {
+        partition
+            .request_msi(&kvm::kvm_msi {
+                address_lo,
+                address_hi,
+                data,
+                flags: 0,
+                devid: 0,
+                pad: [0; 12],
+            })
+            .unwrap();
+    }
+
+    /// Runs a VP at `cli; hlt; out WOKE_PORT, al; jmp hlt` for 300 ms, after
+    /// `send` has sent it an interrupt, and returns how many times it got past
+    /// its HLT. With IF clear, only a wake-up that KVM keeps outside the
+    /// interrupts, such as the paravirtual kick, gets it past an HLT, and KVM
+    /// does not report that wake-up in the VP's MP state, which stays runnable.
+    fn hlt_wakeups(send: impl FnOnce(&Partition)) -> usize {
+        kvm::init();
+        let mut partition = Kvm::new().unwrap().new_vm(VmType::Default).unwrap();
+        partition.enable_split_irqchip(24).unwrap();
+        partition.enable_x2apic_api().unwrap();
+        partition.add_vp(0).unwrap();
+        let ram = GuestRam::new(&partition, 0x10000);
+        ram.write(CODE_GPA, &[0xfa, 0xf4, 0xe6, WOKE_PORT, 0xeb, 0xfb]);
+
+        let vp = partition.vp(0);
+        // Enumerate the x2APIC, enable it, and software-enable the LAPIC, so
+        // that a fixed interrupt is held for the VP and not dropped.
+        vp.set_cpuid(&[kvm_cpuid_entry2 {
+            function: 1,
+            ecx: 1 << 21,
+            ..Default::default()
+        }])
+        .unwrap();
+        vp.set_msrs(&[(x86defs::X86X_MSR_APIC_BASE, APIC_BASE)])
+            .unwrap();
+        let mut page = [0; 1024];
+        vp.get_lapic(&mut page).unwrap();
+        page[0xf0..0xf4].copy_from_slice(&0x1ffu32.to_le_bytes());
+        vp.set_lapic(&page).unwrap();
+        let mut sregs = vp.get_sregs().unwrap();
+        sregs.cs.selector = 0;
+        sregs.cs.base = 0;
+        vp.set_sregs(&sregs).unwrap();
+        vp.set_regs(&kvm::kvm_regs {
+            rip: CODE_GPA,
+            rsp: 0x8000,
+            rflags: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        send(&partition);
+
+        let stop = AtomicBool::new(false);
+        let mut runner = vp.runner();
+        let mut wakeups = 0;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::Relaxed);
+                partition.vp(0).force_exit();
+            });
+            while !stop.load(Ordering::Relaxed) {
+                match runner.run().unwrap() {
+                    Exit::Interrupted => {}
+                    Exit::IoOut { port, .. } if port == u16::from(WOKE_PORT) => wakeups += 1,
+                    exit => panic!("unexpected exit: {exit:?}"),
+                }
+            }
+        });
+        wakeups
+    }
+
+    #[test]
+    #[ignore = "requires /dev/kvm"]
+    fn a_remote_read_msi_does_not_make_the_next_hlt_return() {
+        // The MSI as the VMM gives it to KVM, if it does.
+        let through_the_vmm = |mode| {
+            move |partition: &Partition| {
+                let request = MsiRequest::new_x86(mode, 0, false, 0x40, false);
+                if let Some(msi) = KvmMsi::new(request) {
+                    send_msi(partition, msi.address_lo, msi.address_hi, msi.data);
+                }
+            }
+        };
+
+        // Nothing wakes the VP, and neither does a fixed interrupt, which the
+        // clear IF holds off.
+        assert_eq!(hlt_wakeups(|_| {}), 0);
+        assert_eq!(hlt_wakeups(through_the_vmm(DeliveryMode::FIXED)), 0);
+
+        // KVM gets no remote-read MSI from the VMM, so the VP stays halted.
+        assert_eq!(
+            hlt_wakeups(through_the_vmm(DeliveryMode::REMOTE_READ)),
+            0,
+            "the VP got past its HLT after a remote-read MSI"
+        );
+
+        // The same message given to KVM as it is does get the VP past one HLT,
+        // which shows that the test sees the wake-up.
+        assert_eq!(
+            hlt_wakeups(|partition| send_msi(partition, 0xfee0_0000, 0, (3 << 8) | 0x40)),
+            1
+        );
+    }
+}
+
+/// Tests against the host's KVM, with a partition built as a VMM builds one,
+/// whose CPUID can name another vendor than the host's.
+#[cfg(test)]
+mod vendor_kvm_tests {
+    use crate::Kvm;
+    use guestmem::GuestMemory;
+    use pal_async::DefaultPool;
+    use test_with_tracing::test;
+    use virt::BindProcessor;
+    use virt::CpuidLeaf;
+    use virt::Hypervisor;
+    use virt::PartitionConfig;
+    use virt::ProtoPartition;
+    use virt::ProtoPartitionConfig;
+    use vm_topology::memory::MemoryLayout;
+    use vm_topology::processor::TopologyBuilder;
+    use vmcore::vmtime::VmTime;
+    use vmcore::vmtime::VmTimeKeeper;
+    use x86defs::cpuid::Vendor;
+    use x86defs::vmx::Ia32FeatureControl;
+
+    const RAM_LEN: u64 = 0x10_0000;
+
+    /// Returns the vendor of the host's CPU, which KVM's supported CPUID names.
+    fn host_vendor() -> Vendor {
+        let leaf = kvm::Kvm::new()
+            .unwrap()
+            .supported_cpuid()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.function == 0)
+            .unwrap();
+        Vendor::from_ebx_ecx_edx(leaf.ebx, leaf.ecx, leaf.edx)
+    }
+
+    /// Binds the VP of a partition whose CPUID names `vendor`, as a VMM's
+    /// CPUID leaves can, and returns the VP's IA32_FEATURE_CONTROL, or `None`
+    /// if KVM has no such MSR.
+    fn feature_control_after_bind(vendor: Vendor) -> Option<u64> {
+        DefaultPool::run_with(async |driver| {
+            let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+            let vmtime = keeper.builder().build(&driver).await.unwrap();
+            let topology = TopologyBuilder::new_x86().build(1).unwrap();
+            let mem_layout = MemoryLayout::new(RAM_LEN, &[], &[], &[], None).unwrap();
+            let guest_memory = GuestMemory::allocate(RAM_LEN as usize);
+            let (ebx, ecx, edx) = vendor.to_ebx_ecx_edx();
+            let (_partition, mut binders) = Kvm::new()
+                .unwrap()
+                .new_partition(ProtoPartitionConfig {
+                    processor_topology: &topology,
+                    hv_config: None,
+                    vmtime: &vmtime,
+                    isolation: virt::ProtoPartitionIsolation::None,
+                    nested_virt: false,
+                    user_mode_memory_faults: false,
+                    lazy_memory_registration: false,
+                    time_abi: None,
+                })
+                .unwrap()
+                .build(PartitionConfig {
+                    mem_layout: &mem_layout,
+                    guest_memory: &guest_memory,
+                    // The vendor of leaf 0, which keeps KVM's highest leaf.
+                    cpuid: &[CpuidLeaf::new(0, [0, ebx, ecx, edx]).masked([0, !0, !0, !0])],
+                    vtl0_alias_map: None,
+                    fault_resolver: None,
+                })
+                .unwrap();
+            let vp = binders[0].bind().unwrap();
+            let mut value = [0];
+            vp.kvm
+                .get_msrs(&[x86defs::X86X_IA32_MSR_FEATURE_CONTROL], &mut value)
+                .ok()
+                .map(|()| value[0])
+        })
+    }
+
+    /// A VP whose CPUID names Intel binds on any host. Where KVM runs on VMX,
+    /// as on an Intel host, the bind locks its IA32_FEATURE_CONTROL, without
+    /// VMX, which a partition without nested virtualization does not give the
+    /// guest. KVM on SVM, as on an AMD host, has no such MSR, and refuses a
+    /// write of it unless `kvm.ignore_msrs` is set, so the bind leaves it
+    /// alone there: it used to set it for every such VP, and failed on an AMD
+    /// host whose `kvm.ignore_msrs` is off, as it is by default.
+    #[test]
+    #[ignore = "requires /dev/kvm"]
+    fn a_vp_whose_cpuid_names_intel_binds_on_any_host() {
+        let feature_control = feature_control_after_bind(Vendor::INTEL);
+        if host_vendor().is_amd_compatible() {
+            // KVM refuses a read of the MSR, or reads it as 0 where
+            // `kvm.ignore_msrs` is set or where it lists the MSR, as under a
+            // hypervisor that lets the host read it.
+            assert_eq!(feature_control.unwrap_or(0), 0);
+        } else {
+            assert_eq!(
+                feature_control,
+                Some(Ia32FeatureControl::new().with_locked(true).into())
+            );
+        }
     }
 }

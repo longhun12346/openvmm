@@ -9,13 +9,7 @@
 #![expect(unsafe_code)]
 #![expect(clippy::undocumented_unsafe_blocks, clippy::missing_safety_doc)]
 
-mod apic;
-#[cfg(guest_arch = "x86_64")]
-mod cpu_contract;
 pub mod device;
-mod emu;
-#[cfg(guest_arch = "x86_64")]
-mod fingerprint;
 mod hypercalls;
 mod memory;
 #[cfg(guest_arch = "x86_64")]
@@ -33,10 +27,26 @@ mod vp;
 mod vp_state;
 mod vtl2;
 
+cfg_select! {
+    guest_arch = "x86_64" => {
+        mod apic;
+        mod cpu_contract;
+        mod emu;
+        mod fingerprint;
+        pub use fingerprint::cpu_fingerprint;
+        pub use fingerprint::profile_unlisted_cpuid;
+        use x86defs::cpuid::Vendor;
+        type InitialVpContext = hvdef::hypercall::InitialVpContextX64;
+    }
+    guest_arch = "aarch64" => {
+        pub use aarch64::WHP_PMU_GSIV;
+        use aarch64defs::Vendor;
+        type InitialVpContext = hvdef::hypercall::InitialVpContextArm64;
+    }
+}
+
 use crate::memory::vtl2_mapper::MappingState;
 use crate::memory::vtl2_mapper::ResetMappingState;
-#[cfg(guest_arch = "aarch64")]
-use aarch64defs::Vendor;
 use guestmem::DoorbellRegistration;
 use guestmem::GuestMemory;
 use hv1_emulator::hv::GlobalHv;
@@ -84,15 +94,6 @@ use vmcore::reference_time::ReferenceTimeSource;
 use vmcore::vmtime::VmTimeAccess;
 use vmcore::vmtime::VmTimeSource;
 use vp_state::WhpVpStateAccess;
-#[cfg(guest_arch = "x86_64")]
-use x86defs::cpuid::Vendor;
-
-#[cfg(guest_arch = "aarch64")]
-pub use aarch64::WHP_PMU_GSIV;
-#[cfg(guest_arch = "x86_64")]
-pub use fingerprint::cpu_fingerprint;
-#[cfg(guest_arch = "x86_64")]
-pub use fingerprint::profile_unlisted_cpuid;
 
 #[derive(Debug)]
 pub struct Whp {
@@ -287,6 +288,13 @@ struct PerVtlRunState {
     deliverability_notifications: HvDeliverabilityNotificationsRegister,
     // Only used when `hv` is `None`.
     vp_assist_page: u64,
+    /// The halt or idle suspend state that a restore of the VP's activity
+    /// wrote, which the VP's next run establishes again (see
+    /// `WhpProcessor::resuspend_restored_vp`). Dropped as soon as anything else
+    /// sets the VP's activity. Only used with the hypervisor's APIC.
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(debug)]
+    restored_suspend: Option<virt::x86::vp::MpState>,
 }
 
 impl PerVtlRunState {
@@ -307,6 +315,8 @@ impl PerVtlRunState {
             },
             deliverability_notifications: 0.into(),
             vp_assist_page: 0,
+            #[cfg(guest_arch = "x86_64")]
+            restored_suspend: None,
         }
     }
 
@@ -397,6 +407,8 @@ impl PerVtlRunState {
             hv,
             deliverability_notifications,
             vp_assist_page,
+            #[cfg(guest_arch = "x86_64")]
+            restored_suspend,
         } = self;
 
         #[cfg(guest_arch = "x86_64")]
@@ -408,11 +420,14 @@ impl PerVtlRunState {
             hv.reset(prot_access);
         }
 
-        #[cfg(guest_arch = "aarch64")]
         let _ = is_bsp;
 
         *deliverability_notifications = 0.into();
         *vp_assist_page = 0;
+        #[cfg(guest_arch = "x86_64")]
+        {
+            *restored_suspend = None;
+        }
     }
 }
 
@@ -430,11 +445,6 @@ impl WhpVp {
         }
     }
 }
-
-#[cfg(guest_arch = "x86_64")]
-type InitialVpContext = hvdef::hypercall::InitialVpContextX64;
-#[cfg(guest_arch = "aarch64")]
-type InitialVpContext = hvdef::hypercall::InitialVpContextArm64;
 
 /// Which hypercall is requesting that a VP's initial VTL context be set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -702,21 +712,21 @@ impl virt::Partition for WhpPartition {
         Some(self.with_vtl(minimum_vtl).clone())
     }
 
-    #[cfg(guest_arch = "x86_64")]
     fn as_signal_msi(&self, minimum_vtl: Vtl) -> Option<Arc<dyn pci_core::msi::SignalMsi>> {
-        Some(self.with_vtl(minimum_vtl).clone())
-    }
-
-    #[cfg(guest_arch = "aarch64")]
-    fn as_signal_msi(&self, minimum_vtl: Vtl) -> Option<Arc<dyn pci_core::msi::SignalMsi>> {
-        let v2m = match &self.inner.gic_msi {
-            vm_topology::processor::aarch64::GicMsiController::V2m(v2m) => v2m,
-            _ => return None,
-        };
-        let irqcon = self.with_vtl(minimum_vtl).clone() as Arc<dyn virt::irqcon::ControlGic>;
-        Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
-            v2m, irqcon,
-        )))
+        cfg_select! {
+            guest_arch = "x86_64" => Some(self.with_vtl(minimum_vtl).clone()),
+            guest_arch = "aarch64" => {{
+                let v2m = match &self.inner.gic_msi {
+                    vm_topology::processor::aarch64::GicMsiController::V2m(v2m) => v2m,
+                    _ => return None,
+                };
+                let irqcon =
+                    self.with_vtl(minimum_vtl).clone() as Arc<dyn virt::irqcon::ControlGic>;
+                Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
+                    v2m, irqcon,
+                )))
+            }}
+        }
     }
 
     fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
@@ -909,6 +919,9 @@ pub enum Error {
     TscFrequencyCpuid(#[from] virt::x86::tsc::TscFrequencyCpuidError),
     #[error("{0} is not supported on this architecture")]
     UnsupportedParameter(&'static str),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("saving or restoring {0} is not supported by WHP")]
+    UnsupportedState(&'static str),
     #[error("WHP does not support nested virtualization on this host")]
     NestedVirtUnsupported,
     #[error("nested_virt requires the in-hypervisor APIC")]
@@ -964,18 +977,14 @@ impl virt::Hypervisor for Whp {
     type Error = Error;
 
     fn platform_info(&self) -> virt::PlatformInfo {
-        #[cfg(guest_arch = "x86_64")]
-        {
-            virt::PlatformInfo {}
-        }
-        #[cfg(guest_arch = "aarch64")]
-        {
-            virt::PlatformInfo {
+        cfg_select! {
+            guest_arch = "x86_64" => virt::PlatformInfo {},
+            guest_arch = "aarch64" => virt::PlatformInfo {
                 platform_gsiv: Some(WHP_PMU_GSIV),
                 supports_gic_v3: true,
                 supports_its: false,
                 device_assignment_msi_iova: virt::DeviceAssignmentMsiIova::Unsupported,
-            }
+            },
         }
     }
 
@@ -1003,13 +1012,17 @@ impl virt::Hypervisor for Whp {
         let nested_virt = config.nested_virt;
 
         // Nested virt is x86-only.
-        #[cfg(guest_arch = "x86_64")]
-        if nested_virt && user_mode_apic {
-            return Err(Error::NestedVirtIncompatibleWithUserModeApic);
-        }
-        #[cfg(not(guest_arch = "x86_64"))]
-        if nested_virt {
-            return Err(Error::UnsupportedParameter("nested_virt"));
+        cfg_select! {
+            guest_arch = "x86_64" => {
+                if nested_virt && user_mode_apic {
+                    return Err(Error::NestedVirtIncompatibleWithUserModeApic);
+                }
+            }
+            _ => {
+                if nested_virt {
+                    return Err(Error::UnsupportedParameter("nested_virt"));
+                }
+            }
         }
 
         // The HV rejects the generic hypercall intercept on nested
@@ -1074,6 +1087,12 @@ pub fn is_available() -> Result<bool, Error> {
     whp::capabilities::hypervisor_present().for_op("query hypervisor presence")
 }
 
+/// Returns whether WHP can reset partitions with nested virtualization enabled.
+#[cfg(guest_arch = "x86_64")]
+pub fn is_nested_reset_available() -> bool {
+    whp::capabilities::reset_partition()
+}
+
 /// The prototype partition.
 pub struct WhpProtoPartition<'a> {
     vtl0: VtlPartition,
@@ -1089,19 +1108,21 @@ impl ProtoPartition for WhpProtoPartition<'_> {
     type ProcessorBinder = WhpProcessorBinder;
     type Error = Error;
 
-    #[cfg(guest_arch = "x86_64")]
     fn max_physical_address_size(&self) -> u8 {
-        virt::x86::max_physical_address_size_from_cpuid(&|eax, ecx| self.vtl0.cpuid(eax, ecx))
-    }
-
-    #[cfg(not(guest_arch = "x86_64"))]
-    fn max_physical_address_size(&self) -> u8 {
-        self.vtl0
-            .whp
-            .physical_address_width()
-            .unwrap()
-            .try_into()
-            .unwrap()
+        cfg_select! {
+            guest_arch = "x86_64" => {
+                virt::x86::max_physical_address_size_from_cpuid(&|eax, ecx| {
+                    self.vtl0.cpuid(eax, ecx)
+                })
+            }
+            _ => self
+                .vtl0
+                .whp
+                .physical_address_width()
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        }
     }
 
     fn supports_memory_fault_resolution(&self) -> bool {
@@ -1387,67 +1408,79 @@ impl WhpPartitionInner {
             })
             .collect();
 
-        #[cfg(guest_arch = "x86_64")]
-        let caps = {
-            let mut lookup =
-                |function, index| cpuid.result(function, index, &vtl0.cpuid(function, index));
-            let caps = if time_abi.is_some() {
-                // The time ABI identity must not make the partition look like
-                // an hv1 or KVM-clock guest, so its capabilities ignore the
-                // hypervisor range.
-                virt::x86::X86PartitionCapabilities::from_cpuid(
-                    proto_config.processor_topology,
-                    &mut virt::time_abi::identity::capabilities_cpuid(&mut lookup),
-                )
-            } else {
-                virt::x86::X86PartitionCapabilities::from_cpuid(
-                    proto_config.processor_topology,
-                    &mut lookup,
-                )
-            };
-            let mut caps = caps.map_err(Error::Capabilities)?;
-            caps.can_freeze_time = true;
-            caps.xsaves_state_bv_broken = true;
-            caps.dr6_tsx_broken = true;
-            caps.nested_virt = nested_virt;
-            if time_abi.is_some() && caps.hv1 {
-                return Err(virt::time_abi::TimeAbiError::new(
-                    virt::time_abi::TimeAbiCode::IdentityRouting,
-                    "the time ABI partition capabilities include hv1",
-                )
-                .into());
-            }
-            caps
-        };
-        let vendor = match whp::capabilities::processor_vendor().for_op("get processor vendor")? {
-            #[cfg(guest_arch = "x86_64")]
-            whp::abi::WHvProcessorVendorIntel => Vendor::INTEL,
-            #[cfg(guest_arch = "x86_64")]
-            whp::abi::WHvProcessorVendorAmd => Vendor::AMD,
-            #[cfg(guest_arch = "x86_64")]
-            whp::abi::WHvProcessorVendorHygon => Vendor::HYGON,
-            #[cfg(guest_arch = "aarch64")]
-            whp::abi::WHvProcessorVendorArm => Vendor::ARM,
-            _ => panic!("unsupported processor vendor"),
+        let processor_vendor =
+            whp::capabilities::processor_vendor().for_op("get processor vendor")?;
+        let vendor = cfg_select! {
+            guest_arch = "x86_64" => match processor_vendor {
+                whp::abi::WHvProcessorVendorIntel => Vendor::INTEL,
+                whp::abi::WHvProcessorVendorAmd => Vendor::AMD,
+                whp::abi::WHvProcessorVendorHygon => Vendor::HYGON,
+                _ => panic!("unsupported processor vendor"),
+            },
+            guest_arch = "aarch64" => match processor_vendor {
+                whp::abi::WHvProcessorVendorArm => Vendor::ARM,
+                _ => panic!("unsupported processor vendor"),
+            },
         };
 
-        #[cfg(guest_arch = "aarch64")]
-        let caps = {
-            let features =
-                whp::capabilities::processor_features().for_op("get processor features")?;
-            virt::aarch64::Aarch64PartitionCapabilities {
-                isolation: IsolationType::None,
-                supports_aarch32_el0: features
-                    .bank0
-                    .is_set(whp::abi::WHV_PROCESSOR_FEATURES::El0Aarch32),
-                vendor,
-            }
+        let caps = cfg_select! {
+            guest_arch = "x86_64" => {{
+                let mut lookup =
+                    |function, index| cpuid.result(function, index, &vtl0.cpuid(function, index));
+                let caps = if time_abi.is_some() {
+                    // The time ABI identity must not make the partition look like
+                    // an hv1 or KVM-clock guest, so its capabilities ignore the
+                    // hypervisor range.
+                    virt::x86::X86PartitionCapabilities::from_cpuid(
+                        proto_config.processor_topology,
+                        &mut virt::time_abi::identity::capabilities_cpuid(&mut lookup),
+                    )
+                } else {
+                    virt::x86::X86PartitionCapabilities::from_cpuid(
+                        proto_config.processor_topology,
+                        &mut lookup,
+                    )
+                };
+                let mut caps = caps.map_err(Error::Capabilities)?;
+                caps.can_freeze_time = true;
+                caps.tsc_deadline &= matches!(vtl0.lapic, LocalApicKind::Offloaded);
+                // The hypervisor leaves a guest's accesses of AMD's OSVW MSRs to
+                // the VMM, which reads them as 0 and refuses writes, so the VP
+                // holds no OSVW state to save.
+                caps.osvw = false;
+                caps.xsaves_state_bv_broken = true;
+                caps.dr6_tsx_broken = true;
+                caps.nested_virt = nested_virt;
+                if time_abi.is_some() && caps.hv1 {
+                    return Err(virt::time_abi::TimeAbiError::new(
+                        virt::time_abi::TimeAbiCode::IdentityRouting,
+                        "the time ABI partition capabilities include hv1",
+                    )
+                    .into());
+                }
+                caps
+            }}
+            guest_arch = "aarch64" => {{
+                let features =
+                    whp::capabilities::processor_features().for_op("get processor features")?;
+                virt::aarch64::Aarch64PartitionCapabilities {
+                    isolation: IsolationType::None,
+                    supports_aarch32_el0: features
+                        .bank0
+                        .is_set(whp::abi::WHV_PROCESSOR_FEATURES::El0Aarch32),
+                    vendor,
+                }
+            }}
         };
 
         let hvstate = if proto_config.hv_config.is_some() {
             if vtl0.hypervisor_enlightened {
                 Hv1State::Offloaded
             } else {
+                // x86_64 already queried the TSC frequency for its CPUID
+                // leaves.
+                #[cfg(guest_arch = "aarch64")]
+                let tsc_frequency = vtl0.whp.tsc_frequency().for_op("get tsc frequency")?;
                 let ref_time = ReferenceTimeSource::new(VmTimeReferenceTimeSource::new(
                     proto_config.vmtime.clone(),
                 ));
@@ -1614,26 +1647,28 @@ impl VtlPartition {
                 .as_ref()
                 .is_some_and(|_| !offload_enlightenments);
 
-        #[cfg(guest_arch = "x86_64")]
-        let lapic = if user_mode_apic {
-            let x2apic_capable = !matches!(
-                config.processor_topology.apic_mode(),
-                vm_topology::processor::x86::ApicMode::XApic
-            );
-            if x2apic_capable {
-                // Needed to set the x2apic bit.
-                extended_exits |= whp::abi::WHV_EXTENDED_VM_EXITS::X64CpuidExit;
+        let lapic = cfg_select! {
+            guest_arch = "x86_64" => {
+                if user_mode_apic {
+                    let x2apic_capable = !matches!(
+                        config.processor_topology.apic_mode(),
+                        vm_topology::processor::x86::ApicMode::XApic
+                    );
+                    if x2apic_capable {
+                        // Needed to set the x2apic bit.
+                        extended_exits |= whp::abi::WHV_EXTENDED_VM_EXITS::X64CpuidExit;
+                    }
+                    let lapic = virt_support_apic::LocalApicSet::builder()
+                        .x2apic_capable(x2apic_capable)
+                        .hyperv_enlightenments(config.hv_config.is_some())
+                        .build();
+                    LocalApicKind::Emulated(lapic)
+                } else {
+                    LocalApicKind::Offloaded
+                }
             }
-            let lapic = virt_support_apic::LocalApicSet::builder()
-                .x2apic_capable(x2apic_capable)
-                .hyperv_enlightenments(config.hv_config.is_some())
-                .build();
-            LocalApicKind::Emulated(lapic)
-        } else {
-            LocalApicKind::Offloaded
+            guest_arch = "aarch64" => LocalApicKind::Offloaded,
         };
-        #[cfg(guest_arch = "aarch64")]
-        let lapic = LocalApicKind::Offloaded;
 
         let mut whp_config = whp::PartitionConfig::new().for_op("create partition")?;
 
@@ -1653,21 +1688,20 @@ impl VtlPartition {
             .transpose()?;
 
         #[cfg(guest_arch = "x86_64")]
-        if nested_virt {
-            match whp_config.set_property(whp::PartitionProperty::NestedVirtualization(true)) {
-                Ok(_) => {}
-                Err(whp::WHvError::WHV_E_UNKNOWN_PROPERTY) => {
-                    return Err(Error::NestedVirtUnsupported);
-                }
-                Err(err) => {
-                    return Err(err).for_op("enable nested virtualization");
-                }
-            }
-        }
-
-        #[cfg(guest_arch = "x86_64")]
         {
             use vm_topology::processor::x86::ApicMode;
+
+            if nested_virt {
+                match whp_config.set_property(whp::PartitionProperty::NestedVirtualization(true)) {
+                    Ok(_) => {}
+                    Err(whp::WHvError::WHV_E_UNKNOWN_PROPERTY) => {
+                        return Err(Error::NestedVirtUnsupported);
+                    }
+                    Err(err) => {
+                        return Err(err).for_op("enable nested virtualization");
+                    }
+                }
+            }
 
             let apic_mode = if !user_mode_apic {
                 match config.processor_topology.apic_mode() {
@@ -1797,26 +1831,26 @@ impl VtlPartition {
                         | F::SignalEvents
                         | F::RetargetDeviceInterrupt;
 
-                    #[cfg(guest_arch = "x86_64")]
-                    {
-                        features.bank0 |= F::TbFlushHypercalls
-                            | F::AccessGuestIdleReg
-                            | F::AccessFrequencyRegs
-                            | F::EnableExtendedGvaRangesForFlushVirtualAddressList;
-                    }
+                    cfg_select! {
+                        guest_arch = "x86_64" => {
+                            features.bank0 |= F::TbFlushHypercalls
+                                | F::AccessGuestIdleReg
+                                | F::AccessFrequencyRegs
+                                | F::EnableExtendedGvaRangesForFlushVirtualAddressList;
+                        }
+                        guest_arch = "aarch64" => {
+                            features.bank0 |=
+                                F::AccessVpRegs | F::SyncContext | F::TbFlushHypercalls;
 
-                    #[cfg(guest_arch = "aarch64")]
-                    {
-                        features.bank0 |= F::AccessVpRegs | F::SyncContext | F::TbFlushHypercalls;
-
-                        // Opt into delivery of the system-reset intercept family
-                        // (PSCI SYSTEM_OFF2/hibernate, SYSTEM_RESET2) when the
-                        // hypervisor advertises it.
-                        if supported_synth_features
-                            .bank0
-                            .is_set(F::InterceptSystemReset)
-                        {
-                            features.bank0 |= F::InterceptSystemReset;
+                            // Opt into delivery of the system-reset intercept family
+                            // (PSCI SYSTEM_OFF2/hibernate, SYSTEM_RESET2) when the
+                            // hypervisor advertises it.
+                            if supported_synth_features
+                                .bank0
+                                .is_set(F::InterceptSystemReset)
+                            {
+                                features.bank0 |= F::InterceptSystemReset;
+                            }
                         }
                     }
 
@@ -2017,13 +2051,12 @@ impl<'a> hv1_emulator::VtlProtectAccess for WhpNoVtlProtections<'a> {
         gpn: u64,
         _check_perms: hvdef::HvMapGpaFlags,
         _new_perms: Option<hvdef::HvMapGpaFlags>,
-    ) -> Result<guestmem::LockedPages, hvdef::HvError> {
+    ) -> Result<guestmem::UserLockedPages, hvdef::HvError> {
         // Overlay pages are written through the returned locked pages, so lock
         // them for write.
-        Ok(self
-            .0
-            .lock_gpns(guestmem::AccessType::Write, false, &[gpn])
-            .unwrap())
+        self.0
+            .lock_user_gpns(guestmem::AccessType::Write, &[gpn])
+            .map_err(|_| hvdef::HvError::OperationDenied)
     }
 
     fn unlock_overlay_page(&mut self, _gpn: u64) -> Result<(), hvdef::HvError> {
@@ -2160,10 +2193,14 @@ impl<'p> virt::Processor for WhpProcessor<'p> {
 
 impl virt::Hv1 for WhpPartition {
     type Error = Error;
-    #[cfg(guest_arch = "x86_64")]
-    type Device = virt::x86::apic_software_device::ApicSoftwareDevice;
-    #[cfg(guest_arch = "aarch64")]
-    type Device = virt::aarch64::gic_software_device::GicSoftwareDevice;
+    cfg_select! {
+        guest_arch = "x86_64" => {
+            type Device = virt::x86::apic_software_device::ApicSoftwareDevice;
+        }
+        guest_arch = "aarch64" => {
+            type Device = virt::aarch64::gic_software_device::GicSoftwareDevice;
+        }
+    }
 
     fn reference_time_source(&self) -> Option<ReferenceTimeSource> {
         match &self.inner.hvstate {

@@ -172,7 +172,7 @@ pub struct TimeAbiRestorePreflight {
     pub cpu_profile: String,
 }
 
-/// Runs the time ABI's restore preflight on a version 6 machine contract: it
+/// Runs the time ABI's restore preflight on a machine contract: it
 /// checks the time ABI records, the backend, the CPU profile and host CPU
 /// generation, and the downtime against the destination host's identity and
 /// clocks.
@@ -282,7 +282,7 @@ pub(super) mod tests {
 
     pub(in crate::snapshot) fn test_time_contract() -> SnapshotTimeContract {
         SnapshotTimeContract {
-            time_abi_version: 1,
+            time_abi_version: TIME_ABI_VERSION,
             tsc_frequency_hz: 2_100_000_000,
             tsc_tolerance_ppm: 250,
             apic_frequency_hz: rate::LAPIC_HZ_HYPERV,
@@ -293,7 +293,7 @@ pub(super) mod tests {
             host_id: vec![1; 16],
             host_boot_id: vec![2; 16],
             capture_generation: 3,
-            vm_time_cut_to_anchor_ns: Some(200),
+            vm_time_cut_to_anchor_ns: 200,
         }
     }
 
@@ -383,7 +383,9 @@ pub(super) mod tests {
     #[test]
     fn time_contract_rules() {
         validate_time_contract(&test_time_contract()).unwrap();
-        let mutations: [(fn(&mut SnapshotTimeContract), TimeAbiCode); 8] = [
+        let mutations: [(fn(&mut SnapshotTimeContract), TimeAbiCode); 9] = [
+            // A snapshot of any other time ABI version must be recaptured.
+            (|c| c.time_abi_version = 0, TimeAbiCode::ManifestTime),
             (|c| c.time_abi_version = 2, TimeAbiCode::ManifestTime),
             (|c| c.tsc_tolerance_ppm = 251, TimeAbiCode::ManifestTime),
             (|c| c.tsc_frequency_hz = 100, TimeAbiCode::ManifestTime),
@@ -420,17 +422,41 @@ pub(super) mod tests {
 
     #[test]
     fn vm_time_downtime_starts_at_the_saved_cut() {
+        use virt::time_abi::downtime::MAX_DOWNTIME_NS;
+
         let contract = test_time_contract();
         assert_eq!(contract.vm_time_downtime_ns(1_000).unwrap(), 1_200);
 
-        let mut legacy = contract.clone();
-        legacy.vm_time_cut_to_anchor_ns = None;
-        assert_eq!(legacy.vm_time_downtime_ns(1_000).unwrap(), 1_000);
-
-        let mut excessive = contract;
-        excessive.vm_time_cut_to_anchor_ns = Some(virt::time_abi::downtime::MAX_DOWNTIME_NS);
+        // D + Q is bounded inclusively, like D, and a sum beyond 64 bits is
+        // excessive too.
+        let cut = contract.vm_time_cut_to_anchor_ns;
         assert_eq!(
-            excessive.vm_time_downtime_ns(1).unwrap_err().code,
+            contract.vm_time_downtime_ns(MAX_DOWNTIME_NS - cut).unwrap(),
+            MAX_DOWNTIME_NS
+        );
+        for anchor_downtime_ns in [MAX_DOWNTIME_NS - cut + 1, MAX_DOWNTIME_NS, u64::MAX] {
+            assert_eq!(
+                contract
+                    .vm_time_downtime_ns(anchor_downtime_ns)
+                    .unwrap_err()
+                    .code,
+                TimeAbiCode::DowntimeExcessive,
+                "{anchor_downtime_ns}"
+            );
+        }
+
+        // Q alone may reach the bound, which leaves no room for D.
+        let mut longest = contract.clone();
+        longest.vm_time_cut_to_anchor_ns = MAX_DOWNTIME_NS;
+        validate_time_contract(&longest).unwrap();
+        assert_eq!(
+            longest.vm_time_downtime_ns(1).unwrap_err().code,
+            TimeAbiCode::DowntimeExcessive
+        );
+        let mut excessive = contract;
+        excessive.vm_time_cut_to_anchor_ns = MAX_DOWNTIME_NS + 1;
+        assert_eq!(
+            code(validate_time_contract(&excessive)),
             TimeAbiCode::DowntimeExcessive
         );
     }
@@ -502,7 +528,7 @@ pub(super) mod tests {
         assert_eq!(record.identity.clock, HostClockKind::LinuxBoottime);
     }
 
-    fn version_6_manifest() -> SnapshotManifest {
+    fn time_abi_manifest() -> SnapshotManifest {
         let mut manifest = crate::snapshot::tests::test_manifest();
         manifest.machine_contract = Some(crate::snapshot::microvm::test_machine_contract());
         manifest
@@ -518,28 +544,28 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn version_6_manifest_is_accepted() {
-        let manifest = version_6_manifest();
-        assert_eq!(manifest.version, 6);
-        assert_eq!(manifest.format_magic, b"OPENVMM_SNAPSHOT_V6\0");
+    fn time_abi_manifest_is_accepted() {
+        let manifest = time_abi_manifest();
+        assert_eq!(manifest.version, crate::snapshot::MANIFEST_VERSION);
+        assert_eq!(manifest.format_magic, b"OPENVMM_SNAPSHOT_V2\0");
         validate(&manifest).unwrap();
     }
 
     #[test]
-    fn version_6_manifest_requires_records() {
-        let mut manifest = version_6_manifest();
+    fn time_abi_manifest_requires_records() {
+        let mut manifest = time_abi_manifest();
         manifest.machine_contract.as_mut().unwrap().time = None;
         let err = validate(&manifest).unwrap_err().to_string();
         assert!(err.contains("[E_MANIFEST_TIME]"), "{err}");
 
-        let mut manifest = version_6_manifest();
+        let mut manifest = time_abi_manifest();
         manifest.machine_contract.as_mut().unwrap().cpu_profile = None;
         let err = validate(&manifest).unwrap_err().to_string();
         assert!(err.contains("[E_MANIFEST_TIME]"), "{err}");
 
         // A manifest without a machine contract is a regular VM's; a microVM
         // restore requires the contract.
-        let mut manifest = version_6_manifest();
+        let mut manifest = time_abi_manifest();
         manifest.machine_contract = None;
         crate::snapshot::format::validate_manifest_contents(&manifest).unwrap();
         let err = required_machine_contract(&manifest).unwrap_err();
@@ -547,9 +573,9 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn version_6_manifest_rejects_clock_tokens_and_invalid_records() {
+    fn time_abi_manifest_rejects_clock_tokens_and_invalid_records() {
         for token in ["tsc_early_khz=2100000", "lapic_timer_hz=200000000"] {
-            let mut manifest = version_6_manifest();
+            let mut manifest = time_abi_manifest();
             manifest
                 .machine_contract
                 .as_mut()
@@ -559,7 +585,7 @@ pub(super) mod tests {
             assert!(err.contains("[E_CMDLINE_CLOCK_TOKEN]"), "{err}");
         }
 
-        let mut manifest = version_6_manifest();
+        let mut manifest = time_abi_manifest();
         manifest
             .machine_contract
             .as_mut()
@@ -572,7 +598,7 @@ pub(super) mod tests {
         assert!(err.contains("[E_MANIFEST_TIME]"), "{err}");
     }
 
-    /// A version 6 machine contract captured on WHP with the test profile,
+    /// A machine contract captured on WHP with the test profile,
     /// and a destination sample 5 s after its capture anchor on the same host
     /// boot.
     fn test_restore() -> (SnapshotMachineContract, HostIdentity, HostTimeSample) {
@@ -761,7 +787,7 @@ pub(super) mod tests {
             TimeAbiCode::DowntimeNegative
         );
         let excessive = TimeAbiTestHooks {
-            downtime_add_s: 30 * 24 * 60 * 60,
+            downtime_add_s: virt::time_abi::downtime::MAX_DOWNTIME_NS / 1_000_000_000,
             ..Default::default()
         };
         assert_eq!(
@@ -772,6 +798,50 @@ pub(super) mod tests {
         assert_eq!(
             fail(&contract, "whp", cpu_profile::HOST, host, &now, &hooks),
             TimeAbiCode::ProfileUnknown
+        );
+    }
+
+    #[test]
+    fn restore_preflight_bounds_the_anchor_and_vm_time_downtimes() {
+        use virt::time_abi::downtime::MAX_DOWNTIME_NS;
+
+        // The destination sample is 5 s after the anchor on the same host
+        // boot, so this hook makes D exactly 365 days.
+        let (contract, destination, now) = test_restore();
+        let boundary = TimeAbiTestHooks {
+            downtime_add_s: MAX_DOWNTIME_NS / 1_000_000_000 - 5,
+            ..Default::default()
+        };
+        let restore = |contract: &SnapshotMachineContract, hooks: &TimeAbiTestHooks| {
+            preflight(
+                contract,
+                "whp",
+                "auto",
+                Some(TEST_SIGNATURE),
+                &destination,
+                &now,
+                hooks,
+            )
+        };
+        let mut uncut = contract.clone();
+        uncut.time.as_mut().unwrap().vm_time_cut_to_anchor_ns = 0;
+        assert_eq!(
+            restore(&uncut, &boundary).unwrap().downtime.nanos,
+            MAX_DOWNTIME_NS
+        );
+        // The test snapshot's VM time stopped 200 ns before its anchor, so the
+        // same D would advance VM time beyond the bound.
+        assert_eq!(
+            restore(&contract, &boundary).unwrap_err().code,
+            TimeAbiCode::DowntimeExcessive
+        );
+        let beyond = TimeAbiTestHooks {
+            downtime_add_s: boundary.downtime_add_s + 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            restore(&uncut, &beyond).unwrap_err().code,
+            TimeAbiCode::DowntimeExcessive
         );
     }
 
@@ -878,6 +948,37 @@ pub(super) mod tests {
         assert_eq!(
             code(result(&swapped, "auto", TEST_SIGNATURE)),
             TimeAbiCode::ProfileDigest
+        );
+        // A host profile that gives the guest VMX, which the derivation
+        // always clears, recorded with its own digest and the effective CPUID
+        // that it gives, as whoever crafts the snapshot can record them.
+        let [eax, ebx, ecx, edx] = profile.lookup(1, 0);
+        let leaf1 = |ecx: u32| {
+            format!("\"value\":[\"{eax:#010x}\",\"{ebx:#010x}\",\"{ecx:#010x}\",\"{edx:#010x}\"]")
+        };
+        let document = String::from_utf8(profile.encode()).unwrap();
+        assert!(document.contains(&leaf1(ecx)));
+        let crafted = cpu_profile::CpuProfile::decode(
+            document
+                .replace(&leaf1(ecx), &leaf1(ecx | 1 << 5))
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut vmx = contract.clone();
+        *vmx.cpu_profile.as_mut().unwrap() = SnapshotCpuProfile {
+            id: crafted.id().to_owned(),
+            sha256: crafted.digest().to_vec(),
+            profile: crafted.encode(),
+            effective_cpuid: effective_cpuid_record(&test_effective_cpuid(&crafted, 2)),
+            capture_cpu_signature: TEST_SIGNATURE,
+        };
+        let error = result(&vmx, "auto", TEST_SIGNATURE).unwrap_err();
+        assert_eq!(error.code, TimeAbiCode::ProfileDigest, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("CPUID 0x1 ECX bit 5 is set, which the policy clears"),
+            "{error}"
         );
     }
 

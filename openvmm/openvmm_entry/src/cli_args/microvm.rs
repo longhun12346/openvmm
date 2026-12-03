@@ -11,6 +11,7 @@ use super::SmtConfigCli;
 use anyhow::Context;
 use clap::ValueEnum;
 use openvmm_defs::config::DeviceVtl;
+#[cfg(guest_arch = "x86_64")]
 use openvmm_defs::config::X2ApicConfig;
 use openvmm_defs::microvm::MachineProfile;
 use openvmm_defs::microvm::MicrovmNetworkProfile;
@@ -154,16 +155,6 @@ pub enum SnapshotTierCli {
     InstanceCheckpoint,
 }
 
-/// Identity policy for sandbox blocks captured in a microVM snapshot.
-#[derive(Debug, Copy, Clone, Default, ValueEnum, PartialEq, Eq)]
-pub enum SnapshotBlockIdentityCli {
-    /// Compute and verify whole-file SHA-256 identities.
-    #[default]
-    Sha256,
-    /// Trust the caller-supplied immutable storage generation.
-    Generation,
-}
-
 /// Restore-time materialization policy for paired scratch.
 #[derive(Debug, Copy, Clone, Default, ValueEnum, PartialEq, Eq)]
 pub enum SnapshotScratchRestoreModeCli {
@@ -192,9 +183,26 @@ impl SnapshotScratchRestoreModeCli {
     }
 }
 
-/// Caller-supplied immutable storage generation.
+/// Caller-supplied immutable storage generation of microVM sandbox blocks.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct SnapshotGenerationIdCli(pub(crate) [u8; 16]);
+
+impl TryFrom<&[u8]> for SnapshotGenerationIdCli {
+    type Error = anyhow::Error;
+
+    /// Takes the generation's 16 bytes, which the management RPC supplies
+    /// without the hexadecimal text of the command line.
+    fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
+        let generation = <[u8; 16]>::try_from(value)
+            .ok()
+            .context("snapshot generation ID must be exactly 16 bytes")?;
+        anyhow::ensure!(
+            generation.iter().any(|byte| *byte != 0),
+            "snapshot generation ID must be nonzero"
+        );
+        Ok(Self(generation))
+    }
+}
 
 impl FromStr for SnapshotGenerationIdCli {
     type Err = anyhow::Error;
@@ -209,11 +217,7 @@ impl FromStr for SnapshotGenerationIdCli {
             *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
                 .context("snapshot generation ID contains invalid hexadecimal")?;
         }
-        anyhow::ensure!(
-            generation.iter().any(|byte| *byte != 0),
-            "snapshot generation ID must be nonzero"
-        );
-        Ok(Self(generation))
+        Self::try_from(generation.as_slice())
     }
 }
 
@@ -240,6 +244,13 @@ impl SnapshotTierCli {
     }
 
     pub(crate) fn requires_paired_scratch(self) -> bool {
+        !matches!(self, Self::Platform)
+    }
+
+    /// Returns whether a snapshot of this tier binds its sandbox blocks to a
+    /// storage generation: every tier but the platform tier, whose layers are
+    /// unbound and whose scratch is fresh.
+    pub(crate) fn binds_blocks(self) -> bool {
         !matches!(self, Self::Platform)
     }
 }
@@ -273,19 +284,53 @@ impl From<MachineProfileCli> for MachineProfile {
 /// Options of the microVM machine profile.
 #[derive(clap::Args)]
 pub struct MicrovmCli {
-    /// Accepted for compatibility: every microVM restore exposes restore packet
-    /// version 4, which carries fresh entropy, through the private portb restore
-    /// channel.
-    #[clap(long, requires = "restore_snapshot")]
-    pub restore_entropy: bool,
-
-    /// Bring this contiguous prefix of capacity VPs online before restore readiness.
+    /// Have the guest's post-restore repair bring this contiguous prefix of
+    /// capacity VPs online.
     #[clap(long, value_name = "COUNT", requires = "restore_snapshot")]
     pub restore_processors: Option<u32>,
 
     /// Restore a capable microVM snapshot with this total guest RAM size.
     #[clap(long, value_name = "SIZE", requires = "restore_snapshot")]
     pub restore_memory: Option<vmm_cli::MemorySize>,
+
+    /// Attach a platform snapshot's fresh scratch with no file.
+    ///
+    /// The scratch device keeps the captured length and block sizes, and stays
+    /// writable, as the guest negotiated it: reads return zeros, and writes
+    /// fail with an I/O error. Do not pass a scratch block with it.
+    #[clap(long, requires = "restore_snapshot")]
+    pub restore_absent_scratch: bool,
+
+    /// Install this restore's network policy in place of the complete
+    /// deny-all policy that the NIC of a platform snapshot, or of a snapshot
+    /// without a tier, was captured with.
+    ///
+    /// The NIC keeps its captured identity. The network policy options of
+    /// this restore, which may include `--network-ingress allow`,
+    /// `--host-loopback allow`, and `--host-loopback-forward`, are validated
+    /// as at a cold boot, and the policy is installed before any vCPU runs.
+    /// The snapshot must have been captured with `--network-egress deny` and
+    /// `--host-loopback deny`, without egress rules, a proxy, or ingress.
+    #[clap(long, requires = "restore_snapshot")]
+    pub restore_network_policy: bool,
+
+    /// Hand the guest of a platform snapshot's clone the bytes of this file,
+    /// its activation record, at the end of its restore packet.
+    ///
+    /// The record holds 1 to 1024 bytes, which OpenVMM reads before any vCPU
+    /// runs and passes to the guest without interpreting them, so they must
+    /// carry no secret. The restore gates host input until the guest has
+    /// read the packet and acknowledged the restore.
+    #[clap(long, value_name = "PATH", requires = "restore_snapshot")]
+    pub restore_activation_record: Option<PathBuf>,
+
+    /// Immutable storage generation of the sandbox blocks of this restore.
+    ///
+    /// Required to restore a `workload-start` or `instance-checkpoint`
+    /// snapshot, whose recorded generation it must match. A `platform`
+    /// snapshot binds no block and checks none.
+    #[clap(long, value_name = "HEX", requires = "restore_snapshot")]
+    pub restore_generation_id: Option<SnapshotGenerationIdCli>,
 
     /// Maximum time allowed for a microVM guest to complete post-restore repair.
     #[clap(long, value_name = "MILLISECONDS", default_value_t = 60000)]
@@ -308,19 +353,13 @@ pub struct MicrovmCli {
     )]
     pub snapshot_tier: Option<SnapshotTierCli>,
 
-    /// Sandbox-block identity policy for this capture.
+    /// Immutable storage generation of the sandbox blocks of this capture.
     ///
-    /// `sha256` is the default. `generation` avoids whole-file hashing and
-    /// requires an immutable generation supplied by the storage owner.
-    #[clap(
-        long,
-        value_enum,
-        value_name = "MODE",
-        requires = "snapshot_destination"
-    )]
-    pub snapshot_block_identity: Option<SnapshotBlockIdentityCli>,
-
-    /// Immutable storage generation used by `--snapshot-block-identity generation`.
+    /// Required for a `workload-start` or `instance-checkpoint` capture,
+    /// which binds its read-only layers and paired scratch to the generation.
+    /// A `platform` capture binds no block and records none. OpenVMM never
+    /// reads a block to identify it, so the storage owner must keep the
+    /// generation bound to the exact files.
     #[clap(long, value_name = "HEX", requires = "snapshot_destination")]
     pub snapshot_generation_id: Option<SnapshotGenerationIdCli>,
 
@@ -333,16 +372,12 @@ pub struct MicrovmCli {
     )]
     pub snapshot_scratch_restore_mode: Option<SnapshotScratchRestoreModeCli>,
 
-    /// Maximum time allowed to quiesce the VM for a guest-requested snapshot.
-    #[clap(long, value_name = "MILLISECONDS", default_value_t = 5000)]
-    pub snapshot_quiesce_timeout_ms: u64,
-
     /// Attach a fixed-role microVM sandbox block device.
     ///
-    /// The value is `<role>:<disk>`, where the roles are `distro`, `runtime`,
-    /// `custom`, and `scratch`. Lower-layer roles must use `,ro`; `scratch`
-    /// must be writable. The profile assigns each role a fixed virtio-mmio
-    /// address and IRQ independent of option order.
+    /// The value is `<role>:<disk>`, where the role is `distro` or `scratch`.
+    /// `distro` must use `,ro`; `scratch` must be writable. The profile assigns
+    /// each role a fixed virtio-mmio address and IRQ independent of option
+    /// order.
     #[clap(long, value_name = "ROLE:DISK")]
     pub microvm_sandbox_block: Vec<MicrovmSandboxBlockCli>,
 
@@ -377,7 +412,8 @@ pub struct MicrovmCli {
     /// addresses are not globally reachable. Globally reachable clients are
     /// refused, and so is the host itself unless `--host-loopback allow`
     /// admits it. Replies to admitted traffic pass regardless of the egress
-    /// policy. Snapshots do not support it.
+    /// policy. Snapshot capture does not support it, and a restore supports it
+    /// only with `--restore-network-policy`.
     #[clap(long, value_enum, value_name = "ACTION")]
     pub network_ingress: Option<MicrovmNetworkActionCli>,
 
@@ -407,7 +443,10 @@ pub struct MicrovmCli {
     /// replies to the host pass regardless of the egress policy. With
     /// `--network-ingress allow`, the listeners published to the host's
     /// private networks admit the host instead. Explicit forwards may publish
-    /// further ports. Snapshots do not support explicit `allow`.
+    /// further ports. Explicit `allow` requires an IPv4 network of /29 or
+    /// larger, whose subnet leaves addresses at which host peers reach the
+    /// guest. Snapshot capture does not support explicit `allow`, and
+    /// a restore supports it only with `--restore-network-policy`.
     #[clap(long, value_enum, value_name = "ACTION")]
     pub host_loopback: Option<MicrovmNetworkActionCli>,
 
@@ -460,7 +499,11 @@ pub struct MicrovmCli {
     /// enter it, and it lists one directory or regular file per
     /// `--mount-child`, which has its own access mode. The guest mounts the
     /// `microvm` tag at GUEST_TARGET with `virtfs_aggregate=1` on its command
-    /// line, and is expected to bind-mount each child where it is needed.
+    /// line, and is expected to bind-mount each child where it is needed. A
+    /// platform snapshot's dormant slot may bind an aggregate on restore,
+    /// validated as at a cold boot; the resumed guest keeps its captured
+    /// command line, so it must learn of the aggregate from its host and
+    /// mount the `microvm` tag explicitly.
     #[clap(
         long = "mount-aggregate",
         value_name = "GUEST_TARGET",
@@ -480,7 +523,8 @@ pub struct MicrovmCli {
     /// A file child's mode applies to the whole file, which no
     /// `--mount-deny`, `--mount-allow`, or `--mount-write` path may name.
     /// Host paths must not overlap: a file must not lie inside a directory
-    /// child. A restore requires the same children, in the same order.
+    /// child. A snapshot that attached an aggregate requires the same
+    /// children, in the same order, on restore.
     #[clap(
         long = "mount-child",
         value_name = "NAME,HOST_PATH[,ro|rw][,file]",
@@ -556,7 +600,8 @@ pub struct MicrovmCli {
     )]
     pub microvm_control_auth_stdin: bool,
 
-    /// maximum time for a control-console client to authenticate
+    /// maximum time for a control-console client to authenticate, counted
+    /// while host input is read
     #[clap(
         long = "microvm-control-auth-timeout-ms",
         value_name = "MILLISECONDS",
@@ -713,11 +758,9 @@ impl FromStr for MicrovmSandboxBlockCli {
             .context("expected ROLE:DISK for --microvm-sandbox-block")?;
         let role = match role {
             "distro" => MicrovmSandboxBlockRole::Distro,
-            "runtime" => MicrovmSandboxBlockRole::Runtime,
-            "custom" => MicrovmSandboxBlockRole::Custom,
             "scratch" => MicrovmSandboxBlockRole::Scratch,
             _ => anyhow::bail!(
-                "unknown microVM sandbox block role '{role}'; expected distro, runtime, custom, or scratch"
+                "unknown microVM sandbox block role '{role}'; expected distro or scratch"
             ),
         };
         Ok(Self {
@@ -736,16 +779,38 @@ pub(super) fn parse_endpoint(network: &str) -> Result<EndpointConfigCli, String>
         .map_err(|error| format!("invalid microVM network: {error}"))
 }
 
+/// Whether a Linux direct boot file is its default, which the environment can
+/// set, rather than a file from the command line.
+fn is_default_boot_file(file: &super::OptionalPathBuf, env: &str) -> bool {
+    file.0 == super::OptionalPathBuf::from(super::default_value_from_arch_env(env).as_os_str()).0
+}
+
+/// Longest IPv4 prefix of a microVM network that explicit `--host-loopback
+/// allow` accepts. Consomme presents host peers to the guest at addresses of
+/// the guest's subnet, allocated downward from its last usable address, which
+/// a /30, holding only the gateway and the guest, cannot spare.
+const MICROVM_HOST_LOOPBACK_MAX_PREFIX_LENGTH: u8 = 29;
+
 impl Options {
     /// Rejects unsupported microVM combinations before opening host resources.
     pub(crate) fn validate_microvm_host_loopback(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.machine != MachineProfileCli::Microvm
                 || self.microvm.host_loopback != Some(MicrovmNetworkActionCli::Allow)
-                || (self.microvm.snapshot_destination.is_none() && self.restore_snapshot.is_none()),
-            "microVM snapshots do not support --host-loopback allow, whose published guest listeners are live host attachments"
+                || self.microvm_admits_live_network_attachments(),
+            "microVM snapshots do not support --host-loopback allow, whose published guest listeners are live host attachments, except at a restore with --restore-network-policy"
         );
         Ok(())
+    }
+
+    /// Returns whether this launch may create live network attachments: the
+    /// guest listeners that ingress and explicit host-loopback access publish,
+    /// and host-loopback forwards. A snapshot cannot capture them, so a launch
+    /// may create them unless it captures one, and a restore only when it
+    /// installs a new policy with `--restore-network-policy`.
+    fn microvm_admits_live_network_attachments(&self) -> bool {
+        self.microvm.snapshot_destination.is_none()
+            && (self.restore_snapshot.is_none() || self.microvm.restore_network_policy)
     }
 
     pub(crate) fn validate_microvm_options(&self) -> anyhow::Result<()> {
@@ -777,13 +842,16 @@ impl Options {
                     && self.microvm.microvm_report.is_none()
                     && self.microvm.restore_processors.is_none()
                     && self.microvm.restore_memory.is_none()
+                    && !self.microvm.restore_absent_scratch
+                    && !self.microvm.restore_network_policy
+                    && self.microvm.restore_activation_record.is_none()
+                    && self.microvm.restore_generation_id.is_none()
                     && self.microvm.memory_capacity.is_none()
-                    && self.microvm.snapshot_block_identity.is_none()
                     && self.microvm.snapshot_generation_id.is_none()
                     && self.microvm.snapshot_scratch_restore_mode.is_none()
                     && self.microvm.microvm_control_console.is_none()
                     && !self.microvm.microvm_control_auth_stdin,
-                "--network-profile, --net-tap, --mount, --mount-aggregate, --microvm-sandbox-block, --microvm-workload-identity, --microvm-lifecycle, --microvm-control-console, --microvm-control-auth-stdin, --restore-processors, --restore-memory, --memory-capacity, snapshot block policy, and microVM network policy require a microVM machine"
+                "--network-profile, --net-tap, --mount, --mount-aggregate, --microvm-sandbox-block, --microvm-workload-identity, --microvm-lifecycle, --microvm-control-console, --microvm-control-auth-stdin, --restore-processors, --restore-memory, --restore-absent-scratch, --restore-network-policy, --restore-activation-record, --restore-generation-id, --memory-capacity, snapshot block policy, and microVM network policy require a microVM machine"
             );
             return Ok(());
         }
@@ -810,11 +878,21 @@ impl Options {
             "microVM does not support custom NUMA topology"
         );
         anyhow::ensure!(
-            self.vps_per_socket.is_none()
-                && self.smt == SmtConfigCli::Auto
-                && self.apic_id_offset == 0
-                && matches!(self.x2apic, X2ApicConfig::Auto),
+            self.vps_per_socket.is_none() && self.smt == SmtConfigCli::Auto,
             "microVM owns CPU topology and APIC configuration"
+        );
+        #[cfg(guest_arch = "x86_64")]
+        anyhow::ensure!(
+            self.apic_id_offset == 0 && matches!(self.x2apic, X2ApicConfig::Auto),
+            "microVM owns CPU topology and APIC configuration"
+        );
+        // A standard restore takes its kernel and initrd from the command
+        // line, so they cannot conflict with --restore-snapshot in clap.
+        anyhow::ensure!(
+            self.restore_snapshot.is_none()
+                || (is_default_boot_file(&self.kernel, "OPENVMM_LINUX_DIRECT_KERNEL")
+                    && is_default_boot_file(&self.initrd, "OPENVMM_LINUX_DIRECT_INITRD")),
+            "microVM restore boots the snapshot's kernel and initrd; do not pass --kernel or --initrd"
         );
         if self.microvm.snapshot_destination.is_some() {
             anyhow::ensure!(
@@ -826,34 +904,24 @@ impl Options {
                 "microVM snapshot capture does not support explicit hugepage backing"
             );
             anyhow::ensure!(
-                self.microvm.snapshot_quiesce_timeout_ms != 0,
-                "microVM snapshot quiesce timeout must be nonzero"
-            );
-            anyhow::ensure!(
                 self.microvm.snapshot_tier.is_some()
                     != self.microvm.microvm_sandbox_block.is_empty(),
                 "--snapshot-tier is required exactly for microVM snapshot capture with sandbox blocks"
             );
-            let identity = self
-                .microvm
-                .snapshot_block_identity
-                .unwrap_or(SnapshotBlockIdentityCli::Sha256);
             anyhow::ensure!(
                 !self.microvm.microvm_sandbox_block.is_empty()
-                    || self.microvm.snapshot_block_identity.is_none(),
-                "--snapshot-block-identity requires microVM sandbox blocks"
+                    || self.microvm.snapshot_generation_id.is_none(),
+                "--snapshot-generation-id requires microVM sandbox blocks"
             );
-            anyhow::ensure!(
-                matches!(
-                    (identity, self.microvm.snapshot_generation_id),
-                    (SnapshotBlockIdentityCli::Sha256, None)
-                        | (
-                            SnapshotBlockIdentityCli::Generation,
-                            Some(SnapshotGenerationIdCli(_))
-                        )
-                ),
-                "--snapshot-generation-id is required exactly for --snapshot-block-identity generation"
-            );
+            if let Some(tier) = self.microvm.snapshot_tier
+                && tier.binds_blocks()
+            {
+                anyhow::ensure!(
+                    self.microvm.snapshot_generation_id.is_some(),
+                    "--snapshot-tier {} binds the sandbox blocks and requires --snapshot-generation-id",
+                    tier.manifest_name()
+                );
+            }
             if let Some(mode) = self.microvm.snapshot_scratch_restore_mode {
                 let tier = self
                     .microvm
@@ -896,6 +964,25 @@ impl Options {
                 );
             }
         }
+        // Clap's `requires` does not hold when an option that conflicts with
+        // --restore-snapshot, such as --snapshot-destination, is present, so a
+        // cold boot would otherwise ignore these declarations.
+        anyhow::ensure!(
+            self.restore_snapshot.is_some() || !self.microvm.restore_absent_scratch,
+            "--restore-absent-scratch requires --restore-snapshot"
+        );
+        anyhow::ensure!(
+            self.restore_snapshot.is_some() || !self.microvm.restore_network_policy,
+            "--restore-network-policy requires --restore-snapshot"
+        );
+        anyhow::ensure!(
+            self.restore_snapshot.is_some() || self.microvm.restore_activation_record.is_none(),
+            "--restore-activation-record requires --restore-snapshot"
+        );
+        anyhow::ensure!(
+            self.restore_snapshot.is_some() || self.microvm.restore_generation_id.is_none(),
+            "--restore-generation-id requires --restore-snapshot"
+        );
         if self.restore_snapshot.is_some() {
             anyhow::ensure!(
                 self.microvm.microvm_workload_identity.is_none(),
@@ -981,16 +1068,22 @@ impl Options {
         );
         if let Some(console) = &self.virtio_console {
             anyhow::ensure!(
+                !matches!(
+                    console,
+                    SerialConfigCli::Tcp(_) | SerialConfigCli::ConnectTcp(_)
+                ),
+                "{}",
+                crate::microvm::MICROVM_CONSOLE_TCP_REFUSED
+            );
+            anyhow::ensure!(
                 matches!(
                     console,
                     SerialConfigCli::Pipe(_)
-                        | SerialConfigCli::Tcp(_)
                         | SerialConfigCli::ConnectPipe(_)
-                        | SerialConfigCli::ConnectTcp(_)
                         | SerialConfigCli::Console
                         | SerialConfigCli::None
                 ),
-                "microVM virtio-console requires listen=..., connect=..., console, or none"
+                "microVM virtio-console requires listen=PATH, connect=PATH, console, or none"
             );
         }
         anyhow::ensure!(
@@ -1066,9 +1159,15 @@ impl Options {
             self.virtio_blk.is_empty(),
             "microVM requires --microvm-sandbox-block instead of --virtio-blk"
         );
+        let blk_options = virtio_resources::blk::VirtioBlkOptions::default();
         anyhow::ensure!(
-            self.microvm.microvm_sandbox_block.len() <= 4,
-            "microVM permits at most three read-only layers and one writable scratch device"
+            self.virtio_blk_queues == blk_options.queue_count
+                && self.virtio_blk_io_depth == blk_options.io_depth,
+            "microVM sandbox blocks have a fixed queue shape, which --virtio-blk-queues and --virtio-blk-io-depth cannot change"
+        );
+        anyhow::ensure!(
+            self.microvm.microvm_sandbox_block.len() <= 2,
+            "microVM permits at most one read-only distro layer and one writable scratch device"
         );
         let has_filesystem =
             self.microvm.microvm_mount.is_some() || self.microvm.microvm_mount_aggregate.is_some();
@@ -1232,8 +1331,8 @@ impl Options {
         );
         anyhow::ensure!(
             self.microvm.network_ingress != Some(MicrovmNetworkActionCli::Allow)
-                || (self.microvm.snapshot_destination.is_none() && self.restore_snapshot.is_none()),
-            "microVM snapshots do not support --network-ingress allow, whose published guest listeners are live host attachments"
+                || self.microvm_admits_live_network_attachments(),
+            "microVM snapshots do not support --network-ingress allow, whose published guest listeners are live host attachments, except at a restore with --restore-network-policy"
         );
         anyhow::ensure!(
             self.microvm.network_egress_allow.len() <= 256
@@ -1250,8 +1349,8 @@ impl Options {
                 "--host-loopback-forward requires explicit --host-loopback allow"
             );
             anyhow::ensure!(
-                self.microvm.snapshot_destination.is_none() && self.restore_snapshot.is_none(),
-                "microVM snapshots do not support live host-loopback port forwards"
+                self.microvm_admits_live_network_attachments(),
+                "microVM snapshots do not support live host-loopback port forwards, except at a restore with --restore-network-policy"
             );
             let mut forwards = self.microvm.host_loopback_forward.clone();
             forwards.sort_unstable();
@@ -1314,9 +1413,12 @@ impl Options {
                 && self.pcie_root_port.is_empty()
                 && self.pcie_switch.is_empty()
                 && self.pcie_generic_initiator.is_empty()
-                && self.pcie_remote.is_empty()
-                && self.amd_iommu.is_empty()
-                && self.intel_vtd.is_empty(),
+                && self.pcie_remote.is_empty(),
+            "microVM does not support PCIe or IOMMU devices"
+        );
+        #[cfg(guest_arch = "x86_64")]
+        anyhow::ensure!(
+            self.amd_iommu.is_empty() && self.intel_vtd.is_empty(),
             "microVM does not support PCIe or IOMMU devices"
         );
         #[cfg(windows)]
@@ -1345,13 +1447,16 @@ impl Options {
         Ok(())
     }
 
+    /// Binds the network policy of these options to `network`: the identity
+    /// that `--net` names, or at a restore the one that the snapshot recorded.
+    ///
+    /// Refuses explicit `--host-loopback allow` on a network whose prefix is
+    /// longer than [`MICROVM_HOST_LOOPBACK_MAX_PREFIX_LENGTH`], which leaves no
+    /// address at which Consomme can present host peers to the guest.
     pub(crate) fn microvm_egress_policy(
         &self,
         network: &openvmm_defs::microvm::MicrovmNetworkConfig,
-    ) -> Result<
-        net_backend_resources::egress::EgressPolicy,
-        net_backend_resources::egress::InvalidEgressPolicy,
-    > {
+    ) -> anyhow::Result<net_backend_resources::egress::EgressPolicy> {
         use net_backend_resources::egress::EgressPolicyMode;
 
         let mode = if !self.microvm.network_egress_allow.is_empty()
@@ -1377,7 +1482,7 @@ impl Options {
         } else {
             EgressPolicyMode::AllowAll
         };
-        network.bind_egress_policy(mode).and_then(|policy| {
+        let policy = network.bind_egress_policy(mode).and_then(|policy| {
             Ok(policy
                 .with_host_loopback(
                     self.microvm
@@ -1398,7 +1503,15 @@ impl Options {
                         .unwrap_or(MicrovmNetworkActionCli::Deny)
                         .into(),
                 ))
-        })
+        })?;
+        // Binding the policy has checked the prefix, so a longer one is a /30.
+        anyhow::ensure!(
+            self.microvm.host_loopback != Some(MicrovmNetworkActionCli::Allow)
+                || network.prefix_length <= MICROVM_HOST_LOOPBACK_MAX_PREFIX_LENGTH,
+            "--host-loopback allow requires an IPv4 network of /{MICROVM_HOST_LOOPBACK_MAX_PREFIX_LENGTH} or larger: a /{} holds only the gateway and the guest, and leaves no address at which to present host peers to the guest",
+            network.prefix_length
+        );
+        Ok(policy)
     }
 
     /// Returns the publication of the guest's listeners to the host's private
@@ -1438,12 +1551,23 @@ mod tests {
         assert_eq!(opt.machine, MachineProfileCli::Microvm);
         assert_eq!(MachineProfile::from(opt.machine), MachineProfile::Microvm);
 
-        assert!(Options::try_parse_from(["openvmm", "--machine", "microvm-v2"]).is_err());
-        assert!(Options::try_parse_from(["openvmm", "--machine", "microvm-v3"]).is_err());
         assert!(Options::try_parse_from(["openvmm", "--machine", "nvx"]).is_err());
         assert!(Options::try_parse_from(["openvmm", "--machine", "unknown"]).is_err());
     }
 
+    /// The microVM profile requires an x86-64 guest, so the tests that
+    /// validate microVM options run only for x86-64 guests.
+    #[cfg(not(guest_arch = "x86_64"))]
+    #[test]
+    fn test_microvm_requires_an_x86_64_guest() {
+        let options = Options::try_parse_from(["openvmm", "--machine", "microvm"]).unwrap();
+        assert_eq!(
+            options.validate_microvm_options().unwrap_err().to_string(),
+            "microVM requires an x86-64 guest"
+        );
+    }
+
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_processor_validation() {
         for processors in [1, 2, 4, 8] {
@@ -1507,6 +1631,7 @@ mod tests {
         }
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_memory_capacity_and_restore_target_parsing() {
         let capture = Options::try_parse_from([
@@ -1566,6 +1691,252 @@ mod tests {
         assert!(unaligned.validate_microvm_options().is_err());
     }
 
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_snapshot_capture_takes_no_timeout() {
+        let capture = |extra: &[&str]| {
+            Options::try_parse_from(
+                [
+                    "openvmm",
+                    "--machine",
+                    "microvm",
+                    "--snapshot-destination",
+                    "snapshot",
+                ]
+                .iter()
+                .chain(extra),
+            )
+        };
+
+        capture(&[]).unwrap().validate_microvm_options().unwrap();
+
+        // The capture has no deadline, so the options that bounded its
+        // quiesce, and then its input gate and console flush, are gone.
+        for option in [
+            "--snapshot-quiesce-timeout-ms",
+            "--snapshot-boundary-timeout-ms",
+        ] {
+            let Err(error) = capture(&[option, "250"]) else {
+                panic!("{option} was accepted");
+            };
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{option}: {error}"
+            );
+        }
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_restore_rejects_kernel_and_initrd() {
+        for boot_file in ["--kernel", "--initrd"] {
+            let options = Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--restore-snapshot",
+                "snapshot",
+                boot_file,
+                "file",
+            ])
+            .unwrap();
+            assert!(options.validate_microvm_options().is_err(), "{boot_file}");
+        }
+
+        // A standard restore still takes them from the command line.
+        let standard = Options::try_parse_from([
+            "openvmm",
+            "--restore-snapshot",
+            "snapshot",
+            "--kernel",
+            "file",
+            "--initrd",
+            "file",
+        ])
+        .unwrap();
+        standard.validate_microvm_options().unwrap();
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_restore_absent_scratch_requires_a_microvm_restore() {
+        let restore = Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-absent-scratch",
+        ])
+        .unwrap();
+        restore.validate_microvm_options().unwrap();
+        assert!(restore.microvm.restore_absent_scratch);
+
+        // A cold boot has no captured scratch to declare absent.
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--restore-absent-scratch",
+            ])
+            .is_err()
+        );
+        // Clap accepts it when --snapshot-destination, which conflicts with
+        // --restore-snapshot, lifts the requirement, so the validation refuses
+        // it.
+        let cold_boot = Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--snapshot-destination",
+            "snapshot",
+            "--restore-absent-scratch",
+        ])
+        .unwrap();
+        assert_eq!(
+            cold_boot
+                .validate_microvm_options()
+                .unwrap_err()
+                .to_string(),
+            "--restore-absent-scratch requires --restore-snapshot"
+        );
+        // Nor does a standard machine.
+        let standard = Options::try_parse_from([
+            "openvmm",
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-absent-scratch",
+        ])
+        .unwrap();
+        assert!(standard.validate_microvm_options().is_err());
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_restore_network_policy_requires_a_microvm_restore() {
+        let restore = Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--restore-snapshot",
+            "snapshot",
+            "--network-profile",
+            "portable",
+            "--restore-network-policy",
+        ])
+        .unwrap();
+        restore.validate_microvm_options().unwrap();
+        assert!(restore.microvm.restore_network_policy);
+
+        // A cold boot has no captured policy to replace.
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--restore-network-policy",
+            ])
+            .is_err()
+        );
+        // Clap accepts it when --snapshot-destination, which conflicts with
+        // --restore-snapshot, lifts the requirement, so the validation refuses
+        // it.
+        let cold_boot = Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--snapshot-destination",
+            "snapshot",
+            "--net",
+            "10.0.0.2/24",
+            "--network-profile",
+            "portable",
+            "--restore-network-policy",
+        ])
+        .unwrap();
+        assert_eq!(
+            cold_boot
+                .validate_microvm_options()
+                .unwrap_err()
+                .to_string(),
+            "--restore-network-policy requires --restore-snapshot"
+        );
+        // Nor does a standard machine.
+        let standard = Options::try_parse_from([
+            "openvmm",
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-network-policy",
+        ])
+        .unwrap();
+        assert!(standard.validate_microvm_options().is_err());
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_restore_activation_record_requires_a_microvm_restore() {
+        let restore = Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-activation-record",
+            "record",
+        ])
+        .unwrap();
+        restore.validate_microvm_options().unwrap();
+        assert_eq!(
+            restore.microvm.restore_activation_record.as_deref(),
+            Some(std::path::Path::new("record"))
+        );
+
+        // A cold boot has no restore packet.
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--restore-activation-record",
+                "record",
+            ])
+            .is_err()
+        );
+        // Clap accepts it when --snapshot-destination, which conflicts with
+        // --restore-snapshot, lifts the requirement, so the validation refuses
+        // it.
+        let cold_boot = Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--snapshot-destination",
+            "snapshot",
+            "--restore-activation-record",
+            "record",
+        ])
+        .unwrap();
+        assert_eq!(
+            cold_boot
+                .validate_microvm_options()
+                .unwrap_err()
+                .to_string(),
+            "--restore-activation-record requires --restore-snapshot"
+        );
+        // Nor does a standard machine.
+        let standard = Options::try_parse_from([
+            "openvmm",
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-activation-record",
+            "record",
+        ])
+        .unwrap();
+        assert!(standard.validate_microvm_options().is_err());
+    }
+
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_sandbox_block_parser_and_validation() {
         let valid = Options::try_parse_from([
@@ -1575,14 +1946,35 @@ mod tests {
             "--microvm-sandbox-block",
             "distro:mem:1M,ro",
             "--microvm-sandbox-block",
-            "runtime:mem:1M,ro",
-            "--microvm-sandbox-block",
-            "custom:mem:1M,ro",
-            "--microvm-sandbox-block",
             "scratch:mem:1M",
         ])
         .unwrap();
         valid.validate_microvm_options().unwrap();
+
+        // Unknown roles are rejected.
+        for role in ["runtime", "custom"] {
+            let block = format!("{role}:mem:1M,ro");
+            let error = Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--microvm-sandbox-block",
+                "distro:mem:1M,ro",
+                "--microvm-sandbox-block",
+                &block,
+                "--microvm-sandbox-block",
+                "scratch:mem:1M",
+            ])
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(
+                error.contains(&format!(
+                    "unknown microVM sandbox block role '{role}'; expected distro or scratch"
+                )),
+                "{error}"
+            );
+        }
 
         for args in [
             vec![
@@ -1610,15 +2002,49 @@ mod tests {
                 "--machine",
                 "microvm",
                 "--microvm-sandbox-block",
+                "distro:mem:1M,ro",
+                "--microvm-sandbox-block",
+                "scratch:mem:1M",
+                "--microvm-sandbox-block",
+                "scratch:mem:1M",
+            ],
+            vec![
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--microvm-sandbox-block",
                 "scratch:mem:1M,ro",
             ],
             vec!["openvmm", "--machine", "microvm", "--virtio-blk", "mem:1M"],
+            vec![
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--microvm-sandbox-block",
+                "distro:mem:1M,ro",
+                "--microvm-sandbox-block",
+                "scratch:mem:1M",
+                "--virtio-blk-queues",
+                "2",
+            ],
+            vec![
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--microvm-sandbox-block",
+                "distro:mem:1M,ro",
+                "--microvm-sandbox-block",
+                "scratch:mem:1M",
+                "--virtio-blk-io-depth",
+                "16",
+            ],
         ] {
             let options = Options::try_parse_from(args).unwrap();
             assert!(options.validate_microvm_options().is_err());
         }
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_ramfs_overlay_requires_one_distro_and_no_snapshot() {
         let valid = Options::try_parse_from([
@@ -1700,10 +2126,11 @@ mod tests {
         }
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_snapshot_tier_is_explicit() {
         for tier in ["platform", "workload-start", "instance-checkpoint"] {
-            let options = Options::try_parse_from([
+            let mut args = vec![
                 "openvmm",
                 "--machine",
                 "microvm",
@@ -1715,8 +2142,14 @@ mod tests {
                 "distro:mem:1M,ro",
                 "--microvm-sandbox-block",
                 "scratch:mem:1M",
-            ])
-            .unwrap();
+            ];
+            if tier != "platform" {
+                args.extend([
+                    "--snapshot-generation-id",
+                    "00112233445566778899aabbccddeeff",
+                ]);
+            }
+            let options = Options::try_parse_from(args).unwrap();
             assert_eq!(options.microvm.restore_gate_timeout_ms, 60_000);
             options.validate_microvm_options().unwrap();
         }
@@ -1771,28 +2204,45 @@ mod tests {
         assert!(zero_timeout.validate_microvm_options().is_err());
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
-    fn test_microvm_snapshot_identity_and_scratch_restore_modes_are_explicit() {
-        let generation = Options::try_parse_from([
-            "openvmm",
-            "--machine",
-            "microvm",
-            "--snapshot-destination",
-            "snapshot",
-            "--snapshot-tier",
+    fn test_microvm_snapshot_generation_and_scratch_restore_modes_are_explicit() {
+        const GENERATION: &str = "00112233445566778899aabbccddeeff";
+        fn capture(tier: &'static str, extra: &[&'static str]) -> Vec<&'static str> {
+            let mut args = vec![
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--snapshot-destination",
+                "snapshot",
+                "--snapshot-tier",
+                tier,
+                "--microvm-sandbox-block",
+                "distro:mem:1M,ro",
+                "--microvm-sandbox-block",
+                "scratch:mem:1M",
+            ];
+            args.extend_from_slice(extra);
+            args
+        }
+
+        let generation = Options::try_parse_from(capture(
             "workload-start",
-            "--snapshot-block-identity",
-            "generation",
-            "--snapshot-generation-id",
-            "00112233445566778899aabbccddeeff",
-            "--snapshot-scratch-restore-mode",
-            "copy-on-write",
-            "--microvm-sandbox-block",
-            "distro:mem:1M,ro",
-            "--microvm-sandbox-block",
-            "scratch:mem:1M",
-        ])
+            &[
+                "--snapshot-generation-id",
+                GENERATION,
+                "--snapshot-scratch-restore-mode",
+                "copy-on-write",
+            ],
+        ))
         .unwrap();
+        assert_eq!(
+            generation.microvm.snapshot_generation_id,
+            Some(SnapshotGenerationIdCli([
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff,
+            ]))
+        );
         #[cfg(target_os = "linux")]
         generation.validate_microvm_options().unwrap();
         #[cfg(not(target_os = "linux"))]
@@ -1804,59 +2254,156 @@ mod tests {
                 .contains("copy-on-write is unsupported on this platform")
         );
 
-        let missing_generation = Options::try_parse_from([
+        // A tier that binds the blocks records a storage generation, which only
+        // the caller can supply: OpenVMM never reads a block to identify it.
+        for tier in ["workload-start", "instance-checkpoint"] {
+            let missing_generation = Options::try_parse_from(capture(tier, &[])).unwrap();
+            assert_eq!(
+                missing_generation
+                    .validate_microvm_options()
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "--snapshot-tier {tier} binds the sandbox blocks and requires --snapshot-generation-id"
+                )
+            );
+        }
+        // A platform capture binds no block, so it needs no generation, and
+        // records none when the caller supplies one anyway.
+        for extra in [&[][..], &["--snapshot-generation-id", GENERATION][..]] {
+            Options::try_parse_from(capture("platform", extra))
+                .unwrap()
+                .validate_microvm_options()
+                .unwrap();
+        }
+        // A blockless capture has no block to bind.
+        let blockless = Options::try_parse_from([
             "openvmm",
             "--machine",
             "microvm",
             "--snapshot-destination",
             "snapshot",
-            "--snapshot-tier",
-            "workload-start",
-            "--snapshot-block-identity",
-            "generation",
-            "--microvm-sandbox-block",
-            "distro:mem:1M,ro",
-            "--microvm-sandbox-block",
-            "scratch:mem:1M",
+            "--snapshot-generation-id",
+            GENERATION,
         ])
         .unwrap();
-        assert!(missing_generation.validate_microvm_options().is_err());
+        assert_eq!(
+            blockless
+                .validate_microvm_options()
+                .unwrap_err()
+                .to_string(),
+            "--snapshot-generation-id requires microVM sandbox blocks"
+        );
+        // Neither a block identity other than the generation, nor a malformed
+        // or zero generation, parses.
+        for extra in [
+            &["--snapshot-block-identity", "sha256"][..],
+            &["--snapshot-generation-id", "00112233445566778899aabbccddee"],
+            &[
+                "--snapshot-generation-id",
+                "00112233445566778899aabbccddeeffaa",
+            ],
+            &[
+                "--snapshot-generation-id",
+                "0011223344556677889g9aabbccddeef",
+            ],
+            &[
+                "--snapshot-generation-id",
+                "00000000000000000000000000000000",
+            ],
+        ] {
+            assert!(
+                Options::try_parse_from(capture("workload-start", extra)).is_err(),
+                "{extra:?}"
+            );
+        }
 
-        let direct_clone = Options::try_parse_from([
-            "openvmm",
-            "--machine",
-            "microvm",
-            "--snapshot-destination",
-            "snapshot",
-            "--snapshot-tier",
+        let direct_clone = Options::try_parse_from(capture(
             "workload-start",
-            "--snapshot-scratch-restore-mode",
-            "direct-claimed",
-            "--microvm-sandbox-block",
-            "distro:mem:1M,ro",
-            "--microvm-sandbox-block",
-            "scratch:mem:1M",
-        ])
+            &[
+                "--snapshot-generation-id",
+                GENERATION,
+                "--snapshot-scratch-restore-mode",
+                "direct-claimed",
+            ],
+        ))
         .unwrap();
         assert!(direct_clone.validate_microvm_options().is_err());
 
-        let resume = Options::try_parse_from([
+        let resume = Options::try_parse_from(capture(
+            "instance-checkpoint",
+            &[
+                "--snapshot-generation-id",
+                GENERATION,
+                "--snapshot-scratch-restore-mode",
+                "direct-claimed",
+            ],
+        ))
+        .unwrap();
+        resume.validate_microvm_options().unwrap();
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_restore_generation_id_requires_a_microvm_restore() {
+        const GENERATION: &str = "00112233445566778899aabbccddeeff";
+        let restore = Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-generation-id",
+            GENERATION,
+        ])
+        .unwrap();
+        restore.validate_microvm_options().unwrap();
+        assert_eq!(
+            restore.microvm.restore_generation_id,
+            GENERATION.parse::<SnapshotGenerationIdCli>().ok()
+        );
+
+        // A cold boot has no snapshot whose generation to check.
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--restore-generation-id",
+                GENERATION,
+            ])
+            .is_err()
+        );
+        // Clap accepts it when --snapshot-destination, which conflicts with
+        // --restore-snapshot, lifts the requirement, so the validation refuses
+        // it.
+        let cold_boot = Options::try_parse_from([
             "openvmm",
             "--machine",
             "microvm",
             "--snapshot-destination",
             "snapshot",
-            "--snapshot-tier",
-            "instance-checkpoint",
-            "--snapshot-scratch-restore-mode",
-            "direct-claimed",
-            "--microvm-sandbox-block",
-            "distro:mem:1M,ro",
-            "--microvm-sandbox-block",
-            "scratch:mem:1M",
+            "--restore-generation-id",
+            GENERATION,
         ])
         .unwrap();
-        resume.validate_microvm_options().unwrap();
+        assert_eq!(
+            cold_boot
+                .validate_microvm_options()
+                .unwrap_err()
+                .to_string(),
+            "--restore-generation-id requires --restore-snapshot"
+        );
+        // Nor does a standard machine.
+        let standard = Options::try_parse_from([
+            "openvmm",
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-generation-id",
+            GENERATION,
+        ])
+        .unwrap();
+        assert!(standard.validate_microvm_options().is_err());
     }
 
     #[test]
@@ -1885,31 +2432,24 @@ mod tests {
                 read_only: false,
             },
         ];
-        append_microvm_virtio_discovery(&mut with_devices, None, false, &[], true, false, &blocks)
+        append_microvm_virtio_discovery(&mut with_devices, None, &[], true, false, &blocks)
             .unwrap();
         assert_eq!(
             with_devices,
             format!(
-                "{MICROVM_CONSOLE_COMMAND_LINE} virtio_mmio.device=0x1000@0xd0002000:7 virtio_mmio.device=0x1000@0xd0003000:4 virtio_mmio.device=0x1000@0xd0006000:11"
+                "{MICROVM_CONSOLE_COMMAND_LINE} virtio_mmio.device=0x1000@0xd0001000:17 virtio_mmio.device=0x1000@0xd0002000:18 virtio_mmio.device=0x1000@0xd0003000:19 virtio_mmio.device=0x1000@0xd0006000:22"
             )
         );
         let mut with_control_console = build_microvm_control_command_line(&[], true).unwrap();
-        append_microvm_virtio_discovery(
-            &mut with_control_console,
-            None,
-            false,
-            &[],
-            true,
-            true,
-            &[],
-        )
-        .unwrap();
+        append_microvm_virtio_discovery(&mut with_control_console, None, &[], true, true, &[])
+            .unwrap();
         assert_eq!(
             with_control_console,
             format!(
                 "{MICROVM_CONSOLE_COMMAND_LINE} \
-                 virtio_mmio.device=0x1000@0xd0002000:7 \
-                 virtio_mmio.device=0x1000@0xd0007000:3 \
+                 virtio_mmio.device=0x1000@0xd0001000:17 \
+                 virtio_mmio.device=0x1000@0xd0002000:18 \
+                 virtio_mmio.device=0x1000@0xd0007000:23 \
                  {}",
                 openvmm_defs::microvm::MICROVM_CONTROL_TTY_COMMAND_LINE
             )
@@ -1919,13 +2459,7 @@ mod tests {
         let mut with_network = build_microvm_command_line(&[], false).unwrap();
         append_microvm_virtio_discovery(
             &mut with_network,
-            Some((
-                &network,
-                openvmm_defs::microvm::MICROVM_VIRTIO_NET_KVM_IRQ,
-                None,
-                None,
-            )),
-            false,
+            Some((&network, None, None)),
             &[],
             false,
             false,
@@ -1935,21 +2469,15 @@ mod tests {
         assert_eq!(
             with_network,
             format!(
-                "{MICROVM_BASE_COMMAND_LINE} virtio_mmio.device=0x1000@0xd0000000:10 virtnet_ip=10.0.0.2 virtnet_mask=255.255.255.0 virtnet_gw=10.0.0.1 virtnet_ip6=fd00::a00:2/120 virtnet_gw6=fd00::a00:1"
+                "{MICROVM_BASE_COMMAND_LINE} virtio_mmio.device=0x1000@0xd0000000:16 virtio_mmio.device=0x1000@0xd0001000:17 virtnet_ip=10.0.0.2 virtnet_mask=255.255.255.0 virtnet_gw=10.0.0.1 virtnet_ip6=fd00::a00:2/120 virtnet_gw6=fd00::a00:1"
             )
         );
         // The guest names either gateway as its DNS server.
         for (server, dns) in [("10.0.0.1", "10.0.0.1"), ("fd00::a00:1", "fd00::a00:1")] {
-            let mut with_whp_network = build_microvm_command_line(&[], false).unwrap();
+            let mut with_dns = build_microvm_command_line(&[], false).unwrap();
             append_microvm_virtio_discovery(
-                &mut with_whp_network,
-                Some((
-                    &network,
-                    openvmm_defs::microvm::MICROVM_VIRTIO_NET_WHP_IRQ,
-                    Some(server.parse().unwrap()),
-                    None,
-                )),
-                false,
+                &mut with_dns,
+                Some((&network, Some(server.parse().unwrap()), None)),
                 &[],
                 false,
                 false,
@@ -1957,10 +2485,10 @@ mod tests {
             )
             .unwrap();
             assert!(
-                with_whp_network.ends_with(&format!(
+                with_dns.ends_with(&format!(
                     "virtnet_dns={dns} virtnet_ip6=fd00::a00:2/120 virtnet_gw6=fd00::a00:1"
                 )),
-                "{with_whp_network}"
+                "{with_dns}"
             );
         }
 
@@ -1973,7 +2501,6 @@ mod tests {
         append_microvm_virtio_discovery(
             &mut with_filesystem,
             None,
-            true,
             std::slice::from_ref(&filesystem),
             false,
             false,
@@ -1983,7 +2510,7 @@ mod tests {
         assert_eq!(
             with_filesystem,
             format!(
-                "{MICROVM_BASE_COMMAND_LINE} virtio_mmio.device=0x1000@0xd0001000:6 virtfs_dir=/mnt/share virtfs_tag=microvm virtfs_mode=ro"
+                "{MICROVM_BASE_COMMAND_LINE} virtio_mmio.device=0x1000@0xd0001000:17 virtfs_dir=/mnt/share virtfs_tag=microvm virtfs_mode=ro"
             )
         );
 
@@ -2008,7 +2535,7 @@ mod tests {
             "nvx-control-tty=hvc9",
             "driver_async_probe=virtio_console",
             "driver-async-probe=virtio_console",
-            "virtio-mmio.device=0x1000@0xd0007000:3",
+            "virtio-mmio.device=0x1000@0xd0007000:23",
         ] {
             assert!(build_microvm_control_command_line(&[reserved.into()], false).is_err());
             assert!(build_microvm_command_line(&[reserved.into()], false).is_ok());
@@ -2033,6 +2560,7 @@ mod tests {
         assert_eq!(error.to_string(), expected.to_string());
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_preflight_rejects_unsupported_combinations() {
         let valid = Options::try_parse_from(["openvmm", "--machine", "microvm"]).unwrap();
@@ -2048,15 +2576,39 @@ mod tests {
             .unwrap();
             valid_mshv.validate_microvm_options().unwrap();
         }
+        let console_endpoint = if cfg!(windows) {
+            "listen=//./pipe/openvmm-microvm-console-test"
+        } else {
+            "listen=console.sock"
+        };
         let valid_console = Options::try_parse_from([
             "openvmm",
             "--machine",
             "microvm",
             "--virtio-console",
-            "listen=tcp:127.0.0.1:5555",
+            console_endpoint,
         ])
         .unwrap();
         valid_console.validate_microvm_options().unwrap();
+        // Guests reach loopback TCP through their gateways, so the boot
+        // console takes no TCP endpoint.
+        for tcp in ["listen=tcp:127.0.0.1:5555", "connect=tcp:127.0.0.1:5555"] {
+            let error = Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--virtio-console",
+                tcp,
+            ])
+            .unwrap()
+            .validate_microvm_options()
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                crate::microvm::MICROVM_CONSOLE_TCP_REFUSED,
+                "{tcp}"
+            );
+        }
         let valid_control_console = Options::try_parse_from([
             "openvmm",
             "--machine",
@@ -2178,7 +2730,7 @@ mod tests {
                 "--machine",
                 "microvm",
                 "--virtio-console",
-                "listen=tcp:127.0.0.1:5555",
+                console_endpoint,
                 "--virtio-console-pcie-port",
                 "port0",
             ],
@@ -2240,6 +2792,7 @@ mod tests {
         }
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn control_auth_stdin_is_explicit_and_exclusive() {
         let endpoint = if cfg!(windows) {
@@ -2301,6 +2854,7 @@ mod tests {
         );
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_host_loopback_allow_publishes_guest_listeners() {
         use net_backend_resources::egress::EgressAction;
@@ -2335,18 +2889,42 @@ mod tests {
             assert_eq!(policy.host_loopback_ingress_action(), EgressAction::Allow);
             assert_eq!(options.microvm_private_network_ingress(), None);
         }
-        // Snapshots cannot carry published listeners.
+        // Snapshots cannot carry published listeners: neither a capture nor a
+        // restore that keeps the captured policy may publish them.
         for extra in [
             vec!["--net", "10.0.0.2/24", "--snapshot-destination", "snapshot"],
             vec!["--restore-snapshot", "snapshot"],
         ] {
             let options = Options::try_parse_from(common.into_iter().chain(extra)).unwrap();
-            let error = options.validate_microvm_options().unwrap_err();
-            assert!(
-                error.to_string().contains("--host-loopback allow"),
-                "{error}"
-            );
+            for error in [
+                options.validate_microvm_host_loopback().unwrap_err(),
+                options.validate_microvm_options().unwrap_err(),
+            ] {
+                assert!(
+                    error.to_string().contains("--host-loopback allow"),
+                    "{error}"
+                );
+            }
         }
+        // A restore that installs a new policy may, as a cold boot may, with
+        // forwards.
+        let replacement = Options::try_parse_from(common.into_iter().chain([
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-network-policy",
+            "--host-loopback-forward",
+            "tcp:3000:8080",
+        ]))
+        .unwrap();
+        replacement.validate_microvm_host_loopback().unwrap();
+        replacement.validate_microvm_options().unwrap();
+        let mut kept = replacement;
+        kept.microvm.restore_network_policy = false;
+        let error = kept.validate_microvm_options().unwrap_err();
+        assert!(
+            error.to_string().contains("--host-loopback allow"),
+            "{error}"
+        );
         // Omitted or denied host loopback publishes nothing.
         for host_loopback in [None, Some("deny")] {
             let options = Options::try_parse_from(
@@ -2390,6 +2968,74 @@ mod tests {
         forwarded.validate_microvm_options().unwrap();
     }
 
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_host_loopback_allow_needs_an_address_for_host_peers() {
+        let parse = |arguments: &[&str]| {
+            Options::try_parse_from(
+                [
+                    "openvmm",
+                    "--machine",
+                    "microvm",
+                    "--network-profile",
+                    "portable",
+                ]
+                .into_iter()
+                .chain(arguments.iter().copied()),
+            )
+            .unwrap()
+        };
+        // Consomme presents host peers at addresses of the guest's subnet,
+        // which a /30, holding only the gateway and the guest, cannot spare,
+        // whether the host reaches the guest's listeners on loopback, through
+        // private-network ingress, or through forwards.
+        let slash_30: openvmm_defs::microvm::MicrovmNetworkConfig = "10.0.0.2/30".parse().unwrap();
+        for extra in [
+            &[][..],
+            &["--network-egress", "deny"][..],
+            &["--network-ingress", "allow"][..],
+            &["--host-loopback-forward", "udp:3000:8080"][..],
+        ] {
+            let options = parse(
+                &[
+                    &["--net", "10.0.0.2/30", "--host-loopback", "allow"][..],
+                    extra,
+                ]
+                .concat(),
+            );
+            for error in [
+                options.validate_microvm_options().unwrap_err(),
+                options.microvm_egress_policy(&slash_30).unwrap_err(),
+            ] {
+                assert!(
+                    error.to_string().contains(
+                        "--host-loopback allow requires an IPv4 network of /29 or larger"
+                    ),
+                    "{extra:?}: {error:#}"
+                );
+            }
+        }
+        // A /29 leaves four addresses for host peers.
+        let options = parse(&["--net", "10.0.0.2/29", "--host-loopback", "allow"]);
+        options.validate_microvm_options().unwrap();
+        options
+            .microvm_egress_policy(&"10.0.0.2/29".parse().unwrap())
+            .unwrap();
+        // Without explicit host-loopback access, no host peer reaches the
+        // guest at a synthetic address, so a /30 serves every other policy.
+        for extra in [
+            &[][..],
+            &["--host-loopback", "deny"][..],
+            &["--network-ingress", "allow"][..],
+            &["--network-ingress", "allow", "--host-loopback", "deny"][..],
+        ] {
+            let options = parse(&[&["--net", "10.0.0.2/30"][..], extra].concat());
+            options.validate_microvm_options().unwrap();
+            options.microvm_egress_policy(&slash_30).unwrap();
+        }
+    }
+
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_egress_policy_is_typed_and_canonical() {
         let options = Options::try_parse_from([
@@ -2474,6 +3120,7 @@ mod tests {
         assert!(standard.validate_microvm_options().is_err());
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_l3_l4_rules_are_explicit_and_composable() {
         let options = Options::try_parse_from([
@@ -2544,6 +3191,7 @@ mod tests {
         assert!(mixed_legacy.validate_microvm_options().is_err());
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_protocol_wide_egress_rules_parse_before_resources() {
         use net_backend_resources::egress::EgressRule;
@@ -2618,6 +3266,7 @@ mod tests {
         }
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_egress_port_ranges_parse_before_resources() {
         use net_backend_resources::egress::EgressRule;
@@ -2689,6 +3338,7 @@ mod tests {
         }
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_ipv6_egress_rules_bind_to_the_dual_stack_identity() {
         use net_backend_resources::egress::EgressDestination;
@@ -2747,8 +3397,8 @@ mod tests {
             )
         );
         assert_eq!(
-            policy.encoding_version(),
-            net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION
+            policy.canonical_bytes()[0],
+            net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION as u8
         );
 
         for rule in [
@@ -2777,6 +3427,7 @@ mod tests {
         }
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_workload_identity_is_non_root_and_not_restorable() {
         for identity in ["0:1", "1:0", "root:1", "1:root", "1", "1:2:3"] {
@@ -2946,6 +3597,7 @@ mod tests {
         assert!(disconnected_control.validate_microvm_options().is_err());
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_directional_network_policy_is_independent_and_fail_closed() {
         let network: openvmm_defs::microvm::MicrovmNetworkConfig = "10.0.0.2/24".parse().unwrap();
@@ -3012,6 +3664,7 @@ mod tests {
         }
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_private_network_ingress_publishes_guest_listeners() {
         use net_backend_resources::egress::EgressAction;
@@ -3090,7 +3743,8 @@ mod tests {
         );
         assert_eq!(denied.microvm_private_network_ingress(), None);
 
-        // Snapshots cannot carry published listeners.
+        // Snapshots cannot carry published listeners: neither a capture nor a
+        // restore that keeps the captured policy may publish them.
         for arguments in [
             [
                 "--net",
@@ -3115,6 +3769,18 @@ mod tests {
                 "{error}"
             );
         }
+        // A restore that installs a new policy may, as a cold boot may.
+        parse(&[
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-network-policy",
+            "--network-ingress",
+            "allow",
+            "--host-loopback",
+            "allow",
+        ])
+        .validate_microvm_options()
+        .unwrap();
     }
 
     #[test]
@@ -3217,6 +3883,7 @@ mod tests {
         );
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[test]
     fn test_microvm_mount_appears_once_and_aggregates_children() {
         let parse = |args: &[&str]| {

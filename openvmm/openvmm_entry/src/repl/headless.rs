@@ -8,12 +8,12 @@
 //! control-console capability), the REPL starts no stdio thread and handles
 //! only controller events, until one of them ends the run. With a stdin that
 //! is not a terminal, such as a pipe, the stdio thread reads it without
-//! switching the console to raw mode.
+//! switching the console to raw mode. The end of such a stdin ends the run of
+//! a VM, as the end of a script of commands does, but only the console input
+//! of a microVM, which runs until its guest stops it.
 
 use crate::vm_controller::VmControllerEvent;
 use futures::StreamExt;
-use std::io;
-use std::io::IsTerminal;
 
 /// Target of the events logged here: the REPL's own, so that the headless
 /// REPL logs controller events exactly as the interactive one does.
@@ -57,24 +57,6 @@ fn controller_exit(event: VmControllerEvent) -> anyhow::Result<Option<i32>> {
     }
 }
 
-/// Enables raw console mode for the console input of the stdio thread, unless
-/// stdin is not a terminal. Returns whether raw mode was enabled.
-pub(super) fn enable_raw_mode(stdin: &io::Stdin) -> io::Result<bool> {
-    let terminal = stdin.is_terminal();
-    if terminal {
-        crossterm::terminal::enable_raw_mode()?;
-    }
-    Ok(terminal)
-}
-
-/// Disables raw console mode if [`enable_raw_mode`] enabled it.
-pub(super) fn disable_raw_mode(enabled: bool) -> io::Result<()> {
-    if enabled {
-        crossterm::terminal::disable_raw_mode()?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::controller_exit;
@@ -100,12 +82,14 @@ mod tests {
             nvme_vtl2_rpc: None,
             consomme_rpc: None,
             shutdown_ic: None,
+            acpi_power_button: None,
             kvp_ic: None,
             console_in: None,
             has_vtl2: false,
             launch: ReplLaunch {
                 restore_ready_pending: false,
                 stdin_enabled: false,
+                stdin_eof_ends_run: true,
             },
         };
         let mut repl = pin!(run_repl(&driver, resources));

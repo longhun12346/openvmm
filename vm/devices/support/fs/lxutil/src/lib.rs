@@ -4,6 +4,9 @@
 //! The LxUtil crate provides an API that allows you to write the same file system code on Windows
 //! and Linux, using Linux semantics on both platforms (subject to the limitations of the underlying
 //! file system).
+//!
+//! Filesystem operations take native host paths. Use [`PathExt`] or [`PathBufExt`]
+//! to convert Linux paths before passing them to a volume. The volume root is a host path.
 
 #![cfg(any(windows, target_os = "linux"))]
 #![expect(clippy::field_reassign_with_default)] // protocol code benefits from imperative field assignment
@@ -14,14 +17,18 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+cfg_select! {
+    unix => {
+        use unix as sys;
+    }
+    windows => {
+        use windows as sys;
+    }
+}
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
-
-#[cfg(unix)]
-use unix as sys;
-#[cfg(windows)]
-use windows as sys;
 
 pub use path::PathBufExt;
 pub use path::PathExt;
@@ -30,12 +37,28 @@ pub use unix::credentials::FsIdentity;
 #[cfg(unix)]
 pub use unix::credentials::with_fs_identity;
 
+/// An error initializing a host filesystem volume.
+#[derive(Debug, thiserror::Error)]
+pub enum VolumeError {
+    /// Opening or initializing the volume failed.
+    #[error("failed to initialize filesystem volume")]
+    Filesystem(#[from] lx::Error),
+    /// The kernel or host policy could not perform the required constrained open.
+    #[cfg(unix)]
+    #[error(
+        "Linux filesystem volumes require openat2 with RESOLVE_NO_SYMLINKS and \
+         RESOLVE_BENEATH (Linux 5.6+); check kernel support and seccomp policy"
+    )]
+    ConstrainedOpen(#[source] lx::Error),
+}
+
 /// A platform-independent abstraction that allows you to treat an area of the file system as if
 /// it has Unix semantics.
 ///
-/// N.B.: all methods take relative paths, but do not attempt to make sure the path does not escape
-///       the root of the `LxVolume`, and therefore should not be relied upon for security unless
-///       [`LxVolumeOptions::confine_paths`] is enabled.
+/// Paths beneath the captured volume root must contain only normal relative components.
+/// Intermediate symlinks are never followed; final symlinks can be accessed as links.
+/// The trusted root path itself may contain symlinks. Mount crossings and existing hard links
+/// are not restricted, so this is not a general-purpose filesystem sandbox.
 ///
 /// Use `PathExt` and `PathBufExt` to write cross-platform code that deals only with Unix-style
 /// paths.
@@ -58,9 +81,10 @@ pub use unix::credentials::with_fs_identity;
 ///
 /// # Unix
 ///
-/// All calls pass through directly to their libc equivalent. Attributes like mode are always
-/// enabled if the file system supports them. `LxVolumeOptions` other than `confine_paths` is
-/// ignored, as are the `uid` and `gid` fields of `LxCreateOptions`.
+/// Paths are resolved relative to captured directory descriptors without following symlinks.
+/// Linux 5.6 or later is required for `openat2`. Attributes like mode are always
+/// enabled if the file system supports them. `LxVolumeOptions` is entirely ignored, as are the
+/// `uid` and `gid` fields of `LxCreateOptions`.
 pub struct LxVolume {
     inner: sys::LxVolume,
 }
@@ -69,7 +93,9 @@ pub struct LxVolume {
 // interface.
 impl LxVolume {
     /// Creates a new instance of `LxVolume` using the specified root path.
-    pub fn new(root_path: impl AsRef<Path>) -> lx::Result<Self> {
+    ///
+    /// Setup failures retain host capability diagnostics and their underlying OS error.
+    pub fn new(root_path: impl AsRef<Path>) -> Result<Self, VolumeError> {
         Self::new_with_options(root_path, &LxVolumeOptions::new())
     }
 
@@ -92,6 +118,13 @@ impl LxVolume {
         self.inner.supports_stable_file_id()
     }
 
+    /// Returns whether Windows sandbox restrictions are enabled.
+    ///
+    /// Always returns false on Unix, where volume options are ignored.
+    pub fn is_sandbox(&self) -> bool {
+        self.inner.is_sandbox()
+    }
+
     /// Retrieves the attributes of a file. Symlinks are not followed.
     pub fn lstat(&self, path: impl AsRef<Path>) -> lx::Result<lx::Stat> {
         self.inner.lstat(path.as_ref()).map(|x| x.into())
@@ -100,6 +133,20 @@ impl LxVolume {
     /// Retrieves the statx details of a file. Symlinks are not followed.
     pub fn statx(&self, path: impl AsRef<Path>) -> lx::Result<lx::StatEx> {
         self.inner.lstat(path.as_ref())
+    }
+
+    /// Returns the path, relative to the volume's root, under whose names the
+    /// file system stores the entry that `path` reaches, or `None` if `path`
+    /// reaches no entry. Symlinks are not followed.
+    ///
+    /// Windows reaches an entry not only by its own name but also by that name
+    /// in another case, unless the entry's directory is case sensitive, and by
+    /// the 8.3 short name of a long name, so the stored path can differ from
+    /// `path`. The stored name of an object with several hard links is the
+    /// name of the link that `path` reaches.
+    #[cfg(windows)]
+    pub fn stored_path(&self, path: impl AsRef<Path>) -> lx::Result<Option<std::path::PathBuf>> {
+        self.inner.stored_path(path.as_ref())
     }
 
     /// Sets the attributes of a file. Symlinks are not followed.
@@ -120,9 +167,8 @@ impl LxVolume {
     ///
     /// # Unix
     ///
-    /// Symlinks are followed for chmod, because the `fchmodat` syscall does not offer a way to not
-    /// follow symlinks. With [`LxVolumeOptions::confine_paths`], chmod never follows a symlink and
-    /// fails with `EOPNOTSUPP` when the path names one.
+    /// Chmod does not follow symlinks. On kernels without `fchmodat2`, it uses a captured
+    /// file descriptor through `/proc/self/fd` and requires procfs.
     ///
     /// The `SetAttributes::thread_uid` field is ignored, and the thread's actual capabilities are
     /// are used.
@@ -187,9 +233,7 @@ impl LxVolume {
     ///
     /// # Unix
     ///
-    /// Symlinks are followed for chmod, because the `fchmodat` syscall does not offer a way to not
-    /// follow symlinks. With [`LxVolumeOptions::confine_paths`], chmod never follows a symlink and
-    /// fails with `EOPNOTSUPP` when the path names one.
+    /// Symlinks are not followed. Changing a symlink's mode may return `ENOTSUP`.
     pub fn chmod(&self, path: impl AsRef<Path>, mode: lx::mode_t) -> lx::Result<()> {
         let mut attr = SetAttributes::default();
         attr.mode = Some(mode);
@@ -230,21 +274,42 @@ impl LxVolume {
         self.set_attr(path, attr)
     }
 
-    /// Opens or creates a file.
+    /// Opens or creates a file, rejecting final symlinks with `ELOOP`.
+    ///
+    /// Symlinks are never followed, handles are non-inheritable, and opens never
+    /// acquire a controlling terminal. Creation requires `LxCreateOptions`.
+    /// Flags use the platform's Linux `O_*` definitions from [`lx`].
+    /// Unsupported bits, including caller-selectable host safety flags, return `EINVAL`.
+    ///
+    /// # Unix
+    ///
+    /// Host data opens always use `O_NONBLOCK` to avoid waiting for a FIFO peer.
+    /// This does not make regular-file I/O asynchronous.
     ///
     /// # Windows
     ///
-    /// Not all open flags are supported. In particular, only the flags present in the `lx` module
-    /// are supported. Unknown flags are ignored.
-    ///
-    /// The `O_NOFOLLOW` flag will successfully open a symbolic link, whereas on Unix it will fail
-    /// without the `O_PATH` flag (the O_PATH flag is ignored on Windows).
+    /// Alternate data streams are not supported. Use [`PathExt`] to convert Linux filenames.
+    /// Nonblocking, direct I/O, no-atime, and synchronization flags are ignored on Windows.
     pub fn open(
         &self,
         path: impl AsRef<Path>,
         flags: i32,
         options: Option<LxCreateOptions>,
     ) -> lx::Result<LxFile> {
+        let supported = lx::O_ACCESS_MASK
+            | lx::O_CREAT
+            | lx::O_EXCL
+            | lx::O_TRUNC
+            | lx::O_APPEND
+            | lx::O_NONBLOCK
+            | lx::O_DSYNC
+            | lx::O_DIRECT
+            | lx::O_DIRECTORY
+            | lx::O_NOATIME
+            | lx::O_SYNC;
+        if flags & !supported != 0 || (flags & lx::O_CREAT != 0 && options.is_none()) {
+            return Err(lx::Error::EINVAL);
+        }
         Ok(LxFile {
             inner: self.inner.open(path.as_ref(), flags, options)?,
         })
@@ -435,10 +500,10 @@ impl LxVolume {
     /// Extended attribute names are not case sensitive. They are stored as upper case in NTFS but
     /// `list_xattr` will report them as lower case for greater compatibility with Linux.
     ///
-    /// Extended attribute names are prefixed with "LX.", and have a slightly shorter maximum length
-    /// limit than Linux. Attribute values are prefixed with a 4-byte header to allow for "empty"
-    /// values, which NTFS does not normally allow. `get_xattr` and `list_xattr` will strip these
-    /// prefixes.
+    /// Extended attribute names are prefixed with "LX.", so they can be at most 251 bytes long
+    /// rather than 255 as on Linux; longer names fail with `ERANGE`. Attribute values are prefixed
+    /// with a 4-byte header to allow for "empty" values, which NTFS does not normally allow.
+    /// `get_xattr` and `list_xattr` will strip these prefixes.
     ///
     /// Security for accessing the various attribute namespaces is not enforced.
     ///
@@ -466,10 +531,10 @@ impl LxVolume {
     /// Extended attribute names are not case sensitive. They are stored as upper case in NTFS but
     /// `list_xattr` will report them as lower case for greater compatibility with Linux.
     ///
-    /// Extended attribute names are prefixed with "LX.", and have a slightly shorter maximum length
-    /// limit than Linux. Attribute values are prefixed with a 4-byte header to allow for "empty"
-    /// values, which NTFS does not normally allow. `get_xattr` and `list_xattr` will strip these
-    /// prefixes.
+    /// Extended attribute names are prefixed with "LX.", so they can be at most 251 bytes long
+    /// rather than 255 as on Linux; longer names fail with `ERANGE`. Attribute values are prefixed
+    /// with a 4-byte header to allow for "empty" values, which NTFS does not normally allow.
+    /// `get_xattr` and `list_xattr` will strip these prefixes.
     ///
     /// Security for accessing the various attribute namespaces is not enforced.
     pub fn get_xattr(
@@ -492,10 +557,10 @@ impl LxVolume {
     /// Extended attribute names are not case sensitive. They are stored as upper case in NTFS but
     /// `list_xattr` will report them as lower case for greater compatibility with Linux.
     ///
-    /// Extended attribute names are prefixed with "LX.", and have a slightly shorter maximum length
-    /// limit than Linux. Attribute values are prefixed with a 4-byte header to allow for "empty"
-    /// values, which NTFS does not normally allow. `get_xattr` and `list_xattr` will strip these
-    /// prefixes.
+    /// Extended attribute names are prefixed with "LX.", so they can be at most 251 bytes long
+    /// rather than 255 as on Linux; longer names fail with `ERANGE`. Attribute values are prefixed
+    /// with a 4-byte header to allow for "empty" values, which NTFS does not normally allow.
+    /// `get_xattr` and `list_xattr` will strip these prefixes.
     ///
     /// Security for accessing the various attribute namespaces is not enforced.
     pub fn list_xattr(&self, path: impl AsRef<Path>, list: Option<&mut [u8]>) -> lx::Result<usize> {
@@ -509,10 +574,10 @@ impl LxVolume {
     /// Extended attribute names are not case sensitive. They are stored as upper case in NTFS but
     /// `list_xattr` will report them as lower case for greater compatibility with Linux.
     ///
-    /// Extended attribute names are prefixed with "LX.", and have a slightly shorter maximum length
-    /// limit than Linux. Attribute values are prefixed with a 4-byte header to allow for "empty"
-    /// values, which NTFS does not normally allow. `get_xattr` and `list_xattr` will strip these
-    /// prefixes.
+    /// Extended attribute names are prefixed with "LX.", so they can be at most 251 bytes long
+    /// rather than 255 as on Linux; longer names fail with `ERANGE`. Attribute values are prefixed
+    /// with a 4-byte header to allow for "empty" values, which NTFS does not normally allow.
+    /// `get_xattr` and `list_xattr` will strip these prefixes.
     ///
     /// Security for accessing the various attribute namespaces is not enforced.
     pub fn remove_xattr(
@@ -527,7 +592,7 @@ impl LxVolume {
     fn new_with_options(
         root_path: impl AsRef<Path>,
         options: &LxVolumeOptions,
-    ) -> lx::Result<Self> {
+    ) -> Result<Self, VolumeError> {
         Ok(Self {
             inner: sys::LxVolume::new(root_path.as_ref(), options)?,
         })
@@ -542,6 +607,11 @@ pub struct LxFile {
 }
 
 impl LxFile {
+    /// Retrieves attributes of the file system containing this open file.
+    pub fn stat_fs(&self) -> lx::Result<lx::StatFs> {
+        self.inner.stat_fs()
+    }
+
     /// Retrieves the attributes of the file.
     pub fn fstat(&self) -> lx::Result<lx::StatEx> {
         self.inner.fstat()
@@ -668,9 +738,18 @@ impl LxFile {
     /// from the same position by calling this function again with the offset of the entry *before*
     /// the one that cancelled the enumeration.
     ///
+    /// A call can also end before the end of the directory without the callback stopping it, as
+    /// on Windows, so a caller that needs every entry calls this function again with the offset of
+    /// the last entry until a call returns none.
+    ///
     /// # Windows
     ///
     /// The . and .. entries are always returned, but their inode number is not set.
+    /// Sandbox filtering uses the names and attributes captured in each cached
+    /// enumeration window; subsequent path-based operations recheck access.
+    /// Besides the . and .. entries, a call returns entries of one cached enumeration
+    /// window at most, so that the offsets that it returns stay valid while the caller
+    /// removes the entries that it read before it continues.
     ///
     /// # Unix
     ///
@@ -688,6 +767,14 @@ impl LxFile {
     pub fn fsync(&self, data_only: bool) -> lx::Result<()> {
         self.inner.fsync(data_only)
     }
+
+    /// Synchronizes a directory's buffer.
+    ///
+    /// The `data_only` request may be upgraded to a full sync on platforms that do not support
+    /// data-only synchronization of directories.
+    pub fn fsync_dir(&self, data_only: bool) -> lx::Result<()> {
+        self.inner.fsync_dir(data_only)
+    }
 }
 
 /// Sets options used by an LxVolume. These control whether metadata is enabled, and set defaults
@@ -695,7 +782,7 @@ impl LxFile {
 ///
 /// # Unix
 ///
-/// Except for `confine_paths`, these options have no effect on Unix platforms.
+/// These options have no effect on Unix platforms.
 #[derive(Clone)]
 pub struct LxVolumeOptions {
     uid: Option<lx::uid_t>,
@@ -833,7 +920,7 @@ impl LxVolumeOptions {
                 }
                 "umask" => {
                     if let Some(value) = value {
-                        if let Ok(umask) = value.parse::<u32>() {
+                        if let Ok(umask) = u32::from_str_radix(value, 8) {
                             if (umask & !0o777) == 0 {
                                 options.umask(umask);
                             } else {
@@ -848,7 +935,7 @@ impl LxVolumeOptions {
                 }
                 "dmask" => {
                     if let Some(value) = value {
-                        if let Ok(dmask) = value.parse::<u32>() {
+                        if let Ok(dmask) = u32::from_str_radix(value, 8) {
                             if (dmask & !0o777) == 0 {
                                 options.dmask(dmask);
                             } else {
@@ -863,7 +950,7 @@ impl LxVolumeOptions {
                 }
                 "fmask" => {
                     if let Some(value) = value {
-                        if let Ok(fmask) = value.parse::<u32>() {
+                        if let Ok(fmask) = u32::from_str_radix(value, 8) {
                             if (fmask & !0o777) == 0 {
                                 options.fmask(fmask);
                             } else {
@@ -924,7 +1011,9 @@ impl LxVolumeOptions {
     }
 
     /// Creates a new `LxVolume` with the current options.
-    pub fn new_volume(&self, root_path: impl AsRef<Path>) -> lx::Result<LxVolume> {
+    ///
+    /// Setup failures retain host capability diagnostics and their underlying OS error.
+    pub fn new_volume(&self, root_path: impl AsRef<Path>) -> Result<LxVolume, VolumeError> {
         LxVolume::new_with_options(root_path, self)
     }
 
@@ -1056,18 +1145,13 @@ impl LxVolumeOptions {
         self.readonly
     }
 
-    /// Never follow a symbolic link while resolving a path inside the volume.
+    /// Only create symbolic links that host path resolution never follows.
     ///
     /// Use this when the paths come from an untrusted client that can also create symbolic links.
     ///
     /// # Unix
     ///
-    /// Every operation opens the parent directory of its path strictly beneath the volume root
-    /// without following any symbolic link, and then applies the operation to the final
-    /// component without following it. A path that crosses a symbolic link fails with `ELOOP`.
-    /// Opening or truncating a symbolic link fails with `ELOOP`, and changing its mode fails with
-    /// `EOPNOTSUPP`. Extended attribute and file system statistics calls use the pinned parent
-    /// directory instead of an absolute host path.
+    /// This has no effect, because a volume never follows a symbolic link beneath its root.
     ///
     /// # Windows
     ///
@@ -1090,7 +1174,7 @@ impl Default for LxVolumeOptions {
 ///
 /// The user ID and group ID are only used on Windows; on Unix platforms, set the thread's effective
 /// user ID and group ID to change the owner of a newly created file.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct LxCreateOptions {
     mode: lx::mode_t,
     #[cfg_attr(not(windows), expect(dead_code))]
@@ -1183,6 +1267,56 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
     use tempfile::TempDir;
+    use test_with_tracing::test;
+
+    #[test]
+    fn unsupported_open_flags_do_not_change_files() {
+        let env = TestEnv::new();
+        env.create_file("file", "unchanged");
+        let original_stat = env.volume.lstat("file").unwrap();
+        for unsupported in [
+            lx::O_PATH,
+            lx::O_NOCTTY,
+            lx::O_CLOEXEC,
+            lx::O_LARGEFILE,
+            lx::O_NOFOLLOW,
+            0x2000,
+            0x400000,
+            i32::MIN,
+        ] {
+            for name in ["file", "new"] {
+                let result = env.volume.open(
+                    name,
+                    unsupported | lx::O_WRONLY | lx::O_TRUNC | lx::O_CREAT,
+                    Some(LxCreateOptions::default()),
+                );
+                assert_eq!(result.err().unwrap(), lx::Error::EINVAL);
+                assert_eq!(env.volume.lstat("file").unwrap(), original_stat);
+            }
+        }
+        assert_eq!(
+            fs::read(env.root_dir.path().join("file")).unwrap(),
+            b"unchanged"
+        );
+        assert!(!env.root_dir.path().join("new").exists());
+    }
+
+    #[test]
+    fn directory_only_open_rejects_regular_files() {
+        let env = TestEnv::new();
+        env.create_file("file", "unchanged");
+        assert_eq!(
+            env.volume
+                .open("file", lx::O_DIRECTORY, None)
+                .err()
+                .unwrap(),
+            lx::Error::ENOTDIR
+        );
+        assert_eq!(
+            fs::read(env.root_dir.path().join("file")).unwrap(),
+            b"unchanged"
+        );
+    }
 
     #[test]
     fn lstat() {
@@ -1218,10 +1352,7 @@ mod tests {
         assert_eq!(stat, fstat);
 
         let stat = env.volume.lstat("").unwrap();
-        let file = env
-            .volume
-            .open("", lx::O_RDONLY | lx::O_DIRECTORY, None)
-            .unwrap();
+        let file = env.volume.open("", lx::O_DIRECTORY, None).unwrap();
 
         let fstat = file.fstat().unwrap().into();
         println!("{:#?}", fstat);
@@ -1231,6 +1362,14 @@ mod tests {
     #[test]
     fn read_write() {
         let env = TestEnv::new();
+        assert_eq!(
+            env.volume
+                .open("testfile", lx::O_WRONLY | lx::O_CREAT, None)
+                .err()
+                .unwrap(),
+            lx::Error::EINVAL
+        );
+        assert!(!env.root_dir.path().join("testfile").exists());
         let file = env
             .volume
             .open(
@@ -1281,6 +1420,23 @@ mod tests {
     }
 
     #[test]
+    fn pwrite_refuses_negative_offsets() {
+        // Linux fails a write at a negative offset with EINVAL. Windows takes the offsets -1 and
+        // -2 for FILE_WRITE_TO_END_OF_FILE and FILE_USE_FILE_POINTER_POSITION, which write at the
+        // end of the file and at the file pointer instead.
+        let env = TestEnv::new();
+        env.create_file("testfile", "x");
+        let file = env.volume.open("testfile", lx::O_RDWR, None).unwrap();
+        for offset in [-1, -2, lx::off_t::MIN] {
+            assert_eq!(file.pwrite(b"X", offset, 0).unwrap_err(), lx::Error::EINVAL);
+        }
+        assert_eq!(
+            fs::read(env.root_dir.path().join("testfile")).unwrap(),
+            b"x"
+        );
+    }
+
+    #[test]
     fn append_truncate() {
         // A file opened with O_APPEND must still support ftruncate, matching Linux behavior. On
         // Windows, O_APPEND strips FILE_WRITE_DATA to enforce append-only writes, which previously
@@ -1321,6 +1477,62 @@ mod tests {
     }
 
     #[test]
+    fn truncating_open_keeps_the_access_mode() {
+        // Linux truncates a file that O_TRUNC opens even when the access mode does not allow
+        // writing, but the descriptor keeps that access mode, so it can neither write nor
+        // truncate the file. Windows truncates only through a handle with write access, which
+        // the descriptor must not keep.
+        let env = TestEnv::new();
+        for flags in [lx::O_RDONLY, lx::O_NOACCESS] {
+            env.create_file("testfile", "hello");
+            let file = env
+                .volume
+                .open("testfile", flags | lx::O_TRUNC, None)
+                .unwrap();
+            assert_eq!(file.fstat().unwrap().file_size, 0);
+            assert_eq!(file.pwrite(b"guest", 0, 0).unwrap_err().value(), lx::EBADF);
+            assert_eq!(file.truncate(5, 0).unwrap_err().value(), lx::EINVAL);
+            assert_eq!(fs::read(env.root_dir.path().join("testfile")).unwrap(), b"");
+        }
+
+        // The same holds when the open creates the file, which needs no truncation.
+        let file = env
+            .volume
+            .open(
+                "created",
+                lx::O_RDONLY | lx::O_CREAT | lx::O_TRUNC,
+                Some(LxCreateOptions::new(0o666, 0, 0)),
+            )
+            .unwrap();
+        assert_eq!(file.pwrite(b"guest", 0, 0).unwrap_err().value(), lx::EBADF);
+        assert_eq!(file.truncate(5, 0).unwrap_err().value(), lx::EINVAL);
+        assert_eq!(fs::read(env.root_dir.path().join("created")).unwrap(), b"");
+    }
+
+    #[test]
+    fn truncating_append_open_stays_append_only() {
+        // Linux writes through a descriptor opened with O_APPEND at the end of the file,
+        // whatever the offset, including after O_TRUNC truncated the file at open.
+        let env = TestEnv::new();
+        for (flags, expected) in [
+            (lx::O_WRONLY | lx::O_APPEND, b"helloabcd".as_slice()),
+            (
+                lx::O_WRONLY | lx::O_APPEND | lx::O_TRUNC,
+                b"abcd".as_slice(),
+            ),
+        ] {
+            env.create_file("testfile", "hello");
+            let file = env.volume.open("testfile", flags, None).unwrap();
+            assert_eq!(file.pwrite(b"ab", 0, 0).unwrap(), 2);
+            assert_eq!(file.pwrite(b"cd", 0, 0).unwrap(), 2);
+            assert_eq!(
+                fs::read(env.root_dir.path().join("testfile")).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn read_dir() {
         let env = TestEnv::new();
         let mut map = HashMap::new();
@@ -1332,10 +1544,7 @@ mod tests {
             assert!(map.insert(name, false).is_none());
         }
 
-        let mut dir = env
-            .volume
-            .open("", lx::O_RDONLY | lx::O_DIRECTORY, None)
-            .unwrap();
+        let mut dir = env.volume.open("", lx::O_DIRECTORY, None).unwrap();
 
         let mut count = 0;
         let mut next_offset = 0;
@@ -1427,10 +1636,7 @@ mod tests {
     fn read_dir_panic() {
         let env = TestEnv::new();
         env.create_file("testfile", "test");
-        let mut dir = env
-            .volume
-            .open("", lx::O_RDONLY | lx::O_DIRECTORY, None)
-            .unwrap();
+        let mut dir = env.volume.open("", lx::O_DIRECTORY, None).unwrap();
 
         // Make sure the closure can safely panic even when invoked through the C callback on
         // Windows.
@@ -1643,6 +1849,199 @@ mod tests {
                 .unwrap_err()
                 .value(),
             lx::EINVAL
+        );
+    }
+
+    /// Like Linux's `symlink(2)`, creating a symbolic link to an empty target
+    /// fails with `ENOENT` and creates nothing. On Windows, the empty target,
+    /// which names the link's own directory, would otherwise get an NT link
+    /// from a volume that does not confine paths, and a WSL-style link from
+    /// one that does.
+    #[test]
+    fn symlink_rejects_an_empty_target() {
+        for confine_paths in [false, true] {
+            let env = TestEnv::with_options(LxVolumeOptions::new().confine_paths(confine_paths));
+            env.create_file("testdir/testfile", "test");
+            let link = Path::from_lx("testdir/link").unwrap();
+            assert_eq!(
+                env.volume
+                    .symlink(&link, "", LxCreateOptions::new(0, 0, 0))
+                    .unwrap_err(),
+                lx::Error::ENOENT,
+                "confine_paths={confine_paths}"
+            );
+            assert_eq!(
+                env.volume
+                    .symlink_stat(&link, "", LxCreateOptions::new(0, 0, 0))
+                    .unwrap_err(),
+                lx::Error::ENOENT,
+                "confine_paths={confine_paths}"
+            );
+            assert_eq!(
+                env.volume.lstat(&link).unwrap_err(),
+                lx::Error::ENOENT,
+                "confine_paths={confine_paths}"
+            );
+        }
+    }
+
+    #[test]
+    fn symlink_ancestors_are_not_walked() {
+        fn expect_traversal_error<T>(result: lx::Result<T>) {
+            let error = result.err().expect("symlink traversal must be rejected");
+            if matches!(error, lx::Error::ELOOP | lx::Error::ENOTDIR) {
+                return;
+            }
+            // Unhandled LX reparse tags can be rejected by the filesystem itself.
+            #[cfg(windows)]
+            if error == lx::Error::ENXIO {
+                return;
+            }
+            panic!("expected a traversal error, got {error}");
+        }
+
+        let env = TestEnv::new();
+        env.create_file("target/file", "unchanged");
+        env.create_file("source", "source");
+        let target = Path::from_lx("target/file").unwrap();
+        env.volume.chmod(&target, 0o600).unwrap();
+        let initial_mode = env.volume.lstat(&target).unwrap().mode;
+        env.volume
+            .set_xattr(&target, "user.test", b"original", lx::XATTR_CREATE)
+            .unwrap();
+        let mut value = [0; 32];
+        let size = env
+            .volume
+            .get_xattr(&target, "user.test", Some(&mut value))
+            .unwrap();
+        assert_eq!(&value[..size], b"original");
+        let mut names = [0; 512];
+        let size = env.volume.list_xattr(&target, Some(&mut names)).unwrap();
+        assert!(
+            names[..size]
+                .split(|&c| c == 0)
+                .any(|name| name == b"user.test")
+        );
+        env.volume
+            .symlink(
+                Path::from_lx("target/childlink").unwrap(),
+                "file",
+                LxCreateOptions::default(),
+            )
+            .unwrap();
+        env.volume
+            .symlink("link", "target", LxCreateOptions::default())
+            .unwrap();
+        let file = Path::from_lx("link/file").unwrap();
+        let new = Path::from_lx("link/new").unwrap();
+        expect_traversal_error(env.volume.lstat(&file));
+        expect_traversal_error(env.volume.statx(&file));
+        expect_traversal_error(env.volume.open(&file, lx::O_RDONLY, None));
+        expect_traversal_error(env.volume.open(
+            &file,
+            lx::O_WRONLY | lx::O_CREAT | lx::O_TRUNC,
+            Some(LxCreateOptions::default()),
+        ));
+        expect_traversal_error(env.volume.mkdir_stat(&new, LxCreateOptions::default()));
+        expect_traversal_error(env.volume.mknod_stat(
+            &new,
+            LxCreateOptions::new(lx::S_IFREG | 0o600, 0, 0),
+            0,
+        ));
+        expect_traversal_error(
+            env.volume
+                .symlink_stat(&new, "file", LxCreateOptions::default()),
+        );
+        expect_traversal_error(
+            env.volume
+                .read_link(Path::from_lx("link/childlink").unwrap()),
+        );
+        expect_traversal_error(env.volume.unlink(&file, 0));
+        expect_traversal_error(env.volume.rename("source", &new, 0));
+        expect_traversal_error(env.volume.rename(&file, "renamed", 0));
+        expect_traversal_error(env.volume.link("source", &new));
+        expect_traversal_error(env.volume.link(&file, "hardlink"));
+        expect_traversal_error(env.volume.truncate(&file, 0, 0));
+        expect_traversal_error(env.volume.chmod(&file, 0o400));
+        expect_traversal_error(env.volume.stat_fs(&file));
+        expect_traversal_error(env.volume.set_xattr(
+            &file,
+            "user.test",
+            b"value",
+            lx::XATTR_REPLACE,
+        ));
+        expect_traversal_error(env.volume.get_xattr(&file, "user.test", Some(&mut value)));
+        expect_traversal_error(env.volume.list_xattr(&file, Some(&mut names)));
+        expect_traversal_error(env.volume.remove_xattr(&file, "user.test"));
+        let size = env
+            .volume
+            .get_xattr(&target, "user.test", Some(&mut value))
+            .unwrap();
+        assert_eq!(&value[..size], b"original");
+        assert_eq!(env.volume.lstat(&target).unwrap().mode, initial_mode);
+        assert_eq!(
+            fs::read(env.root_dir.path().join("target/file")).unwrap(),
+            b"unchanged"
+        );
+        assert_eq!(
+            fs::read(env.root_dir.path().join("source")).unwrap(),
+            b"source"
+        );
+        assert!(!env.root_dir.path().join("target/new").exists());
+        assert!(!env.root_dir.path().join("hardlink").exists());
+    }
+
+    #[test]
+    fn final_symlinks_remain_operable() {
+        let env = TestEnv::new();
+        env.create_file("target/file", "unchanged");
+        env.volume
+            .symlink("link", "target/file", LxCreateOptions::default())
+            .unwrap();
+        assert!(lx::s_islnk(env.volume.lstat("link").unwrap().mode));
+        assert_eq!(env.volume.read_link("link").unwrap(), "target/file");
+        for flags in [
+            lx::O_RDONLY,
+            lx::O_RDWR,
+            lx::O_WRONLY | lx::O_TRUNC,
+            lx::O_CREAT | lx::O_RDONLY,
+            lx::O_CREAT | lx::O_WRONLY | lx::O_TRUNC,
+        ] {
+            let options = (flags & lx::O_CREAT != 0).then(LxCreateOptions::default);
+            assert_eq!(
+                env.volume.open("link", flags, options).err().unwrap(),
+                lx::Error::ELOOP
+            );
+            assert_eq!(env.volume.read_link("link").unwrap(), "target/file");
+        }
+        env.volume.rename("link", "renamed", 0).unwrap();
+        assert_eq!(env.volume.read_link("renamed").unwrap(), "target/file");
+        env.volume.unlink("renamed", 0).unwrap();
+        assert_eq!(
+            fs::read(env.root_dir.path().join("target/file")).unwrap(),
+            b"unchanged"
+        );
+    }
+
+    #[test]
+    fn paths_cannot_escape_the_volume() {
+        let env = TestEnv::new();
+        env.create_file("file", "unchanged");
+        for path in ["../file", "./file", "dir/../file"] {
+            let path = Path::from_lx(path).unwrap();
+            assert_eq!(env.volume.lstat(&path).unwrap_err(), lx::Error::EINVAL);
+            assert_eq!(
+                env.volume
+                    .open(&path, lx::O_WRONLY | lx::O_TRUNC, None)
+                    .err()
+                    .unwrap(),
+                lx::Error::EINVAL
+            );
+            assert_eq!(env.volume.unlink(&path, 0).unwrap_err(), lx::Error::EINVAL);
+        }
+        assert_eq!(
+            fs::read(env.root_dir.path().join("file")).unwrap(),
+            b"unchanged"
         );
     }
 
@@ -2017,6 +2416,25 @@ mod tests {
     }
 
     #[test]
+    fn link_to_a_one_character_name() {
+        let env = TestEnv::new();
+        env.create_file("testfile", "test");
+        let stat = env.volume.lstat("testfile").unwrap();
+
+        // On Windows, a name of one UTF-16 unit makes the shortest
+        // FILE_LINK_INFORMATION buffer.
+        env.volume.link("testfile", "a").unwrap();
+        let stat2 = env.volume.lstat("a").unwrap();
+        assert_eq!(stat2.inode_nr, stat.inode_nr);
+        assert_eq!(stat2.link_count, 2);
+
+        let stat2 = env.volume.link_stat("testfile", "b").unwrap();
+        assert_eq!(stat2.inode_nr, stat.inode_nr);
+        assert_eq!(stat2.link_count, 3);
+        assert_eq!(fs::read(env.root_dir.path().join("b")).unwrap(), b"test");
+    }
+
+    #[test]
     fn stat_fs() {
         let env = TestEnv::new();
         let stat_fs = env.volume.stat_fs("").unwrap();
@@ -2046,6 +2464,13 @@ mod tests {
         let file = env.volume.open("testfile", lx::O_RDONLY, None).unwrap();
         file.fsync(false).unwrap();
         file.fsync(true).unwrap();
+
+        let dir = env
+            .volume
+            .open("", lx::O_RDONLY | lx::O_DIRECTORY, None)
+            .unwrap();
+        dir.fsync_dir(false).unwrap();
+        dir.fsync_dir(true).unwrap();
     }
 
     #[test]
@@ -2194,6 +2619,91 @@ mod tests {
         assert_eq!(&buffer[..3], b"baz");
     }
 
+    #[test]
+    fn xattr_name_length() {
+        // Linux allows names of up to 255 bytes. On Windows, an attribute is an NTFS extended
+        // attribute named "LX." and the attribute's name, and NTFS allows EA names of up to 254
+        // bytes.
+        const NAME_MAX: usize = if cfg!(windows) { 251 } else { 255 };
+
+        fn name(len: usize) -> Vec<u8> {
+            let mut name = b"user.a".to_vec();
+            name.resize(len, b'x');
+            name
+        }
+
+        let env = TestEnv::new();
+        env.create_file("testfile", "test");
+        env.volume
+            .set_xattr("testfile", "user.a", b"secret", 0)
+            .unwrap();
+
+        // An attribute with the longest name can be set, read, and removed.
+        let longest = name(NAME_MAX);
+        let longest = lx::LxStr::from_bytes(&longest);
+        env.volume
+            .set_xattr("testfile", longest, b"long", 0)
+            .unwrap();
+
+        let mut value = [0u8; 16];
+        let size = env
+            .volume
+            .get_xattr("testfile", longest, Some(&mut value))
+            .unwrap();
+
+        assert_eq!(&value[..size], b"long");
+        env.volume.remove_xattr("testfile", longest).unwrap();
+        let err = env.volume.get_xattr("testfile", longest, None).unwrap_err();
+
+        assert_eq!(err.value(), lx::ENODATA);
+
+        // A longer name fails with ERANGE, rather than reaching an attribute whose name it starts
+        // with.
+        for len in NAME_MAX + 1..=262 {
+            let long = name(len);
+            let long = lx::LxStr::from_bytes(&long);
+            let results = [
+                (
+                    "get",
+                    env.volume
+                        .get_xattr("testfile", long, Some(&mut value))
+                        .map(drop),
+                ),
+                (
+                    "get size",
+                    env.volume.get_xattr("testfile", long, None).map(drop),
+                ),
+                ("set", env.volume.set_xattr("testfile", long, b"long", 0)),
+                (
+                    "create",
+                    env.volume
+                        .set_xattr("testfile", long, b"long", lx::XATTR_CREATE),
+                ),
+                (
+                    "replace",
+                    env.volume
+                        .set_xattr("testfile", long, b"long", lx::XATTR_REPLACE),
+                ),
+                ("remove", env.volume.remove_xattr("testfile", long)),
+            ];
+
+            for (operation, result) in results {
+                assert_eq!(
+                    result.map_err(|err| err.value()),
+                    Err(lx::ERANGE),
+                    "{operation} of a {len}-byte name"
+                );
+            }
+        }
+
+        let size = env
+            .volume
+            .get_xattr("testfile", "user.a", Some(&mut value))
+            .unwrap();
+
+        assert_eq!(&value[..size], b"secret");
+    }
+
     // This test is disabled in CI on Windows only, because it requires NTFS support for setting
     // the case sensitive directory attribute, which is only enabled if the WSL optional component
     // is installed.
@@ -2261,6 +2771,47 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.value(), lx::EEXIST);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn stored_path_has_the_names_that_the_file_system_stores() {
+        let env = TestEnv::new();
+        env.create_file("Dir/File.txt", "data");
+        env.create_file("Dir/long-file-name.txt", "data");
+        fs::hard_link(
+            env.root_dir.path().join("Dir/File.txt"),
+            env.root_dir.path().join("Dir/Link.txt"),
+        )
+        .unwrap();
+        let stored = |path: &str| {
+            env.volume
+                .stored_path(Path::from_lx(path).unwrap())
+                .unwrap()
+        };
+        let expected = |path: &str| Some(PathBuf::from_lx(path).unwrap());
+
+        assert_eq!(stored("Dir/File.txt"), expected("Dir/File.txt"));
+        assert_eq!(stored("Dir/Link.txt"), expected("Dir/Link.txt"));
+        assert_eq!(stored(""), Some(PathBuf::new()));
+        assert_eq!(stored("Dir/missing"), None);
+        assert_eq!(stored("missing/File.txt"), None);
+        // Windows also resolves a name in another case, and the 8.3 short name
+        // of a long name on a volume that generates short names.
+        assert_eq!(stored("dir/FILE.TXT"), expected("Dir/File.txt"));
+        assert_eq!(stored("dir/link.txt"), expected("Dir/Link.txt"));
+        if env.root_dir.path().join("Dir/LONG-F~1.TXT").exists() {
+            assert_eq!(
+                stored("Dir/LONG-F~1.TXT"),
+                expected("Dir/long-file-name.txt")
+            );
+            assert_eq!(
+                stored("DIR/long-f~1.txt"),
+                expected("Dir/long-file-name.txt")
+            );
+        } else {
+            tracing::info!("the volume does not generate 8.3 short names");
+        }
     }
 
     #[test]
@@ -2368,6 +2919,76 @@ mod tests {
             .unwrap();
 
         assert_ne!(stat1.inode_nr, stat2.inode_nr);
+    }
+
+    #[test]
+    fn permission_mask_options() {
+        for (value, mask) in [
+            ("0", 0u32),
+            ("022", 0o022),
+            ("22", 0o022),
+            ("111", 0o111),
+            ("0777", 0o777),
+            ("777", 0o777),
+            ("", 0),
+            ("8", 0),
+            ("18", 0),
+            ("1000", 0),
+        ] {
+            let options = LxVolumeOptions::from_option_string(&format!(
+                "umask={value};dmask={value};fmask={value}"
+            ));
+            assert_eq!(options.umask, !mask, "umask={value}");
+            assert_eq!(options.dmask, !mask, "dmask={value}");
+            assert_eq!(options.fmask, !mask, "fmask={value}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn permission_masks_apply_by_file_type() {
+        let env = TestEnv::new();
+        env.create_file("testdir/testfile", "test");
+
+        for metadata in [false, true] {
+            for (umask, dmask, fmask) in [
+                (0, 0, 0),
+                (0o022, 0, 0),
+                (0, 0o022, 0),
+                (0, 0, 0o111),
+                (0o022, 0, 0o111),
+                (0o022, 0o022, 0o111),
+            ] {
+                let volume = LxVolumeOptions::new()
+                    .metadata(metadata)
+                    .umask(umask)
+                    .dmask(dmask)
+                    .fmask(fmask)
+                    .new_volume(env.root_dir.path())
+                    .unwrap();
+
+                for (path, mask, flags) in [
+                    ("", dmask, lx::O_DIRECTORY),
+                    ("testdir", dmask, lx::O_DIRECTORY),
+                    ("testdir/testfile", fmask, lx::O_RDONLY),
+                ] {
+                    let path = Path::from_lx(path).unwrap();
+                    let expected = env.volume.lstat(&path).unwrap().mode & !(umask | mask);
+                    assert_eq!(
+                        volume.lstat(&path).unwrap().mode,
+                        expected,
+                        "lstat({path:?}), metadata={metadata}, umask={umask:o}, dmask={dmask:o}, fmask={fmask:o}"
+                    );
+
+                    let file = volume.open(&path, flags, None).unwrap();
+                    assert_eq!(
+                        u32::from(file.fstat().unwrap().mode),
+                        expected,
+                        "fstat({path:?}), metadata={metadata}, umask={umask:o}, dmask={dmask:o}, fmask={fmask:o}"
+                    );
+                }
+            }
+        }
     }
 
     fn check_symlink(volume: &LxVolume, path: impl AsRef<Path>, target: &str) {

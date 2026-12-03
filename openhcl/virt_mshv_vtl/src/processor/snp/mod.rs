@@ -602,10 +602,10 @@ impl SnpBackedShared {
             SevStatusMsr::from(msr.read_msr(x86defs::X86X_AMD_MSR_SEV).expect("read msr"));
         tracing::info!(CVM_ALLOWED, ?sev_status, "SEV status");
 
-        #[cfg(feature = "disable_secure_avic")]
-        let secure_avic = false;
-        #[cfg(not(feature = "disable_secure_avic"))]
-        let secure_avic = sev_status.secure_avic();
+        let secure_avic = cfg_select! {
+            feature = "disable_secure_avic" => false,
+            _ => sev_status.secure_avic(),
+        };
         tracing::info!(CVM_ALLOWED, ?secure_avic, "Secure AVIC status");
 
         // Configure timer interface for lower VTLs.
@@ -1674,6 +1674,9 @@ impl UhProcessor<'_, SnpBacked> {
             .run()
             .map_err(|e| dev.fatal_error(SnpRunVpError::RunVpError(e).into()))?;
 
+        // A successful run can return VMSA state without a SynIC message.
+        has_intercept &= self.runner.exit_message().header.typ != HvMessageType::HvMessageTypeNone;
+
         let entered_from_vtl = next_vtl;
 
         self.shared
@@ -2261,7 +2264,8 @@ impl UhProcessor<'_, SnpBacked> {
                 HvMessageType::HvMessageTypeSynicSintDeliverable => {
                     self.handle_synic_deliverable_exit();
                 }
-                HvMessageType::HvMessageTypeX64Halt
+                HvMessageType::HvMessageTypeNone
+                | HvMessageType::HvMessageTypeX64Halt
                 | HvMessageType::HvMessageTypeExceptionIntercept => {
                     // Ignore. Note: it is possible to get the ExceptionIntercept
                     // message for reflect #VC.
@@ -2461,6 +2465,10 @@ impl<T: CpuIo> X86EmulatorSupport for UhEmulationState<'_, '_, T, SnpBacked> {
     fn cr0(&mut self) -> u64 {
         let vmsa = self.vp.runner.vmsa(self.vtl);
         vmsa.cr0()
+    }
+
+    fn cr4(&mut self) -> u64 {
+        self.vp.runner.vmsa(self.vtl).cr4()
     }
 
     fn rflags(&mut self) -> RFlags {
@@ -2760,6 +2768,9 @@ impl AccessVpState for UhVpStateAccess<'_, '_, SnpBacked> {
             interrupt_shadow: false,    // TODO SNP
             pending_event: None,        // TODO SNP
             pending_interruption: None, // TODO SNP
+            nmi_pending_count: None,
+            // TODO SNP
+            interrupt_shadow_kind: None,
         })
     }
 
@@ -2771,7 +2782,19 @@ impl AccessVpState for UhVpStateAccess<'_, '_, SnpBacked> {
             interrupt_shadow: _,     // TODO SNP
             pending_event: _,        // TODO SNP
             pending_interruption: _, // TODO SNP
+            nmi_pending_count,
+            interrupt_shadow_kind,
         } = value;
+        // This backend holds at most one pending NMI, so it cannot restore a
+        // count of them. Refuse it before changing any state.
+        if nmi_pending_count.is_some() {
+            return Err(vp_state::Error::Unimplemented("nmi_pending_count"));
+        }
+        // This backend does not restore an interrupt shadow yet (TODO SNP), so
+        // it cannot restore a kind. Refuse it before changing any state.
+        if interrupt_shadow_kind.is_some() {
+            return Err(vp_state::Error::Unimplemented("interrupt_shadow_kind"));
+        }
         let lapic = &mut self.vp.backing.cvm.lapics[self.vtl];
         lapic.activity = mp_state;
         lapic.nmi_pending = nmi_pending;
@@ -2946,6 +2969,70 @@ impl AccessVpState for UhVpStateAccess<'_, '_, SnpBacked> {
         let vp::TscAux { value } = *value;
         self.vp.runner.vmsa_mut(self.vtl).set_tsc_aux(value as u32);
         Ok(())
+    }
+
+    fn spec_ctrl(&mut self) -> Result<vp::SpecCtrl, Self::Error> {
+        Err(vp_state::Error::Unimplemented("spec_ctrl"))
+    }
+
+    fn set_spec_ctrl(&mut self, _value: &vp::SpecCtrl) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("spec_ctrl"))
+    }
+
+    fn umwait_control(&mut self) -> Result<vp::UmwaitControl, Self::Error> {
+        Err(vp_state::Error::Unimplemented("umwait_control"))
+    }
+
+    fn set_umwait_control(&mut self, _value: &vp::UmwaitControl) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("umwait_control"))
+    }
+
+    fn debug_ctl(&mut self) -> Result<vp::DebugCtl, Self::Error> {
+        Err(vp_state::Error::Unimplemented("debug_ctl"))
+    }
+
+    fn set_debug_ctl(&mut self, _value: &vp::DebugCtl) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("debug_ctl"))
+    }
+
+    fn misc_msrs(&mut self) -> Result<vp::MiscMsrs, Self::Error> {
+        Err(vp_state::Error::Unimplemented("misc_msrs"))
+    }
+
+    fn set_misc_msrs(&mut self, _value: &vp::MiscMsrs) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("misc_msrs"))
+    }
+
+    fn machine_check(&mut self) -> Result<vp::MachineCheck, Self::Error> {
+        Err(vp_state::Error::Unimplemented("machine_check"))
+    }
+
+    fn set_machine_check(&mut self, _value: &vp::MachineCheck) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("machine_check"))
+    }
+
+    fn bndcfgs(&mut self) -> Result<vp::Bndcfgs, Self::Error> {
+        Err(vp_state::Error::Unimplemented("bndcfgs"))
+    }
+
+    fn set_bndcfgs(&mut self, _value: &vp::Bndcfgs) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("bndcfgs"))
+    }
+
+    fn svm_msrs(&mut self) -> Result<vp::SvmMsrs, Self::Error> {
+        Err(vp_state::Error::Unimplemented("svm_msrs"))
+    }
+
+    fn set_svm_msrs(&mut self, _value: &vp::SvmMsrs) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("svm_msrs"))
+    }
+
+    fn osvw(&mut self) -> Result<vp::Osvw, Self::Error> {
+        Err(vp_state::Error::Unimplemented("osvw"))
+    }
+
+    fn set_osvw(&mut self, _value: &vp::Osvw) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("osvw"))
     }
 
     fn cet(&mut self) -> Result<vp::Cet, Self::Error> {

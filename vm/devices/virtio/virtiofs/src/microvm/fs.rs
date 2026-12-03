@@ -4,6 +4,7 @@
 //! microVM filesystem construction, policy hooks, and attachment restore.
 
 use super::MAX_FUSE_REQUEST_BYTES;
+use super::file::DirectorySnapshotBudget;
 use super::owner::CallerIdentity;
 use super::policy::SubtreePolicy;
 use super::profile::MICROVM_AGGREGATE_MAX_CHILDREN;
@@ -19,7 +20,7 @@ use super::saved_state::MAX_DIRECTORY_BYTES;
 use super::saved_state::MAX_DIRECTORY_ENTRIES;
 use super::saved_state::MAX_HANDLES;
 use super::saved_state::MAX_INODES;
-use super::saved_state::SUBTREE_POLICY_SCHEMA_VERSION;
+use super::saved_state::SCHEMA_VERSION;
 use super::saved_state::SavedHandle;
 use super::saved_state::SavedInode;
 use super::saved_state::SavedState;
@@ -30,18 +31,17 @@ use super::state::saved_aggregate_children;
 use super::state::saved_identity;
 use super::state::saved_negotiation;
 use super::state::saved_policy_paths;
-use super::state::schema_version;
 use super::state::session_state_from_saved;
 use super::state::validate_identity;
 use super::state::validate_microvm_state;
 use super::state::validate_relative_path;
 use super::state::validate_reopenable_alias;
-use super::state::validate_saved_identity;
 use crate::ATTRIBUTE_TIMEOUT;
 use crate::ENTRY_TIMEOUT;
 use crate::FuseNegotiation;
 use crate::HandleMap;
 use crate::InodeMap;
+use crate::RENAME_EXCHANGE;
 use crate::VirtioFs;
 use crate::VirtioFsInner;
 use crate::VirtioFsMode;
@@ -99,6 +99,10 @@ pub(crate) fn configure_session(fs: &VirtioFs, info: &mut SessionInfo) {
 /// The longest symbolic link target, in bytes, that Linux accepts.
 const MAX_SYMLINK_TARGET_BYTES: usize = 4095;
 
+/// Linux's `RENAME_NOREPLACE` flag for `renameat2`, which refuses to replace
+/// an existing name.
+const RENAME_NOREPLACE: u32 = 1;
+
 /// Validates a guest symbolic link target without rewriting it.
 pub(crate) fn validate_symlink_target(fs: &VirtioFs, target: &lx::LxStr) -> lx::Result<()> {
     // The microVM volume never follows a symbolic link while resolving a host
@@ -117,6 +121,39 @@ pub(crate) fn validate_symlink_target(fs: &VirtioFs, target: &lx::LxStr) -> lx::
     Ok(())
 }
 
+/// Validates the file type of a node that the guest makes with `mknod`.
+///
+/// A microVM guest makes only regular files, which a type of 0 also makes,
+/// FIFOs, and sockets. Linux lets a caller without `CAP_MKNOD` make a
+/// whiteout, character device 0:0, and a privileged OpenVMM could make any
+/// device node, so character and block devices fail with `EPERM`, as Linux
+/// fails a device that it denies, before the host is asked. The other types
+/// fail as `mknod(2)` fails them, so that every host reports the same errors.
+pub(crate) fn validate_mknod_type(fs: &VirtioFs, mode: u32) -> lx::Result<()> {
+    if !fs.is_microvm() {
+        return Ok(());
+    }
+    match mode & lx::S_IFMT {
+        0 | lx::S_IFREG | lx::S_IFIFO | lx::S_IFSOCK => Ok(()),
+        lx::S_IFCHR | lx::S_IFBLK | lx::S_IFDIR => Err(lx::Error::EPERM),
+        _ => Err(lx::Error::EINVAL),
+    }
+}
+
+/// Validates the flags of a guest rename.
+///
+/// `RENAME_WHITEOUT` leaves a whiteout, character device 0:0, at the old
+/// name, which [`validate_mknod_type`] refuses to make, so a microVM rename
+/// passes the host no flag, `RENAME_NOREPLACE`, or `RENAME_EXCHANGE`, and
+/// fails with `EINVAL` otherwise, as Linux fails a flag that a filesystem
+/// does not support, or those two flags together.
+pub(crate) fn validate_rename_flags(fs: &VirtioFs, flags: u32) -> lx::Result<()> {
+    if fs.is_microvm() && !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE) {
+        return Err(lx::Error::EINVAL);
+    }
+    Ok(())
+}
+
 pub(crate) fn insert_inode(
     fs: &VirtioFs,
     inodes: &mut InodeMap,
@@ -127,6 +164,12 @@ pub(crate) fn insert_inode(
     } else {
         inodes.insert(inode)
     }
+}
+
+/// Returns the most file handles that `fs` may hold: the microVM profile
+/// bounds them, so that their saved state stays bounded.
+pub(crate) fn max_handles(fs: &VirtioFs) -> Option<usize> {
+    fs.is_microvm().then_some(MAX_HANDLES)
 }
 
 pub(crate) fn validate_file_insert(
@@ -147,7 +190,11 @@ pub(crate) fn validate_file_insert(
 /// root object in place of `policy`'s directory: the volume opens the file's
 /// directory, but the guest receives no node of that directory, and the
 /// volume also hides the directory's root behind the file, so the guest
-/// reaches nothing but the file.
+/// reaches nothing but the file. That file is the one whose identity the
+/// child has: a relative path is relative to the current directory, and a
+/// symbolic link at the path's end leads to its final target. The volume
+/// reaches the file by its name, which must therefore be a valid path of the
+/// volume, without `\` or `:`.
 fn open_microvm_volume(
     root_path: &Path,
     read_only: bool,
@@ -155,17 +202,49 @@ fn open_microvm_volume(
     volume_id: u32,
     file: bool,
 ) -> anyhow::Result<(Arc<VirtioFsVolume>, VirtioFsInode, lx::Stat)> {
+    let resolved;
     let (directory, exposed_file, policy) = if file {
         anyhow::ensure!(
             *policy == SubtreePolicy::default(),
             "a microVM virtio-fs file child takes no denied, allowed, or writable paths"
         );
-        let (Some(directory), Some(name)) = (root_path.parent(), root_path.file_name()) else {
+        let context = || {
+            format!(
+                "failed to resolve microVM virtio-fs file {}",
+                root_path.display()
+            )
+        };
+        // The volume must find the file whose identity the child has in that
+        // file's directory, by its name: a bare name's parent is empty, and a
+        // symbolic link at the path's end names the link, so such a link is
+        // resolved to its final target. Any other path is only made
+        // absolute, so that it keeps the name that it gives, which
+        // canonicalization could change, as it turns a Windows path to the
+        // default stream of a file, `file::$DATA`, into the file's.
+        let link = std::fs::symlink_metadata(root_path)
+            .with_context(context)?
+            .is_symlink();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a link at the path's end must lead to its final target, which the child's identity names"
+        )]
+        let path = if link {
+            std::fs::canonicalize(root_path)
+        } else {
+            std::path::absolute(root_path)
+        };
+        resolved = path.with_context(context)?;
+        let (Some(directory), Some(name)) = (resolved.parent(), resolved.file_name()) else {
             anyhow::bail!(
                 "microVM virtio-fs file {} has no host directory",
                 root_path.display()
             );
         };
+        anyhow::ensure!(
+            validate_relative_path(Path::new(name), true).is_ok(),
+            "microVM virtio-fs file {} has a name with `\\` or `:`, which no microVM path may contain",
+            resolved.display()
+        );
         let exposed_file = PathBuf::from(name);
         let policy = SubtreePolicy::new(
             vec![PathBuf::new()],
@@ -211,10 +290,25 @@ fn open_microvm_volume(
         policy,
         pinned_identities,
         exposed_file,
-    ));
+    )?);
     let root_entry = volume.root_entry().to_owned();
     let (root_inode, root_stat) = VirtioFsInode::new(Arc::clone(&volume), root_entry)?;
     Ok((volume, root_inode, root_stat))
+}
+
+/// Returns the error of a save whose nodes `first` and `second` share a name or
+/// the dedup key of one host object in one volume, which a restore cannot tell
+/// apart, as after the host gave the inode number of an object that the guest
+/// holds to an object of another type, and then to one of the held object's
+/// type again, while the guest looked up each.
+fn nodes_of_one_object(first: u64, second: u64) -> anyhow::Error {
+    anyhow::anyhow!(
+        "nodes {} and {} name one host object, as after the host replaced an object that \
+         the guest holds by one with its inode number; the guest must release one of them \
+         before a save",
+        first.min(second),
+        first.max(second)
+    )
 }
 
 impl VirtioFs {
@@ -255,6 +349,7 @@ impl VirtioFs {
             inner: Arc::new(VirtioFsInner {
                 inodes: RwLock::new(inodes),
                 files: RwLock::new(HandleMap::new()),
+                directory_snapshot_budget: Default::default(),
                 mode: VirtioFsMode::Direct,
                 microvm_profile: Some(profile),
                 caller_identity,
@@ -267,8 +362,11 @@ impl VirtioFs {
     /// profile. Node 1 is a synthetic, read-only directory that only the
     /// guest's root may enter, and each of `root_paths`, in the order of the
     /// profile's children, is the child of that name, with the child's own
-    /// access policy: a host directory, or the regular file of a child that
-    /// exposes a file.
+    /// access policy: the host directory, or the regular file of a child that
+    /// exposes a file, that the path resolves to, as the child's identity
+    /// does, from the current directory and through symbolic links. The name
+    /// of such a file must not contain `\` or `:`, which no microVM path may
+    /// contain.
     ///
     /// Like [`Self::new_microvm`], the paths are consumed only while opening
     /// the attachment.
@@ -323,6 +421,7 @@ impl VirtioFs {
             inner: Arc::new(VirtioFsInner {
                 inodes: RwLock::new(InodeMap::new(true)),
                 files: RwLock::new(HandleMap::new()),
+                directory_snapshot_budget: Default::default(),
                 mode: VirtioFsMode::Aggregate(AggregateState::with_children(children)),
                 microvm_profile: Some(profile),
                 caller_identity,
@@ -460,17 +559,26 @@ impl VirtioFs {
         }
     }
 
+    /// Checks a create of `name` in `parent`, at `path`, with the open flags
+    /// `options`, before the host creates or opens anything: when `name`
+    /// already links to an object, that the create may open it (see
+    /// [`Self::check_create_existing`]), and that the inode table has room
+    /// for the node that the create returns.
     pub(crate) fn preflight_create_inode(
         &self,
         parent: &VirtioFsInode,
         name: &lx::LxStr,
         path: &Path,
+        options: i32,
     ) -> lx::Result<()> {
         if !self.is_microvm() {
             return Ok(());
         }
         match parent.lookup_child(name) {
-            Ok((inode, _)) => self.preflight_inode_insert(&inode),
+            Ok((inode, _)) => {
+                self.check_create_existing(&inode, options)?;
+                self.preflight_inode_insert(&inode)
+            }
             Err(error) if error == lx::Error::ENOENT => self.preflight_new_inode_path(path),
             Err(error) => Err(error),
         }
@@ -536,6 +644,10 @@ impl VirtioFs {
             let mut node_ids = HashMap::with_capacity(inodes.inodes_by_node_id.values.len());
             let mut alias_count = 0usize;
             let mut alias_bytes = 0usize;
+            // A restore keys the nodes of each volume by their names and by
+            // their dedup keys, so no two nodes of one volume may share either.
+            let mut alias_nodes = HashMap::new();
+            let mut object_nodes = HashMap::new();
             for (&node_id, inode) in &inodes.inodes_by_node_id.values {
                 let aliases = inode.aliases();
                 anyhow::ensure!(
@@ -547,20 +659,30 @@ impl VirtioFs {
                     .context("saved alias count overflow")?;
                 anyhow::ensure!(alias_count <= MAX_ALIASES, "saved alias table is too large");
                 let volume = inode.volume();
+                // A restore binds the node only to its own object, which the
+                // node's guest inode number numbers, so every name must still
+                // reach that object rather than one that the host has put in
+                // its place.
+                let object_identity = inode.object_identity();
                 let mut relative_aliases = Vec::with_capacity(aliases.len());
-                let mut object_identity = None;
                 for alias in aliases {
                     validate_relative_path(&alias, true)
                         .map_err(anyhow::Error::from)
                         .context("inode has an unsafe relative alias")?;
                     let stat = validate_reopenable_alias(&volume, &alias)
                         .context("inode alias cannot be revalidated for save")?;
-                    let identity = saved_identity(&stat);
-                    if let Some(expected) = &object_identity {
-                        validate_saved_identity(&identity, expected)
-                            .context("inode aliases identify different objects")?;
-                    } else {
-                        object_identity = Some(identity);
+                    validate_identity(&stat, &object_identity).with_context(|| {
+                        format!(
+                            "node {node_id} (guest inode {}) has a name that reaches another \
+                             host object, as after the host replaced an object that the \
+                             guest holds; the guest must release the object before a save",
+                            inode.guest_inode_nr()
+                        )
+                    })?;
+                    if let Some(other) =
+                        alias_nodes.insert((inode.volume_id(), alias.clone()), node_id)
+                    {
+                        return Err(nodes_of_one_object(other, node_id));
                     }
                     let alias = encode_relative_path(&alias)?;
                     alias_bytes = alias_bytes
@@ -572,13 +694,16 @@ impl VirtioFs {
                     );
                     relative_aliases.push(alias);
                 }
+                if let Some(other) = object_nodes.insert(inode.dedup_key(), node_id) {
+                    return Err(nodes_of_one_object(other, node_id));
+                }
                 saved.push(SavedInode {
                     node_id,
                     volume_id: inode.volume_id(),
                     relative_aliases,
                     lookup_count: inode.lookup_count(),
                     guest_inode_id: inode.guest_inode_nr(),
-                    object_identity: object_identity.context("inode has no aliases")?,
+                    object_identity,
                 });
                 anyhow::ensure!(
                     node_ids
@@ -604,6 +729,15 @@ impl VirtioFs {
                     .object_stat()
                     .map_err(anyhow::Error::from)
                     .context("open handle cannot be revalidated for save")?;
+                // A restore reopens the handle by its node's names, which reach
+                // the node's own object.
+                validate_identity(&stat, &file.inode().object_identity()).with_context(|| {
+                    format!(
+                        "handle {handle_id} of node {node_id} reaches another host object than \
+                         the node, as after the guest opened the node while the host had \
+                         replaced its object; the guest must close the handle before a save"
+                    )
+                })?;
                 let snapshot_entries = file.directory_entries();
                 let directory_snapshot_built = file.directory_snapshot_built();
                 anyhow::ensure!(
@@ -647,20 +781,19 @@ impl VirtioFs {
             *self.inner.negotiation.read() == negotiation,
             "FUSE session and filesystem negotiation state disagree"
         );
-        let schema_version = schema_version(profile);
+        // An aggregate's children record their own policies.
         let policy = profile.subtree_policy();
-        let (denied_paths, allowed_paths, writable_paths) =
-            if schema_version == SUBTREE_POLICY_SCHEMA_VERSION {
-                (
-                    saved_policy_paths(policy.denied_paths()),
-                    saved_policy_paths(policy.allowed_paths()),
-                    saved_policy_paths(policy.writable_paths()),
-                )
-            } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
+        let (denied_paths, allowed_paths, writable_paths) = if profile.is_aggregate() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            (
+                saved_policy_paths(policy.denied_paths()),
+                saved_policy_paths(policy.allowed_paths()),
+                saved_policy_paths(policy.writable_paths()),
+            )
+        };
         Ok(SavedState {
-            schema_version,
+            schema_version: SCHEMA_VERSION,
             attachment_id: profile.attachment_id().to_owned(),
             access_mode: match profile.access_mode() {
                 super::profile::MicroVmAccessMode::ReadOnly => 1,
@@ -730,6 +863,9 @@ impl VirtioFs {
         let mut restored_inodes = InodeMap::new(profile.is_aggregate());
         let mut node_ids = HashSet::with_capacity(state.inodes.len());
         let mut alias_paths = HashSet::new();
+        // Whether the saved nodes key the inode numbers of objects on other
+        // host devices than their volumes' roots, if any node shows it.
+        let mut device_keys = None;
         for saved in &state.inodes {
             anyhow::ensure!(node_ids.insert(saved.node_id), "duplicate saved inode ID");
             let volume = volumes
@@ -770,13 +906,27 @@ impl VirtioFs {
                 aliases.push(path);
             }
             let stat = first_stat.context("saved inode has no reopenable aliases")?;
-            let inode =
-                VirtioFsInode::from_saved(Arc::clone(volume), aliases, saved.lookup_count, &stat)
-                    .map_err(anyhow::Error::from)?;
+            // A release that numbered objects by inode number alone saved the
+            // objects of other host devices than their volumes' roots without
+            // their devices' keys. The attachment then keeps numbering every
+            // object so, as the guest knows them, so all nodes must agree.
+            let keyed_ino = volume.map_inode_keyed(stat.device_nr, stat.inode_nr, true);
+            let unkeyed_ino = volume.map_inode_keyed(stat.device_nr, stat.inode_nr, false);
             anyhow::ensure!(
-                inode.guest_inode_nr() == saved.guest_inode_id,
+                saved.guest_inode_id == keyed_ino || saved.guest_inode_id == unkeyed_ino,
                 "saved guest inode ID does not match the attachment"
             );
+            if keyed_ino != unkeyed_ino {
+                let keyed = saved.guest_inode_id == keyed_ino;
+                anyhow::ensure!(
+                    *device_keys.get_or_insert(keyed) == keyed,
+                    "saved guest inode IDs number objects both with and without device keys"
+                );
+            }
+            let mut inode =
+                VirtioFsInode::from_saved(Arc::clone(volume), aliases, saved.lookup_count, &stat)
+                    .map_err(anyhow::Error::from)?;
+            inode.set_guest_inode_nr(saved.guest_inode_id);
             let key = inode.dedup_key();
             anyhow::ensure!(
                 !restored_inodes.inodes_by_key.contains_key(&key),
@@ -793,7 +943,14 @@ impl VirtioFs {
         }
         restored_inodes.inodes_by_node_id.next_handle = state.next_node_id;
 
-        let mut restored_files = HandleMap::starting_at(state.next_handle_id);
+        // The restored handles replace the current ones, so their directory
+        // snapshots take a budget of their own, which replaces the current
+        // handles' budget with them.
+        let directory_snapshot_budget = Arc::new(DirectorySnapshotBudget::default());
+        // As the node table does, the handle table keeps a new table's first
+        // handle, so that a reset or FUSE_DESTROY numbers handles from 1 again.
+        let mut restored_files = HandleMap::new();
+        restored_files.next_handle = state.next_handle_id;
         let mut handle_ids = HashSet::with_capacity(state.handles.len());
         for saved in &state.handles {
             anyhow::ensure!(
@@ -804,8 +961,12 @@ impl VirtioFs {
                 .get(saved.node_id)
                 .context("saved handle refers to an unknown inode")?;
             let reopen_flags = reopen_flags(saved.open_flags)?;
+            // The host open applies O_NOFOLLOW and O_CLOEXEC itself, and
+            // rejects them like the other guest-only flags.
+            let host_options = reopen_flags as i32
+                & !(lx::O_NOFOLLOW | lx::O_LARGEFILE | lx::O_CLOEXEC | lx::O_NOCTTY);
             let file = inode
-                .open(reopen_flags)
+                .open(host_options)
                 .map_err(anyhow::Error::from)
                 .context("saved handle cannot be reopened")?;
             let stat = file
@@ -819,6 +980,7 @@ impl VirtioFs {
                 "reopened handle kind does not match"
             );
             file.restore_directory_snapshot(
+                &directory_snapshot_budget,
                 saved.directory_snapshot_built,
                 saved.directory_entries.clone(),
             )
@@ -833,7 +995,14 @@ impl VirtioFs {
             .restore_state(session_state)
             .map_err(anyhow::Error::from)
             .context("saved FUSE negotiation cannot be restored")?;
+        // A snapshot that holds no object of another device than its volume's
+        // root does not show how its release numbered them, so they get keys.
+        let device_keys = device_keys.unwrap_or(true);
+        for volume in volumes.values() {
+            volume.set_device_keys(device_keys);
+        }
         *self.inner.inodes.write() = restored_inodes;
+        *self.inner.directory_snapshot_budget.write() = directory_snapshot_budget;
         *self.inner.files.write() = restored_files;
         *self.inner.negotiation.write() = fuse_negotiation_from_session(session_state);
         Ok(())

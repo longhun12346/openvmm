@@ -27,7 +27,9 @@ uncompressed ELF kernel, but selects an ACPI-free platform mode. OpenVMM places
 an Intel MP 1.4 floating pointer at `0x0`, its configuration table at `0x400`,
 the bootstrap GDT at `0x1000`, `boot_params` at `0x2000`, and the command line
 in the 64-KiB region starting at `0x20000`. The MP table describes contiguous
-APIC IDs, the ISA bus, the IOAPIC, and legacy IRQ routing. No RSDP, ACPI table,
+APIC IDs, the ISA bus, the IOAPIC, and the routing of each of the IOAPIC's 24
+inputs: the ISA IRQs, and inputs 16 through 23, which the PIC does not see, as
+active-high, edge-triggered interrupts of their own numbers. No RSDP, ACPI table,
 SMBIOS anchor, or SMBIOS structure table is imported.
 
 On AArch64, pass the uncompressed `Image` file (not `Image.gz`).
@@ -64,11 +66,26 @@ On x86_64, OpenVMM follows the standard Linux boot protocol:
 The DSDT includes whatever x86 chipset devices are configured (serial ports,
 IOAPIC, PCI bus, VMBus, virtio-mmio, RTC, etc.).
 
+The `loader` crate also provides
+[`load_x86_mptable`](https://openvmm.dev/rustdoc/linux/loader/linux/mptable_boot/fn.load_x86_mptable.html)
+for kernels built without ACPI. It describes the processors and interrupt
+routing with Intel MP 1.4 tables instead of ACPI and SMBIOS, and it accepts
+only uncompressed ELF kernels. `--machine microvm` uses this boot mode.
+
 For `--machine microvm`, steps 4 and 5 are replaced by the MP-table layout
 described above. The zero page leaves `acpi_rsdp_addr` zero, reserves the ISA
 hole and the live shared-status page in e820, and leaves the fixed 3-to-4-GiB
 MMIO aperture out of RAM. The loader enters the ELF kernel in long mode with
 `RSI=0x2000`, `CR3=0x4000`, and paging enabled.
+
+The microVM virtio devices may reach only the RAM ranges of this e820 map with
+DMA, which after a restore include the RAM that the restore adds. A device
+refuses a queue whose rings, or a descriptor whose buffer, lies even partly
+outside them, such as in the shared-status page, in the ISA hole, or across the
+aperture: it reads and writes none of it, and its transport sets
+`DEVICE_NEEDS_RESET` in the device status, with a configuration-change
+notification if the driver has set `DRIVER_OK`. A refused ring fails
+`DRIVER_OK`. Resetting the device clears the mark.
 
 ## AArch64 Boot Flow
 
@@ -116,6 +133,50 @@ from the DT; no EFI structures or ACPI tables are involved.
 Device tree mode is not supported on x86_64. Passing `--device-tree` on x86
 will result in an error.
 ```
+
+## SEV-SNP IGVM Boot
+
+OpenVMM can also boot an SEV-SNP Linux guest from an IGVM image that
+`igvmfilegen` builds from the `snp-linux-direct*.toml` manifests in
+`vm/loader/manifests/`. Select the image with `--isolation snp` and
+`--igvm firmware=<FILE>,personality=linux-direct`. The image contains the
+kernel, the initrd, the command line, SMBIOS tables, and a small measured
+bootshim, `snp_bootshim`. The kernel must be a bzImage with an EFI stub
+(`CONFIG_EFI_STUB`).
+
+The image does not contain ACPI tables. At launch, OpenVMM writes its
+[device tree](../../architecture/openvmm/device-tree.md) into an unmeasured
+IGVM parameter area. The bootshim reads the CPUs, RAM, PCIe host bridges, and
+COM ports from that tree. Then it builds the DSDT, FADT, MADT, SRAT, XSDT, and
+RSDP. It adds an MCFG and a PCIe SSDT when the device tree describes host
+bridges.
+
+The bootshim boots the kernel through the kernel's own EFI stub, with a
+minimal UEFI environment. Because Linux sees an EFI boot, it reads the SMBIOS
+tables and can use a PCIe ECAM above 4 GiB. The bootshim accepts only the
+memory that it and the EFI stub need. Linux accepts the rest of the RAM when it
+first uses it, which needs `CONFIG_UNACCEPTED_MEMORY`.
+
+### Launch Requirements
+
+One image boots with any supported CPU count, RAM size, and NUMA layout:
+
+- Give the guest at least the RAM that the image measures, which is
+  `memory_page_count` pages in the manifest. The shim also uses any RAM that
+  the device tree describes above that.
+- Use up to 255 processors and 64 RAM ranges, with all RAM below 512 GiB.
+  The bootshim stops the guest when the configuration is larger.
+
+### PCIe
+
+The image does not fix the ECAM or BAR-window addresses. Use the usual
+`--pcie-root-complex`, `--pcie-root-port`, and PCIe virtio device options.
+
+The bootshim supports up to eight generic ECAM host bridges in distinct
+segments. It puts every bridge on NUMA node 0, with identity MMIO windows and
+native x86 MSI/MSI-X. The guest does not see an IOMMU or CXL.
+
+See `vm/loader/manifests/README.md` for the build and launch recipe.
 
 ## SMBIOS / DMI Identity
 

@@ -18,15 +18,24 @@ use crate::queue::QueueParams;
 use crate::queue::QueueState;
 use crate::spec::VirtioDeviceFeatures;
 use crate::spec::VirtioDeviceStatus;
+use anyhow::Context as _;
 use chipset_device::io::deferred::DeferredWrite;
+use futures::task::AtomicWaker;
 use guestmem::DoorbellRegistration;
 use guestmem::GuestMemory;
+use guestmem::RefusalHook;
+use guestmem::RestrictError;
 use inspect::Inspect;
-use mesh::rpc::Rpc;
+use mesh::error::RemoteError;
+use mesh::rpc::PendingFailableRpc;
+use mesh::rpc::RpcError;
 use mesh::rpc::RpcSend;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 use vmcore::interrupt::Interrupt;
 use vmcore::save_restore::RestoreError;
@@ -46,6 +55,12 @@ pub(crate) struct QueueData {
     pub saved_state: Option<QueueState>,
 }
 
+pub(crate) struct QueueDoorbell {
+    pub address: u64,
+    pub value: Option<u64>,
+    pub length: Option<u32>,
+}
+
 /// Transport-specific operations that the core delegates to PCI or MMIO.
 pub(crate) trait TransportOps: Send {
     /// Create an interrupt for queue `idx`.
@@ -59,9 +74,34 @@ pub(crate) trait TransportOps: Send {
     /// Reset transport-specific interrupt state (clear status, deassert lines).
     fn reset_interrupts(&mut self);
 
-    /// Return the (base_address, entry_size) for doorbell registration,
+    /// Return the notification match for a queue's doorbell registration,
     /// or `None` if the address is not yet known.
-    fn doorbell_region(&mut self) -> Option<(u64, u32)>;
+    fn queue_doorbell(&mut self, index: u16) -> Option<QueueDoorbell>;
+}
+
+/// Latches a device access that the device memory refused, until the
+/// transport marks the device as needing reset.
+#[derive(Default)]
+struct DmaRefusal {
+    refused: AtomicBool,
+    waker: AtomicWaker,
+}
+
+impl DmaRefusal {
+    fn refuse(&self, gpa: u64, len: u64) {
+        if !self.refused.swap(true, Ordering::SeqCst) {
+            tracelimit::warn_ratelimited!(
+                gpa,
+                len,
+                "virtio device addressed memory outside its DMA ranges, marking it as needing reset"
+            );
+            self.waker.wake();
+        }
+    }
+
+    fn take(&self) -> bool {
+        self.refused.swap(false, Ordering::SeqCst)
+    }
 }
 
 /// State shared by both the PCI and MMIO virtio transports.
@@ -70,7 +110,7 @@ pub(crate) struct VirtioTransportCore {
     #[inspect(rename = "device", send = "DeviceCommand::Inspect")]
     pub device_sender: mesh::Sender<DeviceCommand>,
     #[inspect(skip)]
-    pub _device_task: Task<()>,
+    pub device_task: Task<()>,
     pub state: TransportState,
     pub device_feature: VirtioDeviceFeatures,
     #[inspect(hex)]
@@ -93,10 +133,18 @@ pub(crate) struct VirtioTransportCore {
     pub restore: restore::TransportRestore,
     #[inspect(skip)]
     pub guest_memory: GuestMemory,
+    /// The refusals of the device memory, when [`Self::restrict_dma`]
+    /// restricted it.
+    #[inspect(rename = "dma_restricted", with = "Option::is_some")]
+    dma_refusal: Option<Arc<DmaRefusal>>,
     #[inspect(with = "Option::is_some")]
     pub pending_status_deferred: Option<DeferredWrite>,
     #[inspect(with = "Vec::len")]
     pub stalled_io: Vec<StalledIo>,
+    /// The device task's answer to the last start, until `confirm_start()` or
+    /// `stop()` takes it.
+    #[inspect(skip)]
+    pending_start: Option<PendingFailableRpc<()>>,
 }
 
 impl VirtioTransportCore {
@@ -135,16 +183,16 @@ impl VirtioTransportCore {
             .with_version_1(true)
             .with_access_platform(true);
         let supports_save_restore = device.supports_save_restore();
-        let restore = restore::TransportRestore::new(&*device, traits.max_queues);
+        let restore = restore::TransportRestore::new(&*device);
 
         let (sender, receiver) = mesh::channel();
-        let _device_task = driver.spawn("virtio-device-task", async move {
+        let device_task = driver.spawn("virtio-device-task", async move {
             run_device_task(device, receiver).await;
         });
 
         Ok(Self {
             device_sender: sender,
-            _device_task,
+            device_task,
             state: TransportState::Ready,
             device_feature,
             device_feature_select: 0,
@@ -159,9 +207,56 @@ impl VirtioTransportCore {
             supports_save_restore,
             restore,
             guest_memory,
+            dma_refusal: None,
             pending_status_deferred: None,
             stalled_io: Vec::new(),
+            pending_start: None,
         })
+    }
+
+    /// Restricts the DMA of the device to `ranges` of guest memory.
+    ///
+    /// The device memory then refuses a queue whose rings, or a descriptor
+    /// whose buffer, does not lie wholly inside the ranges: the device reads
+    /// and writes none of it, and the transport marks the device as needing
+    /// reset, sending a configuration-change notification if the driver has
+    /// set `DRIVER_OK`. A refused ring fails `DRIVER_OK` and leaves only
+    /// `DEVICE_NEEDS_RESET` set. Resetting the device clears the mark.
+    ///
+    /// The transport itself keeps the unrestricted memory, so the ranges need
+    /// not hold transport structures such as a shared interrupt-status word.
+    /// Call this before the guest starts the device.
+    pub fn restrict_dma(
+        &mut self,
+        ranges: impl IntoIterator<Item = Range<u64>>,
+    ) -> Result<(), RestrictError> {
+        let refusal = Arc::new(DmaRefusal::default());
+        let on_refused: RefusalHook = {
+            let refusal = refusal.clone();
+            Arc::new(move |gpa, len| refusal.refuse(gpa, len))
+        };
+        self.guest_memory = self.guest_memory.restrict(ranges, Some(on_refused))?;
+        self.dma_refusal = Some(refusal);
+        Ok(())
+    }
+
+    /// Takes the latched refusal of the device memory, if any.
+    fn take_dma_refusal(&self) -> bool {
+        self.dma_refusal
+            .as_ref()
+            .is_some_and(|refusal| refusal.take())
+    }
+
+    /// Sets `DEVICE_NEEDS_RESET`, notifying a driver that has set
+    /// `DRIVER_OK`, as virtio 1.2 section 2.1.2 requires.
+    fn mark_needs_reset(&mut self, ops: &mut dyn TransportOps) {
+        if self.device_status.device_needs_reset() {
+            return;
+        }
+        self.device_status.set_device_needs_reset(true);
+        if self.device_status.driver_ok() {
+            ops.signal_config_change();
+        }
     }
 
     /// Bump config_generation and signal a config-change interrupt if
@@ -176,10 +271,10 @@ impl VirtioTransportCore {
     /// Register doorbells for all queues using the transport's
     /// notification address.
     pub fn install_doorbells(&mut self, ops: &mut dyn TransportOps) {
-        if let Some((base, entry_size)) = ops.doorbell_region() {
-            for (i, qd) in self.queues.iter().enumerate() {
+        for (i, qd) in self.queues.iter().enumerate() {
+            if let Some(doorbell) = ops.queue_doorbell(i as u16) {
                 self.doorbells
-                    .add(base, Some(i as u64), Some(entry_size), &qd.event);
+                    .add(doorbell.address, doorbell.value, doorbell.length, &qd.event);
             }
         }
     }
@@ -194,7 +289,7 @@ impl VirtioTransportCore {
         let Self {
             // Immutable / long-lived — not reset.
             device_sender: _,
-            _device_task: _,
+            device_task: _,
             device_feature: _,
             supports_save_restore: _,
             guest_memory: _,
@@ -207,7 +302,11 @@ impl VirtioTransportCore {
             pending_status_deferred,
             stalled_io,
 
+            // A start whose answer is pending — moot once the device resets.
+            pending_start,
+
             // Reset below.
+            dma_refusal,
             doorbells,
             device_status,
             config_generation,
@@ -221,8 +320,14 @@ impl VirtioTransportCore {
 
         drop(pending_status_deferred.take());
         stalled_io.clear();
+        *pending_start = None;
         restore.reset();
 
+        // The device no longer accesses memory, so a refusal latched before
+        // the reset does not carry over.
+        if let Some(refusal) = dma_refusal {
+            refusal.take();
+        }
         doorbells.clear();
         *device_status = VirtioDeviceStatus::new();
         *config_generation = 0;
@@ -262,7 +367,16 @@ impl VirtioTransportCore {
             TransportStateResult::EnableComplete(true) => {
                 self.device_status.set_driver_ok(true);
             }
-            TransportStateResult::EnableComplete(false) | TransportStateResult::DisableComplete => {
+            TransportStateResult::EnableComplete(false) => {
+                // A refused ring fails the enable. Keep the refusal visible
+                // after the reset that the failure entails.
+                let refused = self.take_dma_refusal();
+                self.reset_status(ops);
+                if refused {
+                    self.mark_needs_reset(ops);
+                }
+            }
+            TransportStateResult::DisableComplete => {
                 self.reset_status(ops);
             }
         }
@@ -366,19 +480,68 @@ impl VirtioTransportCore {
             }
             self.apply_transport_result(ops, result);
         }
+
+        if let Some(refusal) = &self.dma_refusal {
+            refusal.waker.register(cx.waker());
+            // An enable or disable in flight applies a refusal when it
+            // completes.
+            if !self.state.is_busy() && self.take_dma_refusal() {
+                self.mark_needs_reset(ops);
+            }
+        }
     }
 
     /// `ChangeDeviceState::start()` implementation.
+    ///
+    /// `start()` cannot wait for the device task, so `confirm_start()`, or the
+    /// next `stop()` when nothing confirms the start, takes its answer.
     pub fn start(&mut self, ops: &mut dyn TransportOps) {
         if let Some(params) = self.start_params(ops) {
-            // Fire and forget — start() is sync, can't await.
-            self.device_sender
-                .send(DeviceCommand::Start(Rpc::detached(params)));
+            self.pending_start = Some(
+                self.device_sender
+                    .call_failable(DeviceCommand::Start, params),
+            );
+        }
+    }
+
+    /// `ChangeDeviceState::confirm_start()` implementation.
+    ///
+    /// Waits for the device task's answer to the last start and fails if a
+    /// queue did not start. The device task has then stopped the queues that
+    /// did and kept their progress, so the caller's stop leaves the device as
+    /// it was before the start. The transport does not mark the device as
+    /// needing reset, since the caller stops it again rather than let the
+    /// guest use it.
+    pub async fn confirm_start(&mut self) -> anyhow::Result<()> {
+        if let Some(start) = self.pending_start.take() {
+            start
+                .await
+                .context("virtio device failed to start its queues")?;
+        }
+        Ok(())
+    }
+
+    /// Applies the device task's answer to a start that nothing confirmed: a
+    /// device whose queues did not all start processes nothing, so the
+    /// transport marks it as needing reset, as virtio 1.2 section 2.1.2
+    /// requires of a device in an error state, rather than let the guest wait
+    /// on it.
+    fn complete_start(
+        &mut self,
+        ops: &mut dyn TransportOps,
+        result: Result<(), RpcError<RemoteError>>,
+    ) {
+        if let Err(err) = result {
+            tracelimit::error_ratelimited!(
+                error = &err as &dyn std::error::Error,
+                "virtio device failed to start, marking it as needing reset"
+            );
+            self.mark_needs_reset(ops);
         }
     }
 
     fn start_params(&mut self, ops: &mut dyn TransportOps) -> Option<StartParams> {
-        let device_state = self.restore.take_start_state();
+        self.restore.discard_captured();
         if self.device_status.driver_ok() {
             let features = self.driver_feature;
             let mut queues = Vec::new();
@@ -412,18 +575,16 @@ impl VirtioTransportCore {
                 })
                 .collect();
 
-            return Some(StartParams {
-                queues,
-                features,
-                device_state,
-                active: true,
-            });
+            return Some(StartParams { queues, features });
         }
-        restore::inactive_start_params(self.driver_feature, device_state)
+        None
     }
 
     /// `ChangeDeviceState::stop()` implementation.
     pub async fn stop(&mut self, ops: &mut dyn TransportOps) {
+        if let Some(start) = self.pending_start.take() {
+            self.complete_start(ops, start.await);
+        }
         if let Some(result) = self.state.drain().await {
             self.apply_transport_result(ops, result);
         }
@@ -443,15 +604,30 @@ impl VirtioTransportCore {
 
     /// `ChangeDeviceState::reset()` implementation.
     pub async fn reset(&mut self, ops: &mut dyn TransportOps) {
+        self.pending_start = None;
         let _ = self.state.drain().await;
         let _ = self.device_sender.call(DeviceCommand::Reset, ()).await;
         self.reset_status(ops);
     }
 
+    pub async fn teardown(self) {
+        assert!(
+            !self.state.is_busy(),
+            "device must be stopped before teardown"
+        );
+        // Dropping the task handle only schedules cancellation; await backend
+        // destruction and task exit before acknowledging device removal.
+        self.device_sender
+            .call(DeviceCommand::Teardown, ())
+            .await
+            .expect("device task is gone");
+        self.device_task.await;
+    }
+
     /// Signal a queue notification by index.
     pub fn notify_queue(&self, queue_index: u32) {
         if let Some(qd) = self.queues.get(queue_index as usize) {
-            self.kick_queue(queue_index, &qd.event);
+            qd.event.signal();
         }
     }
 
@@ -493,7 +669,7 @@ impl VirtioTransportCore {
         &mut self,
         ops: &mut dyn TransportOps,
         common: &super::saved_state::state::CommonSavedState,
-        device_state: Option<vmcore::save_restore::SavedStateBlob>,
+        device_state: &Option<vmcore::save_restore::SavedStateBlob>,
         queue_states: impl Iterator<Item = (super::saved_state::state::CommonQueueState, u16)>,
         saved_queue_count: usize,
     ) -> Result<(), RestoreError> {
@@ -502,7 +678,7 @@ impl VirtioTransportCore {
         }
 
         let queue_items: Vec<_> = queue_states.collect();
-        self.validate_restored_state(common, &device_state, &queue_items, saved_queue_count)?;
+        self.validate_restored_state(common, device_state, &queue_items, saved_queue_count)?;
 
         super::saved_state::validate_restore(
             common,
@@ -541,11 +717,11 @@ impl VirtioTransportCore {
         }
 
         self.device_status = VirtioDeviceStatus::from(common.device_status);
-        self.restore.stage(device_state);
 
         // Verify ephemeral runtime state.
         assert!(!self.state.is_busy());
         self.poll_waker = None;
+        self.take_dma_refusal();
 
         // Reinstall doorbells.
         self.doorbells.clear();

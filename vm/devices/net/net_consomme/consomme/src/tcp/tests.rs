@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#[cfg(unix)]
 mod limits;
 
 use super::*;
@@ -31,7 +30,10 @@ use std::net::Shutdown;
 use std::net::SocketAddrV4;
 use std::net::SocketAddrV6;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+use test_with_tracing::test;
 
 // ── Mock client ────────────────────────────────────────────────────
 
@@ -39,6 +41,10 @@ struct TestClient {
     driver: DefaultDriver,
     received_packets: Arc<Mutex<Vec<Vec<u8>>>>,
     rx_buffers: Option<usize>,
+    rx_capacity: usize,
+    rx_checksum: bool,
+    rx_gso: [bool; 2],
+    received_checksums: Vec<ChecksumState>,
 }
 
 #[test]
@@ -262,6 +268,10 @@ impl TestClient {
             driver,
             received_packets: Arc::new(Mutex::new(Vec::new())),
             rx_buffers: None,
+            rx_capacity: 1514,
+            rx_checksum: false,
+            rx_gso: [false; 2],
+            received_checksums: Vec::new(),
         }
     }
 
@@ -270,6 +280,10 @@ impl TestClient {
             driver,
             received_packets: Arc::new(Mutex::new(Vec::new())),
             rx_buffers: Some(rx_buffers),
+            rx_capacity: 1514,
+            rx_checksum: false,
+            rx_gso: [false; 2],
+            received_checksums: Vec::new(),
         }
     }
 
@@ -283,16 +297,229 @@ impl Client for TestClient {
         &self.driver
     }
 
-    fn recv(&mut self, data: &[u8], _checksum: &ChecksumState) {
+    fn recv(&mut self, data: &[u8], checksum: &ChecksumState) {
         if let Some(rx_buffers) = &mut self.rx_buffers {
             assert_ne!(*rx_buffers, 0, "packet sent without an RX buffer");
             *rx_buffers -= 1;
         }
         self.received_packets.lock().push(data.to_vec());
+        self.received_checksums.push(*checksum);
     }
 
     fn rx_mtu(&mut self) -> usize {
-        if self.rx_buffers == Some(0) { 0 } else { 1514 }
+        if self.rx_buffers == Some(0) {
+            0
+        } else {
+            self.rx_capacity
+        }
+    }
+
+    fn rx_checksum_supported(&self) -> bool {
+        self.rx_checksum
+    }
+
+    fn rx_gso_supported(&self, ipv6: bool) -> bool {
+        self.rx_gso[usize::from(ipv6)]
+    }
+}
+
+#[pal_async::async_test]
+async fn test_tcp_receive_gso(driver: DefaultDriver) {
+    for ipv6 in [false, true] {
+        for (capacity, gso, partial, window, payload_len) in [
+            (65536, false, false, 10000, 5001),
+            (65536, false, true, 10000, 5001),
+            (1514, false, true, 10000, 5001),
+            (65536, true, false, 10000, 5001),
+            (65536, true, true, 10000, 5001),
+            (1514, true, false, 10000, 5001),
+            (65536, true, false, 2000, 5001),
+            (65536, true, false, 10000, 1000),
+            (100000, true, false, 100000, 90001),
+        ] {
+            let mut client = TestClient::new(driver.clone());
+            client.rx_capacity = capacity;
+            client.rx_checksum = partial;
+            client.rx_gso[usize::from(ipv6)] = gso;
+            // Enable the other family's offload even in the disabled case.
+            client.rx_gso[usize::from(!ipv6)] = true;
+            let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
+            let ft = if ipv6 {
+                FourTuple {
+                    src: "[fd00::2]:1234".parse().unwrap(),
+                    dst: "[fd00::1]:80".parse().unwrap(),
+                }
+            } else {
+                FourTuple {
+                    src: "10.0.0.2:1234".parse().unwrap(),
+                    dst: "10.0.0.1:80".parse().unwrap(),
+                }
+            };
+            let mut connection = TcpConnection::new_base(&ConnectionParams {
+                rx_buffer: NormalizedBufferBounds::from_bounds(crate::TcpBufferBounds::fixed(
+                    131072,
+                )),
+                tx_buffer: NormalizedBufferBounds::from_bounds(crate::TcpBufferBounds::fixed(
+                    131072,
+                )),
+            });
+            connection.state = TcpState::Established;
+            connection.tx_mss = 1460;
+            connection.tx_window_scale = 2;
+            connection.tx_window_scale_active = true;
+            connection.tx_window_len = (window / 4) as u16;
+            connection.tx_send = TcpSeqNumber(1000);
+            connection.tx_acked = connection.tx_send;
+            // Wrap the payload at an odd boundary to exercise scatter/gather checksums.
+            connection.tx_buffer.extend_by(131071);
+            connection.tx_buffer.consume(131071);
+            let payload: Vec<_> = (0..payload_len).map(|i| i as u8).collect();
+            connection.tx_buffer.write_at(0, &payload);
+            connection.tx_buffer.extend_by(payload.len());
+            connection.send_data(
+                &mut Sender {
+                    ft: &ft,
+                    client: &mut client,
+                    state: &mut consomme.state,
+                },
+                AckPolicy::Flush,
+            );
+
+            let packets = client.received_packets.lock();
+            let mut received_payload = Vec::new();
+            let mut saw_gso = false;
+            for (packet, state) in packets.iter().zip(&client.received_checksums) {
+                assert!(packet.len() <= capacity.min(65536));
+                let eth = EthernetFrame::new_checked(packet.as_slice()).unwrap();
+                let tcp_data = if ipv6 {
+                    let ip = Ipv6Packet::new_checked(eth.payload()).unwrap();
+                    assert_eq!(ip.total_len(), eth.payload().len());
+                    &eth.payload()[IPV6_HEADER_LEN..]
+                } else {
+                    let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+                    assert!(ip.verify_checksum());
+                    assert_eq!(ip.total_len() as usize, eth.payload().len());
+                    &eth.payload()[IPV4_HEADER_LEN..]
+                };
+                let mut tcp_bytes = tcp_data.to_vec();
+                let mut tcp = TcpPacket::new_unchecked(&mut tcp_bytes[..]);
+                assert_eq!(
+                    tcp.seq_number(),
+                    TcpSeqNumber(1000) + received_payload.len()
+                );
+                let segment_payload_len = tcp.payload_mut().len();
+                received_payload.extend_from_slice(tcp.payload_mut());
+                if segment_payload_len > 1460 {
+                    saw_gso = true;
+                    assert!(gso);
+                    assert_eq!(state.tso, Some(1460));
+                } else {
+                    assert!(state.tso.is_none());
+                }
+                assert_eq!(state.partial, partial || state.tso.is_some());
+                if state.partial {
+                    assert_eq!(
+                        tcp.checksum(),
+                        checksum::pseudo_header(
+                            &ft.dst.ip().into(),
+                            &ft.src.ip().into(),
+                            IpProtocol::Tcp,
+                            tcp_data.len() as u32,
+                        )
+                    );
+                    let completed = !checksum::data(tcp.as_ref());
+                    tcp.set_checksum(completed);
+                }
+                assert!(tcp.verify_checksum(&ft.dst.ip().into(), &ft.src.ip().into()));
+            }
+            assert_eq!(received_payload, payload[..payload_len.min(window)]);
+            assert_eq!(
+                connection.tx_send,
+                TcpSeqNumber(1000) + received_payload.len()
+            );
+            assert_eq!(
+                saw_gso,
+                gso && capacity > 1514 && payload_len.min(window) > 1460
+            );
+        }
+    }
+}
+
+#[pal_async::async_test]
+async fn test_tcp_receive_partial_checksum_without_payload(driver: DefaultDriver) {
+    for ipv6 in [false, true] {
+        for partial in [false, true] {
+            for control in [
+                TcpControl::Syn,
+                TcpControl::Fin,
+                TcpControl::Rst,
+                TcpControl::None,
+            ] {
+                let mut client = TestClient::new(driver.clone());
+                client.rx_checksum = partial;
+                let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
+                let ft = FourTuple {
+                    src: if ipv6 {
+                        "[fd00::2]:1234"
+                    } else {
+                        "10.0.0.2:1234"
+                    }
+                    .parse()
+                    .unwrap(),
+                    dst: if ipv6 { "[fd00::1]:80" } else { "10.0.0.1:80" }
+                        .parse()
+                        .unwrap(),
+                };
+                let tcp = TcpRepr {
+                    src_port: ft.dst.port(),
+                    dst_port: ft.src.port(),
+                    control,
+                    seq_number: TcpSeqNumber(1000),
+                    ack_number: Some(TcpSeqNumber(2000)),
+                    window_len: 4096,
+                    window_scale: None,
+                    max_seg_size: (control == TcpControl::Syn).then_some(1460),
+                    sack_permitted: false,
+                    sack_ranges: [None; 3],
+                    timestamp: None,
+                    payload: &[],
+                };
+                Sender {
+                    ft: &ft,
+                    client: &mut client,
+                    state: &mut consomme.state,
+                }
+                .send_packet(&tcp, None, None);
+
+                let state = &client.received_checksums[0];
+                assert_eq!(state.partial, partial);
+                assert!(state.tso.is_none());
+                let packets = client.received_packets.lock();
+                let offset = ETHERNET_HEADER_LEN
+                    + if ipv6 {
+                        IPV6_HEADER_LEN
+                    } else {
+                        IPV4_HEADER_LEN
+                    };
+                let mut bytes = packets[0][offset..].to_vec();
+                let mut packet = TcpPacket::new_unchecked(&mut bytes[..]);
+                assert_eq!(packet.header_len() as usize, tcp.header_len());
+                if partial {
+                    assert_eq!(
+                        packet.checksum(),
+                        checksum::pseudo_header(
+                            &ft.dst.ip().into(),
+                            &ft.src.ip().into(),
+                            IpProtocol::Tcp,
+                            tcp.header_len() as u32,
+                        )
+                    );
+                    let completed = !checksum::data(packet.as_ref());
+                    packet.set_checksum(completed);
+                }
+                assert!(packet.verify_checksum(&ft.dst.ip().into(), &ft.src.ip().into()));
+            }
+        }
     }
 }
 
@@ -771,6 +998,23 @@ impl TcpTestHarness {
             .inner
     }
 
+    /// Whether the established connection still holds its host socket.
+    fn holds_host_socket(&self) -> bool {
+        let connection = self
+            .consomme
+            .tcp
+            .connections
+            .get(&self.four_tuple())
+            .expect("connection should exist");
+        matches!(
+            connection.backend,
+            TcpBackend::Socket {
+                socket: Some(_),
+                ..
+            }
+        )
+    }
+
     /// Poll consomme until `cond` holds for the established connection, leaving
     /// the future pending between polls so the async reactor can run and socket
     /// readiness can fire.
@@ -1017,7 +1261,7 @@ async fn test_tcp_bind_port_forward(driver: DefaultDriver) {
     connector.set_nonblocking(true).unwrap();
 
     // Poll until consomme delivers a SYN to the guest.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         std::future::poll_fn(|cx| {
             consomme.access(&mut client).poll(cx);
@@ -1037,7 +1281,7 @@ async fn test_tcp_bind_port_forward(driver: DefaultDriver) {
             "timed out waiting for forwarded TCP SYN"
         );
         pal_async::timer::PolledTimer::new(&driver)
-            .sleep(std::time::Duration::from_millis(10))
+            .sleep(Duration::from_millis(10))
             .await;
     }
 
@@ -1433,7 +1677,7 @@ async fn test_tcp_port_forward_loopback_src_rewritten(driver: DefaultDriver) {
     connector.set_nonblocking(true).unwrap();
 
     // Poll until consomme delivers a SYN to the guest.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         std::future::poll_fn(|cx| {
             consomme.access(&mut client).poll(cx);
@@ -1453,7 +1697,7 @@ async fn test_tcp_port_forward_loopback_src_rewritten(driver: DefaultDriver) {
             "timed out waiting for forwarded TCP SYN"
         );
         pal_async::timer::PolledTimer::new(&driver)
-            .sleep(std::time::Duration::from_millis(10))
+            .sleep(Duration::from_millis(10))
             .await;
     }
 
@@ -1521,7 +1765,7 @@ async fn test_tcp_port_forward_loopback_adapter_src_not_rewritten(driver: Defaul
     connector.set_nonblocking(true).unwrap();
 
     // Poll until consomme delivers a SYN to the guest.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         std::future::poll_fn(|cx| {
             consomme.access(&mut client).poll(cx);
@@ -1541,7 +1785,7 @@ async fn test_tcp_port_forward_loopback_adapter_src_not_rewritten(driver: Defaul
             "timed out waiting for forwarded TCP SYN"
         );
         pal_async::timer::PolledTimer::new(&driver)
-            .sleep(std::time::Duration::from_millis(10))
+            .sleep(Duration::from_millis(10))
             .await;
     }
 
@@ -1768,6 +2012,86 @@ async fn test_tcp_published_port_resets_unadmitted_host_peers(driver: DefaultDri
                 ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
             ) => {}
         other => panic!("refused connection returned {other:?}"),
+    }
+}
+
+/// Records that a task was woken.
+struct WakeFlag(AtomicBool);
+
+impl std::task::Wake for WakeFlag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Test that a listener publishing a guest port resets every connection of a
+/// peer that it does not admit, with no wakeup but its own.
+///
+/// A poll that accepts a connection leaves the listener's readiness set but
+/// registers no wakeup for it, so the listener must ask to be polled again:
+/// otherwise the connections behind the first wait for an unrelated wakeup,
+/// and the peer sees its connection complete and then hang.
+#[pal_async::async_test]
+async fn test_tcp_published_port_resets_queued_connections_without_other_wakeups(
+    driver: DefaultDriver,
+) {
+    const CONNECTIONS: u64 = 3;
+    let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
+    let mut client = TestClient::new(driver.clone());
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    socket
+        .bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())
+        .unwrap();
+    let host_addr = socket.local_addr().unwrap().as_socket().unwrap();
+    consomme
+        .access(&mut client)
+        .bind_tcp_port_with_admission(
+            socket,
+            7804,
+            InboundAdmission::PrivateNetwork { host: false },
+        )
+        .expect("bind should succeed");
+    // All the connections wait in the listener's backlog before its first
+    // poll, so the first poll finds more than the one that it accepts.
+    let mut connectors: Vec<_> = (0..CONNECTIONS)
+        .map(|_| std::net::TcpStream::connect(host_addr).unwrap())
+        .collect();
+
+    // Poll as an executor does: when the task was woken.
+    let woken = Arc::new(WakeFlag(AtomicBool::new(true)));
+    let waker = std::task::Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if woken.0.swap(false, Ordering::SeqCst) {
+            consomme.access(&mut client).poll(&mut cx);
+        }
+        let refused = consomme.tcp.aggregate_stats.connections_refused.get();
+        if refused == CONNECTIONS {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reset {refused} of {CONNECTIONS} queued connections before nothing woke the endpoint"
+        );
+        pal_async::timer::PolledTimer::new(&driver)
+            .sleep(Duration::from_millis(10))
+            .await;
+    }
+    assert!(consomme.tcp.connections.is_empty());
+    for connector in &mut connectors {
+        connector
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        match io::Read::read(connector, &mut [0; 1]) {
+            Ok(0) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ) => {}
+            other => panic!("refused connection returned {other:?}"),
+        }
     }
 }
 
@@ -2119,7 +2443,7 @@ async fn test_tcp_port_forward_window_scale_guard(driver: DefaultDriver) {
     connector.set_nonblocking(true).unwrap();
 
     // Poll until consomme sends a SYN to the guest.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         std::future::poll_fn(|cx| {
             consomme.access(&mut client).poll(cx);
@@ -2139,7 +2463,7 @@ async fn test_tcp_port_forward_window_scale_guard(driver: DefaultDriver) {
             "timed out waiting for SYN"
         );
         pal_async::timer::PolledTimer::new(&driver)
-            .sleep(std::time::Duration::from_millis(10))
+            .sleep(Duration::from_millis(10))
             .await;
     }
 
@@ -2283,7 +2607,7 @@ async fn test_tcp_port_forward_window_scale_guard(driver: DefaultDriver) {
     // Poll multiple cycles to let consomme read from the host socket
     // and send data to the guest. The host socket needs to become
     // readable first.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         std::future::poll_fn(|cx| {
             consomme.access(&mut client).poll(cx);
@@ -2303,7 +2627,7 @@ async fn test_tcp_port_forward_window_scale_guard(driver: DefaultDriver) {
             "timed out waiting for host→guest data"
         );
         pal_async::timer::PolledTimer::new(&driver)
-            .sleep(std::time::Duration::from_millis(10))
+            .sleep(Duration::from_millis(10))
             .await;
     }
 
@@ -2391,7 +2715,7 @@ async fn test_tcp_loopback_port_remap(driver: DefaultDriver) {
     // Poll until consomme delivers the loopback SYN back to the guest on the
     // listener port. The source port in that SYN should be the guest's
     // original source port (55555), not the proxy's ephemeral port.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         std::future::poll_fn(|cx| {
             consomme.access(&mut client).poll(cx);
@@ -2412,7 +2736,7 @@ async fn test_tcp_loopback_port_remap(driver: DefaultDriver) {
             "timed out waiting for loopback TCP SYN to be forwarded back to guest"
         );
         pal_async::timer::PolledTimer::new(&driver)
-            .sleep(std::time::Duration::from_millis(10))
+            .sleep(Duration::from_millis(10))
             .await;
     }
 
@@ -2945,12 +3269,13 @@ async fn test_tcp_last_ack_restarts_timeout_after_close_wait(driver: DefaultDriv
     h.send_fin();
     assert_eq!(h.connection_inner().state, TcpState::CloseWait);
 
-    // Ensure LastAck gets a fresh timeout even if a previous close deadline
-    // happens to be present.
+    // Keep the old deadline far enough away that it cannot expire while
+    // waiting for the host socket's EOF.
+    let previous_deadline = Instant::now() + h.consomme.params_mut().tcp_close_timeout * 2;
     {
         let access = h.consomme.access(&mut h.client);
         let conn = access.inner.tcp.connections.values_mut().next().unwrap();
-        conn.inner.lifetime_timer = LifetimeTimer::Close(Instant::now() + Duration::from_millis(1));
+        conn.inner.lifetime_timer = LifetimeTimer::Close(previous_deadline);
     }
 
     h.host_shutdown_write();
@@ -2963,6 +3288,10 @@ async fn test_tcp_last_ack_restarts_timeout_after_close_wait(driver: DefaultDriv
         h.connection_inner().lifetime_timer.deadline()
             > Some(Instant::now() + Duration::from_secs(1)),
         "LastAck must receive a fresh peer-progress timeout"
+    );
+    assert!(
+        h.connection_inner().lifetime_timer.deadline() < Some(previous_deadline),
+        "LastAck must replace the previous close deadline"
     );
 }
 
@@ -3177,6 +3506,133 @@ async fn test_tcp_last_ack_cleanup(driver: DefaultDriver) {
     );
 }
 
+/// Test that a connection the server closes first releases its host socket as
+/// soon as both directions are closed, without waiting for a hangup, which
+/// Windows does not report for a graceful close. The connection lingers in
+/// `TimeWait` toward the guest and acknowledges a retransmitted guest FIN from
+/// its own state.
+#[pal_async::async_test]
+async fn test_tcp_time_wait_releases_host_socket(driver: DefaultDriver) {
+    let mut h = TcpTestHarness::connect(driver).await;
+
+    // The server closes first, so Consomme sends its FIN to the guest, which
+    // acknowledges it (FinWait2).
+    h.clear_guest_packets();
+    h.host_shutdown_write();
+    let fin = h
+        .poll_until_guest_packet(|tcp| tcp.control == TcpControl::Fin)
+        .await;
+    let (_, _, fin) = parse_tcp_packet(&fin);
+    h.server_ack = fin.seq_number + fin.segment_len();
+    h.send_segment(TcpControl::None, h.guest_seq, &[]);
+    assert_eq!(h.connection_inner().state, TcpState::FinWait2);
+
+    // The guest sends its last data and closes too (TimeWait). The socket is
+    // kept until the data and the guest's FIN are passed to the host.
+    h.send_data_next(b"last words");
+    h.send_fin();
+    assert_eq!(h.connection_inner().state, TcpState::TimeWait);
+    assert!(h.holds_host_socket());
+
+    // The poll that shuts down the host socket also releases it, and the host
+    // still receives the data and the FIN.
+    h.poll_until(|inner| inner.is_shutdown).await;
+    assert!(
+        !h.holds_host_socket(),
+        "TimeWait must not hold the host socket"
+    );
+    let mut received = Vec::new();
+    h.poll_until_host_eof(&mut received).await;
+    assert_eq!(received, b"last words");
+
+    // The connection still lingers in TimeWait. A retransmitted guest FIN is
+    // acknowledged and restarts the 2*MSL wait.
+    let ft = h.four_tuple();
+    h.consomme
+        .tcp
+        .connections
+        .get_mut(&ft)
+        .unwrap()
+        .inner
+        .lifetime_timer = LifetimeTimer::Close(Instant::now() + Duration::from_secs(1));
+    h.clear_guest_packets();
+    h.send_segment(TcpControl::Fin, h.guest_seq - 1, &[]);
+    std::future::poll_fn(|cx| {
+        h.consomme.access(&mut h.client).poll(cx);
+        Poll::Ready(())
+    })
+    .await;
+    assert!(h.client.received_packets.lock().iter().any(|packet| {
+        TcpTestHarness::is_tcp_packet(packet).is_some_and(|tcp| {
+            tcp.control == TcpControl::None
+                && tcp.seq_number == h.server_ack
+                && tcp.ack_number == Some(h.guest_seq)
+        })
+    }));
+    assert_eq!(h.consomme.tcp.connections.len(), 1);
+    assert_eq!(h.connection_inner().state, TcpState::TimeWait);
+    assert!(
+        h.connection_inner().lifetime_timer.deadline()
+            > Some(Instant::now() + Duration::from_secs(30)),
+        "a retransmitted FIN must restart the TimeWait deadline"
+    );
+    assert!(!h.holds_host_socket());
+}
+
+/// Test that a connection the guest closes first still closes through
+/// `LastAck`: it keeps its host socket in `CloseWait` to read the host's
+/// response, releases it once the host closes too, and is removed by the
+/// guest's final ACK.
+#[pal_async::async_test]
+async fn test_tcp_last_ack_releases_host_socket(driver: DefaultDriver) {
+    let mut h = TcpTestHarness::connect(driver).await;
+
+    // The guest sends a request and closes (CloseWait).
+    h.send_data_next(b"request");
+    h.send_fin();
+    let mut received = Vec::new();
+    h.poll_until_host_eof(&mut received).await;
+    assert_eq!(received, b"request");
+    assert_eq!(h.connection_inner().state, TcpState::CloseWait);
+    assert!(h.connection_inner().is_shutdown);
+    assert!(h.holds_host_socket());
+
+    // The host responds and closes (LastAck). Consomme releases the socket
+    // once it reads the host's FIN and still delivers the response and a FIN
+    // to the guest.
+    h.clear_guest_packets();
+    h.host_write(b"response").await;
+    h.host_shutdown_write();
+    let fin = h
+        .poll_until_guest_packet(|tcp| tcp.control == TcpControl::Fin)
+        .await;
+    assert_eq!(h.connection_inner().state, TcpState::LastAck);
+    assert!(
+        !h.holds_host_socket(),
+        "LastAck must not hold the host socket"
+    );
+    assert!(h.client.received_packets.lock().iter().any(|packet| {
+        TcpTestHarness::is_tcp_packet(packet).is_some_and(|tcp| tcp.payload == b"response")
+    }));
+
+    // The guest's final ACK removes the connection as a normal close.
+    let (_, _, fin) = parse_tcp_packet(&fin);
+    h.server_ack = fin.seq_number + fin.segment_len();
+    h.send_segment(TcpControl::None, h.guest_seq, &[]);
+    assert!(h.consomme.tcp.connections.is_empty());
+    assert_eq!(
+        h.consomme
+            .tcp
+            .aggregate_stats
+            .connections_closed_normal
+            .get(),
+        1
+    );
+    assert!(!h.client.received_packets.lock().iter().any(|packet| {
+        TcpTestHarness::is_tcp_packet(packet).is_some_and(|tcp| tcp.control == TcpControl::Rst)
+    }));
+}
+
 #[pal_async::async_test]
 async fn test_tcp_retransmits_unacknowledged_data(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3299,7 +3755,7 @@ async fn test_tcp_close_before_syn_ack_retransmits_syn_then_fin(driver: DefaultD
         conn.inner.state = TcpState::SynReceived;
         conn.inner.tx_acked = conn.inner.tx_acked - 1;
         conn.inner.tx_syn = TxSynState::SynAck;
-        conn.inner.close(Duration::from_secs(60), flow);
+        conn.inner.close(Duration::from_mins(1), flow);
         conn.inner.retransmission.timer = RetransmissionTimer::Rto {
             deadline: Instant::now() - Duration::from_millis(1),
             recover: None,
@@ -3673,7 +4129,7 @@ async fn test_tcp_time_wait_accepts_newer_syn(driver: DefaultDriver) {
         let connection = h.consomme.tcp.connections.get_mut(&h.four_tuple()).unwrap();
         connection.inner.state = TcpState::TimeWait;
         connection.inner.lifetime_timer =
-            LifetimeTimer::Close(Instant::now() + Duration::from_secs(60));
+            LifetimeTimer::Close(Instant::now() + Duration::from_mins(1));
     }
 
     let new_isn = old_rx_seq + 10_000;

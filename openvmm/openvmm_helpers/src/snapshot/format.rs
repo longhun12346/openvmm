@@ -8,13 +8,15 @@
 use super::MANIFEST_VERSION;
 use super::SnapshotManifest;
 use super::microvm;
+use anyhow::Context;
+use mesh::payload::Protobuf;
 use mesh::payload::Timestamp;
 use sha2::Digest;
 use virt::time_abi::TimeAbiCode;
 use virt::time_abi::TimeAbiError;
 
 /// Magic identifying the OpenVMM snapshot manifest format.
-pub const SNAPSHOT_FORMAT_MAGIC: &[u8] = b"OPENVMM_SNAPSHOT_V6\0";
+pub const SNAPSHOT_FORMAT_MAGIC: &[u8] = b"OPENVMM_SNAPSHOT_V2\0";
 /// Saved-state schema version used by the VM worker envelope.
 pub const SAVED_STATE_SCHEMA_VERSION: u32 = 1;
 /// Protobuf root type stored in `state.bin`.
@@ -75,6 +77,7 @@ impl Default for SnapshotManifest {
             snapshot_tier: String::new(),
             restore_policy: String::new(),
             consumed_config_sections: 0,
+            snapshot_id: guid::Guid::ZERO,
         }
     }
 }
@@ -101,27 +104,99 @@ pub(super) fn verify_digest(
     Ok(())
 }
 
-/// Validates the manifest's format identity: version 6, the matching magic,
-/// and the saved-state schema. Any other version or magic is
+/// The version of a manifest, which every manifest format, upstream's
+/// included, keeps in field 1.
+#[derive(Protobuf)]
+#[mesh(package = "openvmm.snapshot")]
+struct ManifestVersion {
+    #[mesh(1)]
+    version: u32,
+}
+
+/// The format magic of a manifest of [`MANIFEST_VERSION`], which it keeps in
+/// field 10.
+#[derive(Protobuf)]
+#[mesh(package = "openvmm.snapshot")]
+struct ManifestFormatMagic {
+    #[mesh(10)]
+    format_magic: Vec<u8>,
+}
+
+/// The snapshot ID of a manifest of [`MANIFEST_VERSION`], which it keeps in
+/// field 18 as [`SnapshotManifest`] does.
+#[derive(Protobuf)]
+#[mesh(package = "openvmm.snapshot")]
+struct ManifestSnapshotId {
+    #[mesh(18, encoding = "mesh::payload::encoding::ZeroCopyEncoding")]
+    snapshot_id: guid::Guid,
+}
+
+/// Decodes a manifest of this format, one that [`validate_manifest_header`]
+/// accepts.
+///
+/// Earlier formats give some field numbers other types, so decoding one of
+/// their manifests whole fails as if it were malformed. This decodes the
+/// version alone, which every format keeps in field 1, then the magic alone,
+/// and refuses any other version or magic with `E_SNAPSHOT_VERSION` before it
+/// decodes the rest. The magic comes second, since only the formats of this
+/// version agree on the type of field 10.
+///
+/// It then decodes the snapshot ID alone, so that it refuses a manifest whose
+/// field 18 is not a GUID of 16 bytes as malformed by its ID, rather than as
+/// a manifest that failed to decode. A manifest without the field, such as one
+/// of this version that predates it, has the zero ID, which stands for none.
+pub(super) fn decode_manifest(bytes: &[u8]) -> anyhow::Result<SnapshotManifest> {
+    let ManifestVersion { version } =
+        mesh::payload::decode(bytes).context("failed to decode snapshot manifest")?;
+    validate_manifest_version(version)?;
+    let ManifestFormatMagic { format_magic } =
+        mesh::payload::decode(bytes).context("failed to decode snapshot manifest")?;
+    validate_format_magic(&format_magic)?;
+    // Decoding the version read every field's key and length, so only the
+    // snapshot ID's type or length can fail this decode.
+    let ManifestSnapshotId { snapshot_id: _ } = mesh::payload::decode(bytes).context(
+        "snapshot manifest is malformed: its snapshot ID, field 18, is not a GUID of 16 bytes",
+    )?;
+    let manifest: SnapshotManifest =
+        mesh::payload::decode(bytes).context("failed to decode snapshot manifest")?;
+    validate_manifest_header(&manifest)?;
+    Ok(manifest)
+}
+
+/// Refuses any other manifest version than [`MANIFEST_VERSION`] with
 /// `E_SNAPSHOT_VERSION`, which asks for a recapture.
-pub(super) fn validate_manifest_header(manifest: &SnapshotManifest) -> anyhow::Result<()> {
-    if manifest.version != MANIFEST_VERSION {
+fn validate_manifest_version(version: u32) -> anyhow::Result<()> {
+    if version != MANIFEST_VERSION {
         return Err(TimeAbiError::new(
             TimeAbiCode::SnapshotVersion,
             format!(
-                "snapshot manifest version {} is not supported (expected {MANIFEST_VERSION}); recapture the snapshot",
-                manifest.version
+                "snapshot manifest version {version} is not supported (expected {MANIFEST_VERSION}); recapture the snapshot"
             ),
         )
         .into());
     }
-    if manifest.format_magic != SNAPSHOT_FORMAT_MAGIC {
+    Ok(())
+}
+
+/// Refuses any other format magic than [`SNAPSHOT_FORMAT_MAGIC`] with
+/// `E_SNAPSHOT_VERSION`, which asks for a recapture.
+fn validate_format_magic(format_magic: &[u8]) -> anyhow::Result<()> {
+    if format_magic != SNAPSHOT_FORMAT_MAGIC {
         return Err(TimeAbiError::new(
             TimeAbiCode::SnapshotVersion,
             "snapshot format magic is invalid; recapture the snapshot",
         )
         .into());
     }
+    Ok(())
+}
+
+/// Validates the manifest's format identity: [`MANIFEST_VERSION`], the
+/// matching magic, and the saved-state schema. Any other version or magic is
+/// `E_SNAPSHOT_VERSION`, which asks for a recapture.
+pub(super) fn validate_manifest_header(manifest: &SnapshotManifest) -> anyhow::Result<()> {
+    validate_manifest_version(manifest.version)?;
+    validate_format_magic(&manifest.format_magic)?;
     anyhow::ensure!(
         manifest.saved_state_schema_version == SAVED_STATE_SCHEMA_VERSION,
         "snapshot saved-state schema version {} is unsupported",
@@ -151,11 +226,10 @@ pub(super) fn validate_manifest_contents(manifest: &SnapshotManifest) -> anyhow:
 mod tests {
     use super::super::tests::test_manifest;
     use super::super::validate_manifest;
-    use super::*;
 
     #[test]
     fn other_versions_are_rejected_with_e_snapshot_version() {
-        for version in [0, 1, 2, 3, 4, 5, 7, u32::MAX] {
+        for version in [0, 1, 3, u32::MAX] {
             let mut manifest = test_manifest();
             manifest.version = version;
             let error = format!(
@@ -169,7 +243,7 @@ mod tests {
 
     #[test]
     fn validate_manifest_wrong_magic() {
-        for magic in [&b"NOT_OPENVMM"[..], b"OPENVMM_SNAPSHOT_V5\0"] {
+        for magic in [&b"NOT_OPENVMM"[..], b"OPENVMM_SNAPSHOT_V1\0"] {
             let mut manifest = test_manifest();
             manifest.format_magic = magic.to_vec();
             let err = validate_manifest(&manifest, "x86_64", 1024, 2, 4096).unwrap_err();
@@ -192,33 +266,5 @@ mod tests {
         manifest.saved_state_root_type = "other.SavedState".to_owned();
         let err = validate_manifest(&manifest, "x86_64", 1024, 2, 4096).unwrap_err();
         assert!(err.to_string().contains("root type"));
-    }
-
-    #[test]
-    fn retired_digest_fields_are_ignored_when_decoding() {
-        // A manifest encoded with fields 9 and 10 still decodes; the version
-        // check rejects every manifest that set them.
-        #[derive(mesh::payload::Protobuf)]
-        #[mesh(package = "openvmm.snapshot")]
-        struct WithDigests {
-            #[mesh(1)]
-            version: u32,
-            #[mesh(9)]
-            state_sha256: Vec<u8>,
-            #[mesh(10)]
-            memory_sha256: Vec<u8>,
-        }
-        let bytes = mesh::payload::encode(WithDigests {
-            version: 2,
-            state_sha256: vec![0xa5; SHA256_SIZE],
-            memory_sha256: vec![0x5a; SHA256_SIZE],
-        });
-        let manifest: SnapshotManifest = mesh::payload::decode(&bytes).unwrap();
-        assert_eq!(manifest.version, 2);
-        let error = validate_manifest_header(&manifest).unwrap_err();
-        assert!(
-            error.to_string().contains("[E_SNAPSHOT_VERSION]"),
-            "{error}"
-        );
     }
 }

@@ -781,8 +781,9 @@ mod tests {
     /// The processor features the hypervisors offered on the fleet's hosts
     /// (CPU fingerprints): WHP's capability and MSHV's host partition
     /// properties on the bare-metal Skylake-SP hosts and on the Ice Lake-SP
-    /// (8370C) and Emerald Rapids (8573C) Azure runners.
-    const HOSTS: [(&str, &str, HvFeatures); 6] = [
+    /// (8370C) and Emerald Rapids (8573C) Azure runners, and WHP's on a
+    /// Granite Rapids (6973P-C) Azure runner.
+    const HOSTS: [(&str, &str, HvFeatures); 7] = [
         (
             "intel.skylake-sp.v1",
             "whp 4114",
@@ -806,6 +807,11 @@ mod tests {
                 banks: [0x0e0a_8bff_e7f7_859f, 0x0000_000c_0000_0051],
                 xsave: 0x7f_ffdf,
             },
+        ),
+        (
+            "intel.graniterapids.v1",
+            "whp 6973P-C",
+            crate::test_support::GRANITE_RAPIDS_WHP_HOST,
         ),
         (
             "intel.skylake-sp.v1",
@@ -1279,5 +1285,97 @@ mod tests {
             HvFeatureWord::Bank0,
             "intel_prefetch_support"
         ));
+    }
+
+    /// The Genoa hosts of `test_support::GENOA_MSHV_CPUID` and
+    /// `test_support::GENOA_WHP_CPUID` offer neither TSA immunity, so they
+    /// cannot present `amd.genoa.v1`, which pins both, and present
+    /// `amd.genoa.v2`, which clears them. WHP offers its Genoa host the
+    /// processor features that it offers the Milan host.
+    #[test]
+    fn the_genoa_mshv_and_whp_hosts_present_the_second_genoa_profile() {
+        assert_eq!(crate::test_support::GENOA_WHP_HOST, MILAN_WHP_HOST);
+        for (backend, host) in [
+            ("mshv", crate::test_support::GENOA_MSHV_HOST),
+            ("whp", crate::test_support::GENOA_WHP_HOST),
+        ] {
+            let error = profile_features(profile("amd.genoa.v1"), host).unwrap_err();
+            assert_eq!(
+                error.code,
+                ProfileErrorCode::ProfileUnsupported,
+                "{backend}"
+            );
+            assert!(
+                error
+                    .message
+                    .ends_with("they lack tsa_l1_no_support, tsa_sq_no_support"),
+                "{backend}: {error}"
+            );
+
+            let features = profile_features(profile("amd.genoa.v2"), host).unwrap();
+            for word in HvFeatureWord::ALL {
+                assert_eq!(
+                    features.word(word) & !host.word(word),
+                    0,
+                    "{backend}: {}",
+                    word.name()
+                );
+            }
+            for name in ["tsa_l1_no_support", "tsa_sq_no_support"] {
+                assert!(
+                    !has(&features, HvFeatureWord::Bank1, name),
+                    "{backend}: {name}"
+                );
+            }
+        }
+    }
+
+    /// The WHP of the Turin runners, Windows Server 2025's
+    /// (`test_support::TURIN_WHP_HOST`) and 2022's
+    /// (`test_support::TURIN_WHP_SERVER_2022_HOST`), offers neither TSA
+    /// immunity, so it cannot present `amd.turin.v1`, which pins both, and
+    /// presents `amd.turin.v2`, which clears them. Server 2022's offers
+    /// neither the IBPB_RET nor the StibpAlwaysOn enumeration either, which
+    /// v1 pins and v2 clears too.
+    #[test]
+    fn the_turin_whp_hosts_present_the_second_turin_profile() {
+        for (os, host, lacks) in [
+            (
+                "Windows Server 2025",
+                crate::test_support::TURIN_WHP_HOST,
+                "tsa_l1_no_support, tsa_sq_no_support",
+            ),
+            (
+                "Windows Server 2022",
+                crate::test_support::TURIN_WHP_SERVER_2022_HOST,
+                "ibpb_rsb_flush_support, stibp_always_on_support, \
+                 tsa_l1_no_support, tsa_sq_no_support",
+            ),
+        ] {
+            let error = profile_features(profile("amd.turin.v1"), host).unwrap_err();
+            assert_eq!(error.code, ProfileErrorCode::ProfileUnsupported, "{os}");
+            assert!(
+                error.message.ends_with(&format!("they lack {lacks}")),
+                "{os}: {error}"
+            );
+
+            let features = profile_features(profile("amd.turin.v2"), host).unwrap();
+            for word in HvFeatureWord::ALL {
+                assert_eq!(
+                    features.word(word) & !host.word(word),
+                    0,
+                    "{os}: {}",
+                    word.name()
+                );
+            }
+            for name in [
+                "tsa_l1_no_support",
+                "tsa_sq_no_support",
+                "ibpb_rsb_flush_support",
+                "stibp_always_on_support",
+            ] {
+                assert!(!has(&features, HvFeatureWord::Bank1, name), "{os}: {name}");
+            }
+        }
     }
 }

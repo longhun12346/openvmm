@@ -10,7 +10,6 @@ use super::restore::ExpectedRestoreContract;
 use super::validate_microvm_filesystem_private_storage;
 use crate::Options;
 use crate::cli_args::microvm::MachineProfileCli;
-use crate::cli_args::microvm::SnapshotBlockIdentityCli;
 use crate::cli_args::microvm::SnapshotScratchRestoreModeCli;
 use crate::vm_controller::MicrovmController;
 use anyhow::Context;
@@ -35,10 +34,8 @@ pub(crate) struct MicrovmLaunch {
     effective_command_line: Option<String>,
     resources: MicrovmResources,
     network: Option<MicrovmNetworkConfig>,
-    filesystem_slot: bool,
     filesystems: Vec<MicrovmFilesystemConfig>,
     snapshot_destination: Option<PathBuf>,
-    snapshot_block_identity: SnapshotBlockIdentityCli,
     snapshot_generation_id: Option<[u8; 16]>,
     snapshot_scratch_restore_mode: SnapshotScratchRestoreModeCli,
     snapshot_memory_file: Option<tempfile::NamedTempFile>,
@@ -63,11 +60,6 @@ impl MicrovmLaunch {
             } => Some(cmdline.clone()),
             _ => None,
         };
-        let filesystem_slot = vm_config
-            .virtio_devices
-            .iter()
-            .any(|(_, device)| device.id() == "virtiofs");
-
         let snapshot_destination = opt.microvm.snapshot_destination.as_ref().map(|path| {
             if path.is_absolute() {
                 path.clone()
@@ -146,13 +138,8 @@ impl MicrovmLaunch {
             effective_command_line,
             resources,
             network: vm_config.microvm.network.clone(),
-            filesystem_slot,
             filesystems: vm_config.microvm.filesystems.clone(),
             snapshot_destination,
-            snapshot_block_identity: opt
-                .microvm
-                .snapshot_block_identity
-                .unwrap_or(SnapshotBlockIdentityCli::Sha256),
             snapshot_generation_id: opt
                 .microvm
                 .snapshot_generation_id
@@ -256,6 +243,9 @@ impl MicrovmLaunch {
             &self.resources.sandbox_block_sources,
             scratch_policy,
             saved_blocks,
+            opt.microvm
+                .restore_generation_id
+                .map(|generation| generation.0),
         )?;
         let resources = &self.resources;
         Ok(Some((
@@ -311,17 +301,12 @@ impl MicrovmLaunch {
             snapshot_requests,
             snapshot_destination: self.snapshot_destination,
             snapshot_tier: opt.microvm.snapshot_tier,
-            snapshot_block_identity: self.snapshot_block_identity,
             snapshot_generation_id: self.snapshot_generation_id,
             snapshot_scratch_restore_mode: self.snapshot_scratch_restore_mode,
-            snapshot_quiesce_timeout: Duration::from_millis(
-                opt.microvm.snapshot_quiesce_timeout_ms,
-            ),
             source_hypervisor,
             effective_command_line: self.effective_command_line,
             resources: self.resources,
             network: self.network,
-            filesystem_slot: self.filesystem_slot,
             filesystems: self.filesystems,
             snapshot_memory_file: self.snapshot_memory_file,
             _private_scratch_dir: self.restore.private_scratch_dir,

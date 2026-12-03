@@ -27,6 +27,25 @@ service VM {
     // has had PauseVM called on it, or to start a VM that was created with CreateVM.
     rpc ResumeVM(google.protobuf.Empty) returns (google.protobuf.Empty);
 
+    // SaveVM captures the VM's memory, device state, and processor state into
+    // a new snapshot directory and returns a unique snapshot ID, which is also
+    // stored in the snapshot manifest. The save copies the guest memory
+    // backing file into the snapshot. After a successful save the VM can't be
+    // resumed and should be torn down. Cancelling the call only stops the
+    // caller from waiting; the save may still complete.
+    rpc SaveVM(SaveVMRequest) returns (SaveVMResponse);
+
+    // RestoreVM creates a VM from a snapshot directory and the supplied device
+    // configuration. The service must not already contain a VM. The VM stays
+    // paused unless resume is set. The snapshot's memory.bin is used in place,
+    // so a snapshot can be restored only once.
+    rpc RestoreVM(RestoreVMRequest) returns (RestoreVMResponse);
+
+    // ShutdownVM requests a cooperative guest power-off.
+    // Success does not mean the guest has halted. Use WaitVM to observe a halt
+    // and TeardownVM to release resources.
+    rpc ShutdownVM(ShutdownVMRequest) returns (google.protobuf.Empty);
+
     // WaitVM will block until the VM is either in a halted state or has had all of it's resources freed
     // via TeardownVM.
     rpc WaitVM(google.protobuf.Empty) returns (google.protobuf.Empty);
@@ -42,7 +61,7 @@ service VM {
 
     // ModifyResource is a generic call to modify (add/remove/update) resources for a VM.
     // This includes things such as block devices, network adapters, and pci devices.
-    rpc ModifyResource(ModifyResourceRequest) returns (google.protobuf.Empty);
+    rpc ModifyResource(ModifyResourceRequest) returns (ModifyResourceResponse);
 
     // AddPcieDevice hot-adds a PCIe device behind a named port (a root port or
     // switch downstream port declared in the topology).
@@ -64,9 +83,34 @@ service VM {
 
 // Note: VTL assignment is not modeled yet; all devices are assumed to be VTL0.
 
+// Request cooperative guest power-off in a running VM through the selected
+// mechanism. No fallback to another mechanism or hard power-off is performed.
 //
-// VM lifecycle request/response
-//
+// Success means IC acknowledgement or ACPI event injection, not halt.
+// With the default shutdown HALT
+// policy, use WaitVM to await halt, PropertiesVM to check for PowerOff, then
+// TeardownVM to release resources. TeardownVM and Quit do not request shutdown.
+message ShutdownVMRequest {
+    enum Mechanism {
+        // Invalid; a mechanism must be explicitly specified.
+        MECHANISM_UNSPECIFIED = 0;
+        // Explicitly request the Hyper-V shutdown integration component.
+        // Requires Hyper-V enlightenments, VMBus and guest shutdown IC support.
+        MECHANISM_HYPERV_IC = 1;
+        // Inject an ACPI power-button event. Not supported for IGVM boot.
+        // Requires guest ACPI power-button support and a guest power policy
+        // that shuts down on a button press.
+        MECHANISM_ACPI = 2;
+    }
+
+    // Required. Unspecified (including omitted) and unknown values return
+    // INVALID_ARGUMENT without issuing a shutdown request.
+    Mechanism mechanism = 1;
+    // Set the Hyper-V IC force bit. Interpretation is guest-specific.
+    // This is not a host-side hard power-off. Omitted means false.
+    bool force = 2;
+}
+
 message DirectBoot {
     string kernel_path = 1;
     string initrd_path = 2;
@@ -125,6 +169,11 @@ message UEFI {
 
         // The predefined Secure Boot variable set to use for initialization.
         SecureBootTemplate secure_boot_template = 1;
+
+        // Optional path to a custom UEFI variable delta JSON file on the host.
+        // Applied after the selected template, or without a template when NONE
+        // is selected.
+        optional string custom_uefi_json_path = 2;
     }
 
     // Path to the UEFI firmware image on the host.
@@ -153,6 +202,13 @@ message MemoryConfig {
     uint64 low_mmio_gap_in_mb = 7;
     uint64 high_mmio_base_in_mb = 8;
     uint64 high_mmio_gap_in_mb = 9;
+    // Optional host file used to back guest memory, as the command line's
+    // `--memory file=PATH` selects it. SaveVM requires file-backed memory, and
+    // RestoreVM refuses it. A microVM capture publishes the snapshot's memory
+    // by copying this file, which it leaves in place; without one, a microVM
+    // allocates RAM, or, for a capture, creates the backing file itself. A
+    // microVM restore refuses it.
+    optional string backing_file_path = 10;
 }
 
 message ProcessorConfig {
@@ -210,9 +266,110 @@ message DevicesConfig {
     // housed.
     repeated WindowsPCIDevice windows_device = 4;
     repeated VirtioFs virtiofs_config = 5;
-    VirtioConsoleConfig virtio_console = 6;
-    reserved 7;
-    reserved "virtio_blk";
+    // Single-port console devices, enumerated by the guest as hvc0, hvc1, and
+    // so on in list order.
+    repeated VirtioConsoleConfig virtio_consoles = 6;
+    // microVM only: the fixed-role sandbox block devices, at most one per
+    // role, in role order, as the command line's --microvm-sandbox-block
+    // attaches them.
+    repeated MicrovmSandboxBlock microvm_sandbox_blocks = 7;
+    // microVM only: the virtio-net device and its network policy, as the
+    // command line's --net and microVM network options configure them.
+    MicrovmNetwork microvm_network = 8;
+}
+
+// A fixed-role sandbox block device of the microVM machine profile, as the
+// command line's `--microvm-sandbox-block ROLE:DISK` attaches it. The role
+// assigns the device its fixed virtio-mmio address and IRQ.
+message MicrovmSandboxBlock {
+    enum Role {
+        // A role must be specified.
+        ROLE_UNSPECIFIED = 0;
+        // The read-only distro layer.
+        ROLE_DISTRO = 1;
+        // The writable scratch device.
+        ROLE_SCRATCH = 2;
+    }
+
+    // Required.
+    Role role = 1;
+    // Required backing disk. A microVM that captures or restores a snapshot
+    // requires an unformatted raw FileDisk without direct I/O.
+    DiskBackend backend = 2;
+    // Expose the block read-only, as `,ro` does on the command line: required
+    // for the distro layer and refused for scratch.
+    bool read_only = 3;
+}
+
+// The virtio-net device of the microVM machine profile. Each field takes the
+// value of the command-line option that its comment names, with the same
+// syntax, defaults, and rules.
+message MicrovmNetwork {
+    // Default action for one direction of microVM network traffic.
+    enum Action {
+        // The option is absent, and the command line's default applies.
+        ACTION_UNSPECIFIED = 0;
+        // Permit traffic in this direction.
+        ACTION_ALLOW = 1;
+        // Deny traffic in this direction.
+        ACTION_DENY = 2;
+    }
+
+    // Host-network implementation contract of the NIC.
+    enum Profile {
+        // A profile must be specified.
+        PROFILE_UNSPECIFIED = 0;
+        // The cross-platform user-mode Consomme NAT implementation.
+        PROFILE_PORTABLE = 1;
+    }
+
+    // One localhost port allowed to initiate traffic toward the guest.
+    message HostLoopbackForward {
+        enum Protocol {
+            // A protocol must be specified.
+            PROTOCOL_UNSPECIFIED = 0;
+            // Forward a TCP listener.
+            PROTOCOL_TCP = 1;
+            // Forward a UDP socket.
+            PROTOCOL_UDP = 2;
+        }
+
+        // Required.
+        Protocol protocol = 1;
+        // Required nonzero host port.
+        uint32 host_port = 2;
+        // Required nonzero guest port.
+        uint32 guest_port = 3;
+    }
+
+    // The guest's static IPv4 address and prefix, such as "10.0.0.2/24"
+    // (--net). Required at a cold boot. A restore takes the address from the
+    // snapshot and refuses one.
+    string address = 1;
+    // Required (--network-profile).
+    Profile profile = 2;
+    // --network-egress
+    Action egress = 3;
+    // --network-ingress
+    Action ingress = 4;
+    // --network-egress-allow rules, each
+    // "CIDR[:tcp[:PORT[-PORT]]|:udp[:PORT[-PORT]]|:icmp]".
+    repeated string egress_allow = 5;
+    // --network-egress-deny rules, in the same syntax.
+    repeated string egress_deny = 6;
+    // --host-loopback
+    Action host_loopback = 7;
+    // --network-proxy: the exact guest-gateway TCP endpoint "IPv4:PORT"
+    // retained when host loopback is denied.
+    string proxy = 8;
+    // --host-loopback-forward
+    repeated HostLoopbackForward host_loopback_forwards = 9;
+    // --allow-host destinations, each "IPv4[/PREFIX]".
+    repeated string allow_hosts = 10;
+    // --block-host destinations, each "IPv4[/PREFIX]".
+    repeated string block_hosts = 11;
+    // --allow-endpoint destinations, each "IPv4:PORT".
+    repeated string allow_endpoints = 12;
 }
 
 // An endpoint PCIe device function. Attached behind a port in the topology
@@ -248,7 +405,34 @@ message VirtioDevice {
         VhostUser     vhost_user = 6;
         // Built-in virtio-fs filesystem device.
         VirtioFs       fs        = 7;
+        // virtio-rtc real-time clock device.
+        VirtioRtc      rtc       = 8;
+        // File-backed virtio-pmem device.
+        VirtioPmem     pmem      = 9;
     }
+}
+
+// virtio-pmem device configuration.
+message VirtioPmem {
+    // Backing store mapped into the guest.
+    PmemBackend backend = 1;
+    // Expose the device read-only to the guest.
+    bool read_only = 2;
+}
+
+// Backing store for a virtio-pmem device. Additional backing types can be
+// added as new oneof arms.
+message PmemBackend {
+    oneof kind {
+        // A host file.
+        PmemFile file = 1;
+    }
+}
+
+// A virtio-pmem backing file on the host.
+message PmemFile {
+    // Path to the backing file.
+    string path = 1;
 }
 
 // virtio-console serial device configuration.
@@ -292,7 +476,36 @@ message DiskBackend {
     oneof kind {
         // A file-backed disk.
         FileDisk file = 1;
+        // A memory-backed disk.
+        MemoryDisk memory = 2;
+        // A memory-backed writable overlay over a read-only lower disk.
+        MemoryDiffDisk memory_diff = 3;
+        // A VHD or VHDX opened by the client (Windows only).
+        VirtualDisk virtual_disk = 4;
     }
+}
+
+message MemoryDisk {
+    // Disk size in bytes.
+    uint64 size_bytes = 1;
+}
+
+message MemoryDiffDisk {
+    // Read-only lower disk. Registered disk handles cannot be used here.
+    DiskBackend lower = 1;
+}
+
+// A VHD or VHDX that the client opened with `OpenVirtualDisk` and attached for
+// raw access with `ATTACH_VIRTUAL_DISK_FLAG_NO_LOCAL_HOST` (plus
+// `ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY` for a read-only disk), so OpenVMM
+// accesses the image with the client's rights rather than its own.
+//
+// The client registers the handle using the resource-passing protocol (see
+// resource_passing.md). OpenVMM duplicates the registered handle while
+// processing the request; the name may be deregistered after the RPC succeeds.
+message VirtualDisk {
+    // Name of the registered virtual disk handle.
+    string handle_name = 1;
 }
 
 // A disk backed by a host file.
@@ -301,6 +514,32 @@ message FileDisk {
     string path = 1;
     // Bypass the OS page cache (O_DIRECT).
     bool   direct = 2;
+    // Create or truncate the backing file to this size in bytes before use.
+    // For .vhd and .vmgs files, also write a fixed VHD1 footer.
+    optional uint64 create_size_bytes = 3;
+}
+
+// Virtual machine guest state storage, equivalent to --vmgs.
+message VmgsConfig {
+    enum ProvisionCondition {
+        // A provisioning condition must be specified.
+        PROVISION_CONDITION_UNSPECIFIED = 0;
+        // Open existing VMGS data, formatting only an empty disk.
+        PROVISION_CONDITION_ON_EMPTY = 1;
+        // Reformat if the existing VMGS data cannot be opened (--vmgs ...,fmt-on-fail).
+        PROVISION_CONDITION_ON_FAILURE = 2;
+        // Request marker-aware reprovisioning (--vmgs ...,fmt). Format unless
+        // the VMGS reprovisioned marker is already set. Opening without a
+        // reprovision request clears the marker, allowing a later request
+        // to format again.
+        PROVISION_CONDITION_SINGLE = 3;
+    }
+
+    // Required writable backing disk. VMGS files must already exist unless
+    // FileDisk.create_size_bytes is specified.
+    DiskBackend backend = 1;
+    // Required provisioning policy.
+    ProvisionCondition provision_condition = 2;
 }
 
 // virtio-blk block device configuration.
@@ -322,6 +561,9 @@ message VirtioNet {
     NicBackend backend = 2;
     // MAC address for the adapter (e.g. "12-34-56-78-9A-BC").
     string mac_address = 3;
+    // Enable receive GSO advertisement. Defaults to false because virtio-net
+    // does not yet support mergeable receive buffers.
+    bool enable_rx_gso = 4;
 }
 
 // A host network backend, shared across NIC device types (virtio-net, MANA,
@@ -386,6 +628,10 @@ message VhostUserGeneric {
 
 // virtio-rng carries no config beyond the PCIe port it attaches to.
 message VirtioRng {
+}
+
+// virtio-rtc carries no device-specific configuration.
+message VirtioRtc {
 }
 
 // virtio-vsock socket device configuration.
@@ -588,6 +834,11 @@ message SmmuConfig {
     // freezes the advertised value; later hot-add must be compatible.
     // A fixed value cannot exceed the physical SMMU's OAS with acceleration.
     optional uint32 oas_bits = 2;
+    // Fixed SubstreamID width in bits (0..=20). Zero disables substreams.
+    // Absent => CLI ssidsize=auto: zero in software mode; with acceleration,
+    // adopt the host SMMU's width before device start freezes capabilities.
+    // A fixed width must not exceed the host's width with acceleration.
+    optional uint32 ssid_bits = 3;
 }
 
 // A PCIe port: a root-complex root port or a switch downstream port. Hosts at
@@ -634,30 +885,38 @@ message VMConfig {
     enum MachineProfile {
         STANDARD = 0;
         // Deterministic SMP-capable microVM ABI.
-        MICROVM = 2;
-        reserved 1, 3, 4;
+        MICROVM = 1;
     }
 
     // Action for the VMM to take when the guest triggers a power event.
     enum GuestPowerAction {
-        // Use the default for this event.
-        DEFAULT = 0;
+        // No action specified. Use the default for this event.
+        GUEST_POWER_ACTION_UNSPECIFIED = 0;
         // Restart the guest.
-        RESTART = 1;
+        GUEST_POWER_ACTION_RESTART = 1;
         // Leave the virtual machine halted.
-        HALT = 2;
+        GUEST_POWER_ACTION_HALT = 2;
+        // Exit the VMM process with the event's exit code (default 0).
+        GUEST_POWER_ACTION_EXIT = 3;
     }
 
     // Actions for the VMM to take on guest power events.
     message GuestPowerActions {
-        // The guest powered off or hibernated. Defaults to HALT.
+        // The guest powered off or hibernated. Defaults to GUEST_POWER_ACTION_HALT.
         GuestPowerAction shutdown = 1;
-        // The guest requested a reset. Defaults to RESTART.
+        // The guest requested a reset. Defaults to GUEST_POWER_ACTION_RESTART.
         GuestPowerAction reset = 2;
-        // The guest triple faulted. Defaults to HALT.
+        // The guest triple faulted. Defaults to GUEST_POWER_ACTION_HALT.
         GuestPowerAction crash = 3;
-        // The guest's watchdog timer expired. Defaults to RESTART.
+        // The guest's watchdog timer expired. Defaults to GUEST_POWER_ACTION_RESTART.
         GuestPowerAction watchdog = 4;
+        // Exit codes (0-255). Only used when the corresponding action is
+        // GUEST_POWER_ACTION_EXIT.
+        // Each omitted code defaults to 0.
+        optional uint32 shutdown_exit_code = 5;
+        optional uint32 reset_exit_code = 6;
+        optional uint32 crash_exit_code = 7;
+        optional uint32 watchdog_exit_code = 8;
     }
 
     MemoryConfig memory_config = 1;
@@ -669,8 +928,6 @@ message VMConfig {
         UEFI uefi = 6;
         IgvmBoot igvm = 18;
     }
-    reserved 14;
-    reserved "pvh_boot";
     WindowsOptions windows_options = 7;
     // Field 8 was previously map<string, string> extra_data.
     reserved 8;
@@ -685,29 +942,43 @@ message VMConfig {
     // Actions to take on guest power events. Each unset action uses its
     // default.
     GuestPowerActions guest_power_actions = 12;
+
     // SMBIOS (DMI) identity overrides. Applied to whichever boot type is
     // selected; note that PCAT boot honors only the system UUID and serial
     // number. IGVM boot does not support these overrides.
     SMBIOSConfig smbios_config = 13;
 
-    // Tag 14 is retained for microVM PVH boot compatibility.
-    optional string crash_dump_path = 16;
+    optional string crash_dump_path = 14;
     // Host iommufd contexts to create with the VM. Linux only; a non-empty
     // list on other hosts is an error. Contexts remain available until VM
     // teardown, including when unused or after their last device is removed,
     // so AddPcieDevice can reference them. No runtime context add/remove.
     repeated IommufdConfig iommufds = 15;
     // Run without VMBus. Incompatible with VMBus devices and HVSocket.
-    // Upstream uses field 16, which this fork assigns to crash_dump_path.
-    bool disable_vmbus = 20;
+    bool disable_vmbus = 16;
     // Do not expose Hyper-V (HV#1) enlightenments. Requires disable_vmbus.
     // Unsupported for x86_64 UEFI boot.
-    // Upstream uses field 17, which this fork assigns to machine_profile.
-    bool disable_hv = 21;
+    bool disable_hv = 17;
     // Confidential-computing isolation mode.
     IsolationConfig isolation_config = 19;
+    // Expose hardware virtualization extensions to the guest.
+    bool nested_virt = 20;
+    // Guest state storage, including UEFI variables. If absent, guest state
+    // remains in memory and is lost when the VM is torn down.
+    VmgsConfig vmgs = 21;
+    // Enable the guest watchdog device. Timeout behavior is configured
+    // separately by guest_power_actions.watchdog.
+    bool guest_watchdog = 22;
     // Machine selection is independent from hypervisor selection.
-    MachineProfile machine_profile = 17;
+    MachineProfile machine_profile = 23;
+    // microVM CPU profile, as the command line's --cpu-profile selects it:
+    // "auto", which an empty value also selects, for the built-in profile of
+    // the host CPU's generation; "host" for a development profile derived
+    // from this host; or a built-in profile ID. A restore uses the snapshot's
+    // profile and accepts only "auto", the snapshot's profile ID, or, for a
+    // snapshot of a host profile, "host". Requires the microVM machine
+    // profile.
+    string cpu_profile = 24;
 }
 
 // WindowsOptions contains virtual machine configurations that are only present on a Windows host.
@@ -780,27 +1051,82 @@ message SMBIOSConfig {
 
 // Snapshot options for the microVM machine profile.
 message MicrovmSnapshotConfig {
+    // Sandbox capture tier of a microVM with sandbox blocks.
+    enum SnapshotTier {
+        // No tier: required for a capture without sandbox blocks.
+        SNAPSHOT_TIER_UNSPECIFIED = 0;
+        // Fleet-wide clone point before image or sandbox configuration is
+        // consumed.
+        SNAPSHOT_TIER_PLATFORM = 1;
+        // Tenant-scoped reusable clone point at the workload handoff.
+        SNAPSHOT_TIER_WORKLOAD_START = 2;
+        // Single-use continuation of one stopped instance.
+        SNAPSHOT_TIER_INSTANCE_CHECKPOINT = 3;
+    }
+
+    // Restore-time materialization policy recorded for paired scratch.
+    enum ScratchRestoreMode {
+        // The command line's default, private-copy.
+        SCRATCH_RESTORE_MODE_UNSPECIFIED = 0;
+        // Create an independent private file, falling back to sparse copying.
+        SCRATCH_RESTORE_MODE_PRIVATE_COPY = 1;
+        // Require a filesystem copy-on-write clone.
+        SCRATCH_RESTORE_MODE_COPY_ON_WRITE = 2;
+        // Attach the paired scratch file after the resume snapshot is claimed.
+        SCRATCH_RESTORE_MODE_DIRECT_CLAIMED = 3;
+    }
+
     // Publish a guest-requested snapshot to this previously nonexistent path.
+    // The capture has no deadline; the client bounds it by ending the server.
     string destination_path = 1;
     // Restore authoritatively from this snapshot directory.
     string restore_path = 2;
-    // Expose fresh host entropy through the private portb restore channel.
-    bool restore_entropy = 3;
-    // Maximum quiesce time for capture. Zero selects the five-second default.
-    uint64 quiesce_timeout_ms = 4;
+    // Field 3 was previously `quiesce_timeout_ms`, and then
+    // `boundary_timeout_ms`. It bounded the capture's quiesce, and then its
+    // host-input gate and console flush, none of which has a deadline now.
+    reserved 3;
+    reserved "quiesce_timeout_ms", "boundary_timeout_ms";
     // Unix socket (Linux) or named pipe (Windows) that receives exactly one
     // OPENVMM_RESTORE_READY_V1 event before restored guest execution begins.
-    string restore_ready_path = 5;
-    // Bring this contiguous prefix of capacity VPs online before restore readiness.
-    // Zero preserves legacy restore behavior.
-    uint32 restore_processor_count = 6;
+    string restore_ready_path = 4;
+    // Have the guest's post-restore repair bring this contiguous prefix of
+    // capacity VPs online.
+    // Zero activates no VPs beyond those online at capture.
+    uint32 restore_processor_count = 5;
     // Maximum time allowed for gated guest repair. Zero selects 60 seconds.
-    uint64 restore_gate_timeout_ms = 7;
+    uint64 restore_gate_timeout_ms = 6;
     // Immutable total RAM capacity reserved by a captured microVM snapshot.
     // Zero disables restore-time memory expansion.
-    uint64 memory_capacity_bytes = 8;
+    uint64 memory_capacity_bytes = 7;
     // Per-launch total RAM target for restore. Zero selects the snapshot base.
-    uint64 restore_memory_bytes = 9;
+    uint64 restore_memory_bytes = 8;
+    // Capture tier (--snapshot-tier). Required exactly for a capture with
+    // sandbox blocks.
+    SnapshotTier snapshot_tier = 9;
+    // Immutable storage generation of the sandbox blocks of a capture
+    // (--snapshot-generation-id): 16 bytes, not all zero. Required for the
+    // workload-start and instance-checkpoint tiers, which bind the blocks to
+    // it.
+    bytes snapshot_generation_id = 10;
+    // Restore-time materialization policy recorded for the paired scratch of
+    // a capture (--snapshot-scratch-restore-mode).
+    ScratchRestoreMode snapshot_scratch_restore_mode = 11;
+    // Storage generation of the sandbox blocks of a restore
+    // (--restore-generation-id): 16 bytes, not all zero. Required to restore
+    // a workload-start or instance-checkpoint snapshot, whose recorded
+    // generation it must match.
+    bytes restore_generation_id = 12;
+    // Attach a platform snapshot's fresh scratch with no file
+    // (--restore-absent-scratch). Do not pass a scratch block with it.
+    bool restore_absent_scratch = 13;
+    // Install this restore's network policy in place of the complete deny-all
+    // policy that the NIC of a platform snapshot, or of a snapshot without a
+    // tier, was captured with (--restore-network-policy).
+    bool restore_network_policy = 14;
+    // File whose 1 to 1024 bytes, the activation record of a platform
+    // snapshot's clone, end the clone's restore packet
+    // (--restore-activation-record). They carry no secret.
+    string restore_activation_record_path = 15;
 }
 
 message CreateVMRequest {
@@ -811,6 +1137,32 @@ message CreateVMRequest {
     string log_id = 2;
     // Optional microVM snapshot capture or restore configuration.
     MicrovmSnapshotConfig microvm_snapshot = 3;
+}
+
+message SaveVMRequest {
+    string destination_dir = 1;
+}
+
+message SaveVMResponse {
+    // OpenVMM-generated GUID for the snapshot.
+    string snapshot_id = 1;
+}
+
+message RestoreVMRequest {
+    string source_dir = 1;
+    // Device and boot configuration must be compatible with the snapshot.
+    VMConfig config = 2;
+    // If set, restore fails unless it matches the snapshot ID in the
+    // snapshot manifest. An empty value is treated as not set, so the ID
+    // isn't checked.
+    optional string expected_snapshot_id = 3;
+    // Resume the restored VM immediately. Otherwise it remains paused.
+    bool resume = 4;
+}
+
+message RestoreVMResponse {
+    // Snapshot ID read from the snapshot manifest.
+    string snapshot_id = 1;
 }
 
 message MemoryStats {
@@ -902,6 +1254,11 @@ message VPMEMDisk {
     bool read_only = 3;
 }
 
+enum NicFrontend {
+    NIC_FRONTEND_VMBUS = 0;
+    NIC_FRONTEND_VIRTIO = 1;
+}
+
 message NICConfig {
     string nic_id = 1; // GUID
     string mac_address = 3; // 12-34-56-78-9A-BC
@@ -914,6 +1271,10 @@ message NICConfig {
         TapBackend tap = 7;
         ConsommeBackend consomme = 8;
     }
+    // Guest-visible NIC frontend. Defaults to the VMBus synthetic NIC.
+    // Virtio uses VPCI on Windows/macOS with VMBus enabled, MMIO otherwise.
+    // Virtio NICs must be configured at VM creation, not added via ModifyResource.
+    NicFrontend frontend = 9;
 }
 
 message DioBackend {
@@ -926,7 +1287,7 @@ message TapBackend {
         // Open /dev/net/tun by this device name (existing behavior).
         string name = 1;
         // Use the file descriptor registered under this name via the
-        // fd-passing protocol (see fd_passing.md).
+        // resource-passing protocol (see resource_passing.md).
         string fd_name = 2;
     }
 }
@@ -953,6 +1314,51 @@ message ConsommeBackend {
     // Ports to forward from the host into the guest.
     // Used during initial creation and for dynamic add/remove via ModifyResource.
     repeated PortConfig ports = 2;
+    // If true or unset, the guest resolves names through consomme's built-in
+    // DNS resolver on the gateway address. If false, the guest uses the host's
+    // DNS servers instead. Only honored when the NIC is created.
+    optional bool internal_dns = 3;
+    // Optional guest IPv4 address, gateway IPv4 address and network mask.
+    // Each overrides the value derived from cidr. Only honored when the NIC
+    // is created.
+    string client_ip = 4;
+    string gateway_ip = 5;
+    string net_mask = 6;
+    // Optional guest IPv6 address, used before consomme learns it from the
+    // guest. Only honored when the NIC is created.
+    string client_ip_ipv6 = 7;
+    // If true, guest traffic to host-local addresses (loopback, unspecified,
+    // link-local) is forwarded to the host. Only honored when the NIC is
+    // created.
+    bool allow_host_local_access = 8;
+    // Runtime operations for ModifyResource UPDATE requests targeting this NIC.
+    // Do not combine an operation with ports. Not valid at VM creation or for
+    // REMOVE requests.
+    oneof operation {
+        AddDnsRecordRequest add_dns_record = 9;
+        CreateVirtualAddressRequest create_virtual_address = 10;
+    }
+}
+
+message CreateVirtualAddressRequest {
+    // The host address (IPv4 or IPv6) that guest traffic to the virtual
+    // address is routed to, e.g. "127.0.0.1". Allocates a guest-visible alias
+    // in the NIC's subnet and returns it in ModifyResourceResponse. Repeating
+    // the operation for the same destination returns the same virtual address.
+    string destination = 1;
+}
+
+message CreateVirtualAddressResponse {
+    // The allocated guest-visible address, in the same family as the destination.
+    string virtual_address = 1;
+}
+
+message AddDnsRecordRequest {
+    // The name the guest resolves, e.g. "host.wsl.internal".
+    string name = 1;
+    // The IPv4 address returned for the name (A record). Answered directly
+    // without forwarding the query to the host resolver.
+    string address = 2;
 }
 
 message WindowsPCIDevice {
@@ -961,20 +1367,77 @@ message WindowsPCIDevice {
 }
 
 message VirtioFs {
+    // Host identity that performs the guest's operations on a microVM share.
+    enum Owner {
+        // The command line's default, OWNER_VMM.
+        OWNER_UNSPECIFIED = 0;
+        // Run every operation as OpenVMM, which owns the files the guest
+        // creates.
+        OWNER_VMM = 1;
+        // Run each operation as its guest caller's UID and GID, with root
+        // squashed to the owner of the export root (Linux only).
+        OWNER_CALLER = 2;
+    }
+
+    // One host directory or regular file of an aggregate microVM share, as
+    // the command line's --mount-child exposes it.
+    message AggregateChild {
+        // Required name under the aggregate's root: 1 to 64 ASCII letters,
+        // digits, '.', '_', or '-'.
+        string name = 1;
+        // Required host directory, or with `file` a regular host file.
+        string host_path = 2;
+        // Select the read-write access mode; false selects read-only.
+        bool read_write = 3;
+        // Expose `host_path` as a regular file rather than a directory.
+        bool file = 4;
+    }
+
     string tag = 1;
     string root_path = 2;
+    // Backend mount options, separated by ';'. Include "ro" for read-only access.
+    string mount_options = 3;
+    // Host-specific virtio-fs options. Omit on non-Windows hosts.
+    WindowsOptions windows_options = 4;
     // Absolute guest target for the microVM fixed HostFs device.
     // Must be empty for a standard-machine virtio-fs device.
-    string guest_mount_target = 3;
+    string guest_mount_target = 5;
     // Enable the microVM common read-write contract. False selects read-only.
     // Must be false for a standard-machine virtio-fs device.
-    bool read_write = 4;
-    // Standard-machine access flag. Tags 3 and 4 retain microVM wire compatibility.
-    bool read_only = 5;
+    bool read_write = 6;
+    // microVM only: existing host paths that the share hides (--mount-deny).
+    repeated string denied_paths = 7;
+    // microVM only: existing host paths inside denied paths that the guest
+    // can reach again (--mount-allow).
+    repeated string allowed_paths = 8;
+    // microVM only: the only host paths of a read-write share that the guest
+    // can modify (--mount-write).
+    repeated string writable_paths = 9;
+    // microVM only: the host identity of the guest's operations
+    // (--mount-owner).
+    Owner owner = 10;
+    // microVM only: the children of an aggregate share, mounted at
+    // `guest_mount_target` (--mount-aggregate with one --mount-child per
+    // entry). An aggregate leaves `root_path` empty and `read_write` false,
+    // since its root is read-only.
+    repeated AggregateChild aggregate_children = 11;
+
+    message WindowsOptions {
+        // Name of an access token registered with the resource-passing
+        // protocol (see resource_passing.md). OpenVMM duplicates the token for host
+        // filesystem access. The name may be deregistered after this RPC
+        // succeeds. Empty uses the VM service process token.
+        string user_token_name = 1;
+        // Expose shared-memory section objects instead of host files.
+        // root_path is the NT path of an existing object directory.
+        bool shared_mem = 2;
+    }
 }
 
 message VirtioConsoleConfig {
-    // Path to a named pipe or Unix domain socket for the console backend.
+    // Path to a named pipe or Unix domain socket for the console backend. A
+    // microVM console without a path, and without connect, has no endpoint
+    // (--virtio-console none).
     string socket_path = 1;
     // When true, connect to an existing pipe/socket at socket_path as a client
     // instead of creating a new server listener. Used when the host has already
@@ -996,6 +1459,22 @@ message ModifyProcessorConfigRequest {
     uint32 processor_limit = 2;
 }
 
+message HVSocketListener {
+    // Unix socket path to bind on ADD. ADD fails if the path already exists;
+    // it does not replace an existing socket or file. The caller owns the
+    // socket file and removes it after REMOVE (or a failed ADD that bound it).
+    // Ignored on REMOVE, which stops listening but preserves established
+    // connections.
+    string path = 1;
+    // Required on ADD and REMOVE. Only one listener per service is supported.
+    oneof service {
+        // Guest hvsocket service ID (GUID).
+        string service_id = 2;
+        // Guest vsock port, mapped to the equivalent hvsocket service ID.
+        uint32 vsock_port = 3;
+    }
+}
+
 message ModifyResourceRequest {
     ModifyType type = 1;
     oneof resource {
@@ -1006,6 +1485,14 @@ message ModifyResourceRequest {
         VPMEMDisk vpmem_disk = 6;
         NICConfig nic_config = 7;
         WindowsPCIDevice windows_device = 8;
+        HVSocketListener hvsocket_listener = 9;
+    }
+}
+
+message ModifyResourceResponse {
+    // Unset for operations without a result, including DNS and port changes.
+    oneof result {
+        CreateVirtualAddressResponse virtual_address = 1;
     }
 }
 

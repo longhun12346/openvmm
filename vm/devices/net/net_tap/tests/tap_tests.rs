@@ -169,12 +169,68 @@ mod tap_tests {
         // `sock` is dropped here, closing the file descriptor.
     }
 
+    fn disable_ipv6(name: &str) {
+        std::fs::write(format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"), b"1")
+            .expect("failed to disable IPv6 on TAP interface");
+    }
+
     /// Create a buffer pool and guest memory following the pattern from net_backend tests.
     fn make_pool() -> (net_backend::tests::Bufs, guestmem::GuestMemory) {
         let layout = net_backend::tests::test_layout();
         let mem = guestmem::GuestMemory::allocate(layout.end_of_ram() as usize);
         let pool = net_backend::tests::Bufs::new(mem.clone());
         (pool, mem)
+    }
+
+    fn send_ethernet_frame(name: &str, frame: &[u8]) {
+        const ETH_P_ALL: u16 = 0x0003;
+
+        // SAFETY: Creating an AF_PACKET socket; the test namespace grants
+        // CAP_NET_RAW.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_PACKET,
+                libc::SOCK_RAW,
+                i32::from(ETH_P_ALL.to_be()),
+            )
+        };
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        // SAFETY: fd is a valid, newly created file descriptor.
+        let socket = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+
+        let name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: name is a valid, nul-terminated interface name.
+        let ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        assert_ne!(
+            ifindex,
+            0,
+            "if_nametoindex: {}",
+            std::io::Error::last_os_error()
+        );
+
+        // SAFETY: All-zero is a valid sockaddr_ll starting state.
+        let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+        addr.sll_family = libc::AF_PACKET as u16;
+        addr.sll_protocol = ETH_P_ALL.to_be();
+        addr.sll_ifindex = ifindex as i32;
+
+        // SAFETY: socket, frame, and sockaddr_ll are valid for sendto().
+        let sent = unsafe {
+            libc::sendto(
+                socket.as_raw_fd(),
+                frame.as_ptr().cast(),
+                frame.len(),
+                0,
+                std::ptr::from_ref(&addr).cast(),
+                size_of_val(&addr) as libc::socklen_t,
+            )
+        };
+        assert_eq!(
+            sent,
+            frame.len() as isize,
+            "sendto: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     /// Wrap an async test function into a [`Trial`] that runs on a
@@ -209,6 +265,7 @@ mod tap_tests {
         let mut endpoint = new_endpoint("tap0").unwrap();
         let config = vec![QueueConfig {
             driver: Box::new(driver.clone()),
+            enabled_rx_offloads: Default::default(),
         }];
         let mut queues = Vec::new();
         endpoint
@@ -230,6 +287,7 @@ mod tap_tests {
         let (mut pool, mem) = make_pool();
         let config = vec![QueueConfig {
             driver: Box::new(driver.clone()),
+            enabled_rx_offloads: Default::default(),
         }];
         let mut queues = Vec::new();
         endpoint
@@ -276,6 +334,7 @@ mod tap_tests {
         let initial_rx: Vec<_> = (1..128).map(RxId).collect();
         let config = vec![QueueConfig {
             driver: Box::new(driver.clone()),
+            enabled_rx_offloads: Default::default(),
         }];
         let mut queues = Vec::new();
         endpoint
@@ -320,6 +379,65 @@ mod tap_tests {
         );
     }
 
+    /// Validates that an undersized receive buffer remains at the front until
+    /// a later frame fits, preserving receive completion order.
+    async fn test_tap_rx_reuses_undersized_buffer(driver: DefaultDriver) {
+        let mut endpoint = new_endpoint("tap0").unwrap();
+        disable_ipv6("tap0");
+        configure_tap("tap0", "10.0.0.1/24");
+
+        let (mut pool, mem) = make_pool();
+        let undersized = RxId(1);
+        let usable = RxId(2);
+        pool.set_capacity(undersized, 64);
+
+        let config = vec![QueueConfig {
+            driver: Box::new(driver.clone()),
+            enabled_rx_offloads: Default::default(),
+        }];
+        let mut queues = Vec::new();
+        endpoint
+            .get_queues(config, None, &mut queues)
+            .await
+            .unwrap();
+        let queue = &mut queues[0];
+        queue.rx_avail(&mut pool, &[undersized, usable]);
+
+        let mut oversized_frame = vec![0xaa; 128];
+        oversized_frame[..14].copy_from_slice(&[
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x88, 0xb5,
+        ]);
+        let mut fitting_frame = vec![0xbb; 60];
+        fitting_frame[..14].copy_from_slice(&[
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x88, 0xb5,
+        ]);
+
+        send_ethernet_frame("tap0", &oversized_frame);
+        send_ethernet_frame("tap0", &fitting_frame);
+        poll_fn(|cx| queue.poll_ready(cx, &mut pool)).await;
+
+        let mut packets = [RxId(0); 2];
+        let n = queue.rx_poll(&mut pool, &mut packets).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(packets[0].0, undersized.0);
+        assert_eq!(
+            pool.rx_metadata(undersized).map(|metadata| metadata.len),
+            Some(fitting_frame.len())
+        );
+        assert!(pool.rx_metadata(usable).is_none());
+
+        let mut readback = vec![0; fitting_frame.len()];
+        mem.read_at(undersized.0 as u64 * 2048, &mut readback)
+            .unwrap();
+        assert_eq!(readback, fitting_frame);
+
+        send_ethernet_frame("tap0", &fitting_frame);
+        poll_fn(|cx| queue.poll_ready(cx, &mut pool)).await;
+        let n = queue.rx_poll(&mut pool, &mut packets).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(packets[0].0, usable.0);
+    }
+
     /// Validates that flooding tx_avail preserves ownership until the TAP
     /// accepts each packet, including when the kernel applies backpressure.
     async fn test_tap_tx_backpressure_preserves_ownership(driver: DefaultDriver) {
@@ -329,6 +447,7 @@ mod tap_tests {
         let (mut pool, mem) = make_pool();
         let config = vec![QueueConfig {
             driver: Box::new(driver.clone()),
+            enabled_rx_offloads: Default::default(),
         }];
         let mut queues = Vec::new();
         endpoint
@@ -373,6 +492,103 @@ mod tap_tests {
         }
     }
 
+    /// Builds an Ethernet frame that carries a UDP datagram from 10.0.0.2 to
+    /// 10.0.0.1:`dst_port`.
+    fn udp_datagram_frame(dst_port: u16, payload: &[u8]) -> Vec<u8> {
+        let udp_len = 8 + payload.len() as u16;
+        let mut ip_header = [
+            0x45, 0x00, 0x00, 0x00, // IHL=5, total length (set below)
+            0x00, 0x00, 0x40, 0x00, // id=0, DF
+            0x40, 0x11, 0x00, 0x00, // TTL=64, proto=UDP, checksum (set below)
+            0x0a, 0x00, 0x00, 0x02, // src: 10.0.0.2
+            0x0a, 0x00, 0x00, 0x01, // dst: 10.0.0.1 (our TAP IP)
+        ];
+        ip_header[2..4].copy_from_slice(&(20 + udp_len).to_be_bytes());
+        let mut sum = ip_header
+            .chunks_exact(2)
+            .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
+            .sum::<u32>();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        ip_header[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff]); // dst: broadcast
+        frame.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x01]); // src
+        frame.extend_from_slice(&[0x08, 0x00]); // ethertype: IPv4
+        frame.extend_from_slice(&ip_header);
+        frame.extend_from_slice(&0xabcdu16.to_be_bytes()); // src port
+        frame.extend_from_slice(&dst_port.to_be_bytes());
+        frame.extend_from_slice(&udp_len.to_be_bytes());
+        frame.extend_from_slice(&[0x00, 0x00]); // checksum: none
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// Validates that one tx_avail call writes every packet that it is given.
+    ///
+    /// The frontends submit the rest of a batch only after `poll_ready`
+    /// reports that the queue can accept it, so a queue that consumed part of
+    /// a batch without backpressure would hold the rest of the guest's
+    /// transmits until unrelated traffic woke it.
+    async fn test_tap_tx_writes_whole_batch(driver: DefaultDriver) {
+        const PACKETS: u32 = 16;
+
+        let mut endpoint = new_endpoint("tap0").unwrap();
+        configure_tap("tap0", "10.0.0.1/24");
+
+        let (mut pool, mem) = make_pool();
+        let config = vec![QueueConfig {
+            driver: Box::new(driver.clone()),
+            enabled_rx_offloads: Default::default(),
+        }];
+        let mut queues = Vec::new();
+        endpoint
+            .get_queues(config, None, &mut queues)
+            .await
+            .unwrap();
+        let queue = &mut queues[0];
+
+        let sock = std::net::UdpSocket::bind("10.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let port = sock.local_addr().unwrap().port();
+
+        let segments = (0..PACKETS)
+            .map(|i| {
+                let frame = udp_datagram_frame(port, &i.to_be_bytes());
+                let gpa = u64::from(i) * 2048;
+                mem.write_at(gpa, &frame).unwrap();
+                TxSegment {
+                    ty: TxSegmentType::Head(TxMetadata {
+                        id: TxId(i),
+                        segment_count: 1,
+                        len: frame.len() as u32,
+                        ..Default::default()
+                    }),
+                    gpa,
+                    len: frame.len() as u32,
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let (completed, count) = queue.tx_avail(&mut pool, &segments).unwrap();
+        assert!(completed, "tx should complete synchronously");
+        assert_eq!(count, segments.len(), "tx should write the whole batch");
+
+        let mut received = (0..PACKETS)
+            .map(|_| {
+                let mut payload = [0; 4];
+                let n = sock.recv(&mut payload).unwrap();
+                assert_eq!(n, payload.len());
+                u32::from_be_bytes(payload)
+            })
+            .collect::<Vec<_>>();
+        received.sort_unstable();
+        assert_eq!(received, (0..PACKETS).collect::<Vec<_>>());
+    }
+
     /// Validates that transmitting with offloads succeeds through to the kernel.
     async fn test_tap_tx_with_offloads(driver: DefaultDriver) {
         let mut endpoint = new_endpoint("tap0").unwrap();
@@ -381,6 +597,7 @@ mod tap_tests {
         let (mut pool, mem) = make_pool();
         let config = vec![QueueConfig {
             driver: Box::new(driver.clone()),
+            enabled_rx_offloads: Default::default(),
         }];
         let mut queues = Vec::new();
         endpoint
@@ -457,6 +674,7 @@ mod tap_tests {
         let (mut pool, mem) = make_pool();
         let config = vec![QueueConfig {
             driver: Box::new(driver.clone()),
+            enabled_rx_offloads: Default::default(),
         }];
         let mut queues = Vec::new();
         endpoint
@@ -642,6 +860,10 @@ mod tap_tests {
             async_trial("tap_tx_sends_frame", test_tap_tx_sends_frame),
             async_trial("tap_rx_receives_packet", test_tap_rx_receives_packet),
             async_trial(
+                "tap_rx_reuses_undersized_buffer",
+                test_tap_rx_reuses_undersized_buffer,
+            ),
+            async_trial(
                 "tap_endpoint_policy_forwards_on_link_arp",
                 egress::test_tap_endpoint_policy_forwards_on_link_arp,
             ),
@@ -649,6 +871,7 @@ mod tap_tests {
                 "tap_tx_backpressure_preserves_ownership",
                 test_tap_tx_backpressure_preserves_ownership,
             ),
+            async_trial("tap_tx_writes_whole_batch", test_tap_tx_writes_whole_batch),
             async_trial("tap_tx_with_offloads", test_tap_tx_with_offloads),
             async_trial("tap_tso_ipv4_checksum", test_tap_tso_ipv4_checksum),
         ]

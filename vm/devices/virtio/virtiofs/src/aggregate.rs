@@ -25,9 +25,10 @@ use std::sync::Arc;
 use zerocopy::FromZeros;
 
 /// Reserved file handle `open_dir` returns for the synthetic aggregate root;
-/// `read_dir`/`read_dir_plus`/`release_dir` recognize it and serve the root
-/// registry instead of the handle map. `u64::MAX` can't collide with a real
-/// handle, since `HandleMap` allocates from 1 upward.
+/// `read_dir`/`read_dir_plus`/`fsync_dir`/`release_dir` recognize it and serve
+/// the root instead of the handle map. `u64::MAX` can't collide with a real
+/// handle, since `HandleMap` allocates from 1 upward and never hands out
+/// `u64::MAX` (see [`HandleMap::can_insert`](crate::HandleMap::can_insert)).
 pub(crate) const SYNTHETIC_ROOT_FH: u64 = u64::MAX;
 
 /// A single host folder exposed as a named child of the synthetic aggregate root.
@@ -219,7 +220,8 @@ impl VirtioFs {
     /// Each child carries its own read-only setting (from `mount_options`), so
     /// shares under one aggregate device may differ.
     ///
-    /// Only valid in aggregate mode. Returns:
+    /// Volume setup failures retain their diagnostic context. Configuration failures use
+    /// [`crate::CreateError::Filesystem`] with the following errnos:
     /// - `EINVAL` on a direct-mode file system or a microVM aggregate, whose
     ///   children are fixed, or if `name` is empty, reserved (`.`/`..`), or
     ///   contains `/` or `\0`.
@@ -232,12 +234,12 @@ impl VirtioFs {
         name: &str,
         root_path: impl AsRef<Path>,
         mount_options: Option<&LxVolumeOptions>,
-    ) -> lx::Result<()> {
+    ) -> Result<(), crate::CreateError> {
         let Some(aggregate) = self.inner.aggregate() else {
-            return Err(lx::Error::EINVAL);
+            return Err(lx::Error::EINVAL.into());
         };
         if self.is_microvm() {
-            return Err(lx::Error::EINVAL);
+            return Err(lx::Error::EINVAL.into());
         }
 
         check_name(name.as_bytes())?;
@@ -254,14 +256,16 @@ impl VirtioFs {
         let mut registry = aggregate.registry.write();
         registry.check_can_add()?;
         if registry.entries.iter().any(|e| e.name == name) {
-            return Err(lx::Error::EEXIST);
+            return Err(lx::Error::EEXIST.into());
         }
 
         let volume_id = registry.next_volume_id;
-        registry.next_volume_id = volume_id.checked_add(1).ok_or(lx::Error::ENOSPC)?;
+        let next_volume_id = volume_id.checked_add(1).ok_or(lx::Error::ENOSPC)?;
+        let volume = VirtioFsVolume::new(volume, volume_id, readonly)?;
+        registry.next_volume_id = next_volume_id;
         registry.entries.push(ChildEntry {
             name: name.to_string(),
-            volume: Arc::new(VirtioFsVolume::new(volume, volume_id, readonly)),
+            volume: Arc::new(volume),
             dynamic_identity: None,
         });
         tracing::info!(
@@ -352,12 +356,21 @@ impl VirtioFs {
         sx
     }
 
+    /// The link count of the synthetic aggregate root directory: two, for its
+    /// `.` and the entry that names it, plus one for the `..` of each child
+    /// directory, as for any directory. A file child, which the root lists as
+    /// a regular file, adds no link.
     fn synthetic_root_nlink(&self) -> u32 {
-        let child_count = self
-            .inner
-            .aggregate()
-            .map_or(0, |aggregate| aggregate.registry.read().entries.len());
-        u32::try_from(child_count)
+        let directories = self.inner.aggregate().map_or(0, |aggregate| {
+            aggregate
+                .registry
+                .read()
+                .entries
+                .iter()
+                .filter(|entry| entry.volume.exposed_file().is_none())
+                .count()
+        });
+        u32::try_from(directories)
             .unwrap_or(u32::MAX)
             .saturating_add(2)
     }
@@ -402,10 +415,31 @@ impl VirtioFs {
         size: u32,
         plus: bool,
     ) -> lx::Result<Vec<u8>> {
+        self.read_synthetic_root_dir_with(offset, size, plus, |volume| {
+            self.insert_child_root_entry(volume)
+        })
+    }
+
+    /// Reads the synthetic root directory, calling `lookup` to look up each
+    /// child's root for a readdirplus reply. A successful `lookup` takes the
+    /// lookup reference that the child's entry hands to the guest.
+    fn read_synthetic_root_dir_with(
+        &self,
+        offset: u64,
+        size: u32,
+        plus: bool,
+        mut lookup: impl FnMut(Arc<VirtioFsVolume>) -> lx::Result<fuse_entry_out>,
+    ) -> lx::Result<Vec<u8>> {
+        if size as usize > crate::MAX_GUEST_BUFFER_SIZE {
+            return Err(lx::Error::E2BIG);
+        }
         let Some(aggregate) = self.inner.aggregate() else {
             return Ok(Vec::new());
         };
-        let mut buffer = Vec::with_capacity(size as usize);
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(size as usize)
+            .map_err(|_| lx::Error::ENOMEM)?;
         // `offset` is the cookie of the next entry to emit (0 at start of stream).
         // Entry 0 => ".", 1 => "..", 2.. => children[index - 2].
         let mut index = offset;
@@ -424,10 +458,30 @@ impl VirtioFs {
                     let Some((name, volume)) = child else {
                         break;
                     };
-                    self.write_child_entry(&mut buffer, &name, volume, next, plus)?
+                    match self.write_child_entry(
+                        &mut buffer,
+                        &name,
+                        volume,
+                        next,
+                        plus,
+                        &mut lookup,
+                    ) {
+                        Ok(fit) => fit,
+                        // As in `VirtioFsFile::read_dir`, don't discard entries
+                        // holding lookup references: stop at the failing child,
+                        // where the guest's next read starts and gets the error.
+                        Err(err) if buffer.is_empty() => return Err(err),
+                        Err(_) => break,
+                    }
                 }
             };
             if !fit {
+                // A reply without entries ends the guest's listing, so fail a
+                // buffer too small for the next entry, as
+                // `VirtioFsFile::read_dir` does.
+                if buffer.is_empty() {
+                    return Err(lx::Error::EINVAL);
+                }
                 break;
             }
             index = next;
@@ -463,6 +517,7 @@ impl VirtioFs {
         volume: Arc<VirtioFsVolume>,
         next_off: u64,
         plus: bool,
+        lookup: &mut impl FnMut(Arc<VirtioFsVolume>) -> lx::Result<fuse_entry_out>,
     ) -> lx::Result<bool> {
         if plus {
             if !buffer.check_dir_entry_plus(name) {
@@ -470,18 +525,18 @@ impl VirtioFs {
             }
             // readdirplus performs a lookup on each entry, incrementing its
             // lookup count, so create/insert the root inode here.
-            let entry = self.insert_child_root_entry(volume)?;
+            let entry = lookup(volume)?;
             Ok(buffer.dir_entry_plus(name, next_off, entry))
         } else {
             // Plain readdir: report the child's root using its guest-visible
             // inode number, as a directory, or as the regular file that a
             // microVM child may expose. If the root cannot be queried, use
             // the volume id as a stable surrogate.
-            let raw = volume
+            let (device_nr, raw) = volume
                 .lstat(volume.root_entry())
-                .map(|s| s.inode_nr)
-                .unwrap_or(volume.id() as lx::ino_t);
-            let ino = volume.map_inode(raw);
+                .map(|s| (s.device_nr, s.inode_nr))
+                .unwrap_or((volume.root_device_nr(), volume.id() as lx::ino_t));
+            let ino = volume.map_inode(device_nr, raw);
             let file_type = if volume.exposed_file().is_some() {
                 lx::DT_REG
             } else {

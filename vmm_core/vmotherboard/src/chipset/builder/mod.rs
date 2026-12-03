@@ -18,6 +18,7 @@ use super::backing::arc_mutex::pci::WeakMutexPcieDeviceEntry;
 use super::backing::arc_mutex::pci::WeakMutexPcieRciepEntry;
 use super::backing::arc_mutex::services::ArcMutexChipsetServices;
 use super::backing::arc_mutex::state_unit::ArcMutexChipsetDeviceUnit;
+pub use super::backing::arc_mutex::state_unit::DynamicDeviceUnit;
 use crate::BusId;
 use crate::BusIdPci;
 use crate::BusIdPcieDownstreamPort;
@@ -42,6 +43,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::Weak;
 use vmcore::line_interrupt::LineSetTarget;
+use vmcore::vm_task::VmTaskDriver;
 use vmcore::vm_task::VmTaskDriverSource;
 use vmcore::vmtime::VmTimeSource;
 
@@ -49,12 +51,32 @@ use vmcore::vmtime::VmTimeSource;
 pub struct ChipsetDevices {
     chipset_unit: UnitHandle,
     _chipset_task: Task<()>,
-    _arc_mutex_device_units: Vec<SpawnedUnit<ArcMutexChipsetDeviceUnit>>,
+    arc_mutex_device_units: Vec<DynamicDeviceUnit>,
     _line_set_units: Vec<SpawnedUnit<()>>,
     mmio_ranges: IoRanges<u64>,
+    driver: VmTaskDriver,
 }
 
 impl ChipsetDevices {
+    /// Releases boot-time devices before their state-unit tasks are dropped.
+    ///
+    /// Cleanup remains owned even if the completion future is abandoned.
+    pub fn teardown(&mut self) -> impl Future<Output = ()> {
+        let devices = std::mem::take(&mut self.arc_mutex_device_units);
+        let (send, recv) = mesh::oneshot();
+        self.driver
+            .spawn("teardown-chipset-devices", async move {
+                for device in devices.into_iter().rev() {
+                    device.remove().await;
+                }
+                send.send(());
+            })
+            .detach();
+        async move {
+            recv.await.expect("chipset teardown task failed");
+        }
+    }
+
     /// The root chipset unit handle.
     ///
     /// All devices that have MMIO, PIO, or PCI callbacks have a "stop after"
@@ -88,21 +110,12 @@ impl ChipsetDevices {
         if advances_time {
             builder = builder.advances_time();
         }
+        let driver = driver_source.simple();
         let unit = builder
-            .spawn(driver_source.simple(), |recv| device_unit.run(recv))
+            .spawn(driver.clone(), |recv| device_unit.run(recv))
             .context("name in use")?;
 
-        Ok((DynamicDeviceUnit(unit), device))
-    }
-}
-
-/// A unit handle for a dynamically managed device.
-pub struct DynamicDeviceUnit(SpawnedUnit<ArcMutexChipsetDeviceUnit>);
-
-impl DynamicDeviceUnit {
-    /// Removes and drops the dynamically managed device.
-    pub async fn remove(self) {
-        self.0.remove().await;
+        Ok((DynamicDeviceUnit::new(unit, driver, device.clone()), device))
     }
 }
 
@@ -112,12 +125,56 @@ pub(crate) struct BusResolver {
     pcie: BusResolverWeakMutexPcie,
 }
 
+impl BusResolver {
+    pub(crate) fn register_weak_mutex_pci_device(
+        &mut self,
+        bus_id: BusIdPci,
+        bdf: (u8, u8, u8),
+        name: Arc<str>,
+        dev: Weak<CloseableMutex<dyn ChipsetDevice>>,
+    ) {
+        self.pci
+            .devices
+            .entry(bus_id)
+            .or_default()
+            .push(WeakMutexPciEntry { bdf, name, dev });
+    }
+
+    pub(crate) fn register_weak_mutex_pcie_device(
+        &mut self,
+        bus_id_port: BusIdPcieDownstreamPort,
+        name: Arc<str>,
+        dev: Weak<CloseableMutex<dyn ChipsetDevice>>,
+    ) {
+        self.pcie.devices.push(WeakMutexPcieDeviceEntry {
+            bus_id_port,
+            name,
+            dev,
+        });
+    }
+
+    pub(crate) fn register_weak_mutex_pcie_rciep(
+        &mut self,
+        bus_id_enumerator: BusIdPcieEnumerator,
+        devfn: u8,
+        name: Arc<str>,
+        dev: Weak<CloseableMutex<dyn ChipsetDevice>>,
+    ) {
+        self.pcie.rcieps.push(WeakMutexPcieRciepEntry {
+            bus_id_enumerator,
+            devfn,
+            name,
+            dev,
+        });
+    }
+}
+
 /// Mutable state behind the builder's interior mutex.
 pub(crate) struct ChipsetBuilderInner {
     pub(crate) vm_chipset: Chipset,
     pub(crate) bus_resolver: BusResolver,
     pub(crate) line_sets: super::line_sets::LineSets,
-    pub(crate) arc_mutex_device_units: Vec<SpawnedUnit<ArcMutexChipsetDeviceUnit>>,
+    pub(crate) arc_mutex_device_units: Vec<DynamicDeviceUnit>,
     chipset_recv: mesh::Receiver<state_unit::StateRequest>,
 }
 
@@ -192,23 +249,6 @@ impl<'a> ChipsetBuilder<'a> {
         )
     }
 
-    pub(crate) fn register_weak_mutex_pci_device(
-        &self,
-        bus_id: BusIdPci,
-        bdf: (u8, u8, u8),
-        name: Arc<str>,
-        dev: Weak<CloseableMutex<dyn ChipsetDevice>>,
-    ) {
-        self.inner
-            .lock()
-            .bus_resolver
-            .pci
-            .devices
-            .entry(bus_id)
-            .or_default()
-            .push(WeakMutexPciEntry { bdf, name, dev });
-    }
-
     /// Register a PCIe enumerator (ex. root complex or switch), and all of
     /// it's downstream ports.
     pub fn register_weak_mutex_pcie_enumerator(
@@ -240,44 +280,6 @@ impl<'a> ChipsetBuilder<'a> {
                 port_info.name
             );
         }
-    }
-
-    pub(crate) fn register_weak_mutex_pcie_device(
-        &self,
-        bus_id_port: BusIdPcieDownstreamPort,
-        name: Arc<str>,
-        dev: Weak<CloseableMutex<dyn ChipsetDevice>>,
-    ) {
-        self.inner
-            .lock()
-            .bus_resolver
-            .pcie
-            .devices
-            .push(WeakMutexPcieDeviceEntry {
-                bus_id_port,
-                name,
-                dev,
-            });
-    }
-
-    pub(crate) fn register_weak_mutex_pcie_rciep(
-        &self,
-        bus_id_enumerator: BusIdPcieEnumerator,
-        devfn: u8,
-        name: Arc<str>,
-        dev: Weak<CloseableMutex<dyn ChipsetDevice>>,
-    ) {
-        self.inner
-            .lock()
-            .bus_resolver
-            .pcie
-            .rcieps
-            .push(WeakMutexPcieRciepEntry {
-                bus_id_enumerator,
-                devfn,
-                name,
-                dev,
-            });
     }
 
     /// Add a new [`ChipsetDevice`](chipset_device::ChipsetDevice) to the
@@ -347,9 +349,10 @@ impl<'a> ChipsetBuilder<'a> {
         let devices = ChipsetDevices {
             chipset_unit: self.chipset_unit,
             _chipset_task: chipset_task,
-            _arc_mutex_device_units: inner.arc_mutex_device_units,
+            arc_mutex_device_units: inner.arc_mutex_device_units,
             _line_set_units: inner.line_sets.units,
             mmio_ranges,
+            driver: self.driver_source.simple(),
         };
 
         Ok((vm_chipset, devices))
@@ -383,9 +386,7 @@ mod chipset_unit {
     pub struct ChipsetUnit<'a>(pub &'a Chipset);
 
     impl StateUnit for ChipsetUnit<'_> {
-        async fn start(&mut self) -> anyhow::Result<()> {
-            Ok(())
-        }
+        async fn start(&mut self) {}
 
         async fn stop(&mut self) {}
 

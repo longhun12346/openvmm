@@ -5,8 +5,6 @@
 
 use super::SnapshotManifest;
 use super::format::SCRATCH_FILE_NAME;
-#[cfg(test)]
-use super::format::SHA256_SIZE;
 use super::format::SNAPSHOT_CONFIG_ALL;
 use super::format::SNAPSHOT_CONFIG_INVARIANTS;
 use super::format::SNAPSHOT_RESTORE_POLICY_CLONE;
@@ -25,7 +23,7 @@ use std::path::Path;
 /// Capability version for the always-present dormant microVM virtio-fs slot.
 pub const MICROVM_FILESYSTEM_SLOT_VERSION: u32 = 1;
 /// Linux-direct MP-table boot layout with shared interrupt status.
-pub const MICROVM_BOOT_LAYOUT_VERSION: u32 = 2;
+pub const MICROVM_BOOT_LAYOUT_VERSION: u32 = 1;
 /// Contract version for one-shot restore-time microVM memory expansion.
 pub const MICROVM_MEMORY_EXPANSION_VERSION: u32 = 1;
 /// Linux memory-block granularity used by the x86-64 microVM guest.
@@ -35,10 +33,11 @@ pub const MICROVM_MEMORY_BLOCK_SIZE_BYTES: u64 =
 pub const MICROVM_SHARED_STATUS_INTERRUPT_MODE: &str = "edge-shared-status";
 /// Clock policy applied when a snapshot is restored.
 pub const ADVANCE_BY_HOST_DOWNTIME: &str = "advance_by_host_downtime";
-/// Whole-file SHA-256 sandbox-block identity.
-pub const SNAPSHOT_BLOCK_IDENTITY_SHA256: &str = "sha256";
-/// Caller-authenticated immutable storage generation.
+/// Identity of a bound sandbox block: the caller-authenticated immutable
+/// storage generation that every bound block of a snapshot shares.
 pub const SNAPSHOT_BLOCK_IDENTITY_GENERATION: &str = "generation";
+/// The retired identity of a bound sandbox block, the SHA-256 of its content.
+const RETIRED_BLOCK_IDENTITY_SHA256: &str = "sha256";
 /// Independent private scratch materialization.
 pub const SNAPSHOT_SCRATCH_RESTORE_PRIVATE_COPY: &str = "private-copy";
 /// Filesystem copy-on-write scratch materialization.
@@ -217,14 +216,13 @@ pub struct SnapshotMicrovmNetwork {
     /// Version of the canonical egress-policy digest encoding.
     #[mesh(10)]
     pub egress_policy_encoding_version: u32,
-    /// Guest IPv6 address of a dual-stack NIC, empty for a network that
-    /// predates IPv6.
+    /// Guest IPv6 address of the dual-stack NIC.
     #[mesh(11)]
     pub guest_ipv6: Vec<u8>,
-    /// IPv6 subnet prefix length of a dual-stack NIC, or zero.
+    /// IPv6 subnet prefix length of the dual-stack NIC.
     #[mesh(12)]
     pub ipv6_prefix_length: u32,
-    /// Derived gateway IPv6 address of a dual-stack NIC, or empty.
+    /// Derived gateway IPv6 address of the dual-stack NIC.
     #[mesh(13)]
     pub gateway_ipv6: Vec<u8>,
 }
@@ -269,17 +267,16 @@ pub struct SnapshotMicrovmFilesystem {
     /// Canonical host-relative paths hidden by the virtio-fs server.
     #[mesh(12)]
     pub denied_paths: Vec<String>,
-    /// Host identity of guest operations: empty for the VMM, which is also
-    /// what snapshots that predate this field used, or `caller`.
+    /// Host identity of guest operations: empty for the VMM, or `caller`.
     #[mesh(13)]
     pub owner_mode: String,
     /// Canonical host-relative paths inside denied paths that the virtio-fs
-    /// server exposes again. Snapshots that predate this field have none.
+    /// server exposes again.
     #[mesh(14)]
     pub allowed_paths: Vec<String>,
     /// Canonical host-relative paths that are the only parts of a read-write
     /// filesystem that the guest can modify, or none when all of it is
-    /// writable, as in snapshots that predate this field.
+    /// writable.
     #[mesh(15)]
     pub writable_paths: Vec<String>,
     /// The children of an aggregate filesystem, in the order in which its
@@ -320,8 +317,8 @@ pub struct SnapshotMicrovmFilesystemChild {
     /// read-write child that the guest can modify.
     #[mesh(8)]
     pub writable_paths: Vec<String>,
-    /// What the child exposes: empty for a host directory, as snapshots that
-    /// predate this field record, or `file` for a regular host file.
+    /// What the child exposes: empty for a host directory, or `file` for a
+    /// regular host file.
     #[mesh(9)]
     pub kind: String,
 }
@@ -330,7 +327,7 @@ pub struct SnapshotMicrovmFilesystemChild {
 #[derive(Clone, Debug, PartialEq, Eq, Protobuf)]
 #[mesh(package = "openvmm.snapshot")]
 pub struct SnapshotMicrovmSandboxBlock {
-    /// Stable role (`distro`, `runtime`, `custom`, or `scratch`).
+    /// Stable role (`distro` or `scratch`).
     #[mesh(1)]
     pub role: String,
     /// Whether the guest sees the device as read-only.
@@ -416,7 +413,7 @@ impl SnapshotMicrovmFilesystem {
 }
 
 /// Returns the spelling of `kind` that a snapshot records: empty for a
-/// directory, which every child was before files could be children.
+/// directory.
 fn snapshot_microvm_filesystem_child_kind_str(
     kind: openvmm_defs::microvm::MicrovmFilesystemChildKind,
 ) -> &'static str {
@@ -517,7 +514,8 @@ impl SnapshotMicrovmNetwork {
             egress_policy_mode: egress_policy.mode_name().to_owned(),
             egress_policy_sha256: sha2::Sha256::digest(egress_policy.canonical_bytes()).to_vec(),
             egress_policy_required: egress_policy.is_active(),
-            egress_policy_encoding_version: egress_policy.encoding_version(),
+            egress_policy_encoding_version:
+                net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION,
             guest_ipv6,
             ipv6_prefix_length,
             gateway_ipv6,
@@ -526,32 +524,25 @@ impl SnapshotMicrovmNetwork {
 }
 
 /// Returns the snapshot fields that record the IPv6 identity of `config`: the
-/// guest address, the prefix length, and the gateway address, which are
-/// empty and zero without IPv6.
+/// guest address, the prefix length, and the gateway address.
 fn snapshot_ipv6_identity(
     config: &openvmm_defs::microvm::MicrovmNetworkConfig,
 ) -> (Vec<u8>, u32, Vec<u8>) {
-    config.ipv6.map_or_else(
-        || (Vec::new(), 0, Vec::new()),
-        |ipv6| {
-            (
-                ipv6.guest_ipv6.octets().to_vec(),
-                u32::from(ipv6.prefix_length),
-                ipv6.derived_gateway_ipv6.octets().to_vec(),
-            )
-        },
+    (
+        config.ipv6.guest_ipv6.octets().to_vec(),
+        u32::from(config.ipv6.prefix_length),
+        config.ipv6.derived_gateway_ipv6.octets().to_vec(),
     )
 }
 
 /// Returns the canonical network identity that a snapshot records: the
-/// identity that its IPv4 address and prefix derive, without IPv6 when the
-/// snapshot predates IPv6.
+/// identity that its IPv4 address and prefix derive.
 pub fn microvm_network_config_from_snapshot(
     saved: &SnapshotMicrovmNetwork,
 ) -> anyhow::Result<openvmm_defs::microvm::MicrovmNetworkConfig> {
     let prefix_length =
         u8::try_from(saved.prefix_length).context("snapshot network prefix does not fit in u8")?;
-    let mut config = format!(
+    let config = format!(
         "{}/{}",
         std::net::Ipv4Addr::from(saved.guest_ipv4),
         prefix_length
@@ -563,9 +554,6 @@ pub fn microvm_network_config_from_snapshot(
         saved.ipv6_prefix_length,
         saved.gateway_ipv6.clone(),
     );
-    if saved_ipv6 == (Vec::new(), 0, Vec::new()) {
-        config = config.without_ipv6();
-    }
     anyhow::ensure!(
         saved.gateway_ipv4 == u32::from(config.derived_gateway_ipv4)
             && saved.guest_mac == config.guest_mac.to_bytes()
@@ -581,22 +569,13 @@ pub fn validate_microvm_network_policy(
     saved: &SnapshotMicrovmNetwork,
     policy: &net_backend_resources::egress::EgressPolicy,
 ) -> anyhow::Result<()> {
-    let encoding_version = match saved.egress_policy_encoding_version {
-        0 => 1,
-        version => version,
-    };
-    let canonical = policy
-        .canonical_bytes_for_version(encoding_version)
-        .with_context(|| {
-            if encoding_version < net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION {
-                format!(
-                    "restore-time egress policy has IPv6, which snapshot egress policy encoding version {encoding_version} predates"
-                )
-            } else {
-                format!("snapshot egress policy encoding version {encoding_version} is unsupported")
-            }
-        })?;
-    let digest = sha2::Sha256::digest(canonical);
+    anyhow::ensure!(
+        saved.egress_policy_encoding_version
+            == net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION,
+        "snapshot egress policy encoding version {} is unsupported",
+        saved.egress_policy_encoding_version
+    );
+    let digest = sha2::Sha256::digest(policy.canonical_bytes());
     anyhow::ensure!(
         saved.egress_policy_mode == policy.mode_name()
             && saved.egress_policy_sha256 == digest.as_slice()
@@ -604,6 +583,45 @@ pub fn validate_microvm_network_policy(
         "restore-time egress policy does not match the snapshot contract"
     );
     Ok(())
+}
+
+/// Returns the complete deny-all policy of a NIC template bound to `config`:
+/// it denies every guest frame, host loopback, and inbound access, and keeps
+/// no proxy endpoint.
+///
+/// A capture with `--network-egress deny` and `--host-loopback deny`, without
+/// rules, a proxy, or ingress, records this policy. Its guest learned no DNS
+/// server and announces no listeners, and its endpoint held no flows,
+/// listeners, or forwards, so nothing in the snapshot depends on the policy
+/// beyond the NIC's identity.
+pub fn microvm_network_template_policy(
+    config: &openvmm_defs::microvm::MicrovmNetworkConfig,
+) -> anyhow::Result<net_backend_resources::egress::EgressPolicy> {
+    use net_backend_resources::egress::EgressAction;
+
+    Ok(config
+        .bind_egress_policy(net_backend_resources::egress::EgressPolicyMode::DenyAll)?
+        .with_host_loopback(EgressAction::Deny, None)?
+        .with_ingress(EgressAction::Deny)
+        .with_host_loopback_ingress(EgressAction::Deny))
+}
+
+/// Validates that `saved` is a NIC template, whose restore may install a
+/// policy, bound to the identity that `saved` records, in place of its own,
+/// and returns the template's policy, which the snapshot's contract keeps.
+///
+/// `saved` must record the [complete deny-all policy](microvm_network_template_policy)
+/// of its own identity.
+pub fn validate_microvm_network_replacement(
+    saved: &SnapshotMicrovmNetwork,
+) -> anyhow::Result<net_backend_resources::egress::EgressPolicy> {
+    let config = microvm_network_config_from_snapshot(saved)?;
+    let template = microvm_network_template_policy(&config)?;
+    anyhow::ensure!(
+        SnapshotMicrovmNetwork::new(&config, &template) == *saved,
+        "snapshot network policy is not a complete deny-all, so a restore cannot replace it; capture the template with --network-egress deny and --host-loopback deny, without egress rules, a proxy, or ingress"
+    );
+    Ok(template)
 }
 
 /// Machine composition that becomes authoritative after capture.
@@ -640,55 +658,51 @@ pub struct SnapshotMachineContract {
     /// Required host attachments.
     #[mesh(10)]
     pub attachments: Vec<SnapshotAttachment>,
-    // Fields 11 to 15, 17, and 20 held the clock fields of manifest versions
-    // 2 to 5. They are retired, and their numbers are never reused.
-    /// Version of the fixed cold-boot and memory layout.
-    #[mesh(16)]
-    pub boot_layout_version: u32,
-    /// Static identity of the optional microVM virtio-net device.
-    #[mesh(18)]
-    pub microvm_network: Option<SnapshotMicrovmNetwork>,
-    /// Guest-visible policy of the optional microVM virtio-fs device.
-    #[mesh(19)]
-    pub microvm_filesystem: Option<SnapshotMicrovmFilesystem>,
-    /// Fixed-role sandbox blocks in guest-visible order.
-    #[mesh(21)]
-    pub microvm_sandbox_blocks: Vec<SnapshotMicrovmSandboxBlock>,
-    /// Version of the reserved restore-attachable microVM virtio-fs slot.
-    #[mesh(22)]
-    pub microvm_filesystem_slot_version: u32,
-    /// Virtual processors online at boot, or zero when restore activation is disabled.
-    #[mesh(23)]
-    pub boot_online_vp_count: u32,
-    /// Virtio interrupt-delivery mode.
-    #[mesh(24)]
-    pub virtio_interrupt_mode: String,
-    /// Guest-physical base of the shared interrupt-status page, or zero when absent.
-    #[mesh(25)]
-    pub virtio_shared_status_page_gpa: u64,
-    /// Size of the shared interrupt-status page, or zero when absent.
-    #[mesh(26)]
-    pub virtio_shared_status_page_size: u64,
-    /// Restore-time memory expansion capability version, or zero when absent.
-    #[mesh(27)]
-    pub memory_expansion_version: u32,
-    /// Immutable maximum guest RAM size for restore-time expansion.
-    #[mesh(28)]
-    pub memory_capacity_bytes: u64,
-    /// Required alignment of every restore-time memory target and range.
-    #[mesh(29)]
-    pub memory_block_size_bytes: u64,
-    /// Canonical capacity ranges absent from the captured boot memory map.
-    #[mesh(30)]
-    pub memory_expansion_ranges: Vec<SnapshotMemoryExpansionRange>,
     /// The NVX time ABI time contract; required.
-    #[mesh(31)]
+    #[mesh(11)]
     pub time: Option<openvmm_defs::time_abi::SnapshotTimeContract>,
     /// The NVX time ABI CPU profile record; required.
-    #[mesh(32)]
+    #[mesh(12)]
     pub cpu_profile: Option<openvmm_defs::time_abi::SnapshotCpuProfile>,
-    // Field 33 held the policies of a second virtio-fs slot, which the
-    // microVM no longer has. It is retired, and its number is never reused.
+    /// Version of the fixed cold-boot and memory layout.
+    #[mesh(13)]
+    pub boot_layout_version: u32,
+    /// Static identity of the optional microVM virtio-net device.
+    #[mesh(14)]
+    pub microvm_network: Option<SnapshotMicrovmNetwork>,
+    /// Guest-visible policy of the optional microVM virtio-fs device.
+    #[mesh(15)]
+    pub microvm_filesystem: Option<SnapshotMicrovmFilesystem>,
+    /// Fixed-role sandbox blocks in guest-visible order.
+    #[mesh(16)]
+    pub microvm_sandbox_blocks: Vec<SnapshotMicrovmSandboxBlock>,
+    /// Version of the reserved restore-attachable microVM virtio-fs slot.
+    #[mesh(17)]
+    pub microvm_filesystem_slot_version: u32,
+    /// Virtual processors online at boot, or zero when restore activation is disabled.
+    #[mesh(18)]
+    pub boot_online_vp_count: u32,
+    /// Virtio interrupt-delivery mode.
+    #[mesh(19)]
+    pub virtio_interrupt_mode: String,
+    /// Guest-physical base of the shared interrupt-status page, or zero when absent.
+    #[mesh(20)]
+    pub virtio_shared_status_page_gpa: u64,
+    /// Size of the shared interrupt-status page, or zero when absent.
+    #[mesh(21)]
+    pub virtio_shared_status_page_size: u64,
+    /// Restore-time memory expansion capability version, or zero when absent.
+    #[mesh(22)]
+    pub memory_expansion_version: u32,
+    /// Immutable maximum guest RAM size for restore-time expansion.
+    #[mesh(23)]
+    pub memory_capacity_bytes: u64,
+    /// Required alignment of every restore-time memory target and range.
+    #[mesh(24)]
+    pub memory_block_size_bytes: u64,
+    /// Canonical capacity ranges absent from the captured boot memory map.
+    #[mesh(25)]
+    pub memory_expansion_ranges: Vec<SnapshotMemoryExpansionRange>,
 }
 
 impl SnapshotMachineContract {
@@ -896,7 +910,9 @@ fn canonical_memory_expansion_ranges(
             continue;
         }
         ranges.push(SnapshotMemoryExpansionRange {
-            gpa_start: capacity_range.gpa_start + logical_start - capacity_range.file_offset,
+            // Offset into the range first: its end fits in a u64, but
+            // `gpa_start + logical_start` may not.
+            gpa_start: capacity_range.gpa_start + (logical_start - capacity_range.file_offset),
             length: logical_end - logical_start,
         });
     }
@@ -927,6 +943,11 @@ fn memory_expansion_prefix(
     Ok(prefix)
 }
 
+/// Returns the feature banks of an exact virtio feature mask, in bank order.
+fn feature_banks(features: u64) -> Vec<u32> {
+    vec![features as u32, (features >> 32) as u32]
+}
+
 /// Returns the snapshot device of a fixed virtio-fs slot.
 fn microvm_filesystem_device(
     slot: &openvmm_defs::microvm::MicrovmFilesystemSlot,
@@ -944,10 +965,7 @@ fn microvm_filesystem_device(
         }],
         irq: Some(slot.irq),
         transport: "virtio-mmio".to_owned(),
-        feature_banks: vec![
-            openvmm_defs::microvm::MICROVM_VIRTIO_FS_FEATURES as u32,
-            (openvmm_defs::microvm::MICROVM_VIRTIO_FS_FEATURES >> 32) as u32,
-        ],
+        feature_banks: feature_banks(openvmm_defs::microvm::MICROVM_VIRTIO_FS_FEATURES),
         queue_count: 2,
         queue_max_sizes: vec![256, 256],
     }
@@ -1053,8 +1071,7 @@ fn microvm_filesystem_policy(
 /// Builds the authoritative microVM machine contract, with the time ABI
 /// records `time` and `cpu_profile`.
 ///
-/// `filesystem_slot` reserves the virtio-fs slot, and `filesystem` occupies
-/// it.
+/// The virtio-fs slot is always reserved, and `filesystem` occupies it.
 pub fn microvm_machine_contract(
     source_hypervisor: &str,
     boot_layout_version: u32,
@@ -1064,7 +1081,6 @@ pub fn microvm_machine_contract(
         &net_backend_resources::egress::EgressPolicy,
         SnapshotAttachment,
     )>,
-    filesystem_slot: bool,
     filesystem: Option<MicrovmFilesystemSource<'_>>,
     console_attachment: Option<SnapshotAttachment>,
     control_console_attachment: Option<SnapshotAttachment>,
@@ -1209,11 +1225,11 @@ pub fn microvm_machine_contract(
                 && attachment.reconnect_timeout_ms == 0,
             "microVM network attachment has an unsupported endpoint policy"
         );
-        let irq = openvmm_defs::microvm::microvm_virtio_net_irq(Some(source_hypervisor))?;
         let discovery = format!(
-            "virtio_mmio.device={:#x}@{:#x}:{irq}",
+            "virtio_mmio.device={:#x}@{:#x}:{}",
             openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
             openvmm_defs::microvm::MICROVM_VIRTIO_NET_MMIO_BASE,
+            openvmm_defs::microvm::MICROVM_VIRTIO_NET_IRQ,
         );
         let tokens = effective_command_line
             .split_ascii_whitespace()
@@ -1238,12 +1254,9 @@ pub fn microvm_machine_contract(
                 openvmm_defs::microvm::MICROVM_VIRTIO_NET_MMIO_BASE,
                 openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
             )],
-            irq: Some(irq),
+            irq: Some(openvmm_defs::microvm::MICROVM_VIRTIO_NET_IRQ),
             transport: "virtio-mmio".to_owned(),
-            feature_banks: vec![
-                openvmm_defs::microvm::MICROVM_VIRTIO_NET_FEATURES as u32,
-                (openvmm_defs::microvm::MICROVM_VIRTIO_NET_FEATURES >> 32) as u32,
-            ],
+            feature_banks: feature_banks(openvmm_defs::microvm::MICROVM_VIRTIO_NET_FEATURES),
             queue_count: 2,
             queue_max_sizes: vec![256, 256],
         });
@@ -1252,18 +1265,14 @@ pub fn microvm_machine_contract(
     } else {
         None
     };
-    let filesystem_slot_count = openvmm_defs::microvm::microvm_filesystem_slot_count(
-        filesystem_slot,
-        usize::from(filesystem.is_some()),
-    )?;
     let slot = &openvmm_defs::microvm::MICROVM_FILESYSTEM_SLOTS[0];
     let tokens = effective_command_line
         .split_ascii_whitespace()
         .collect::<Vec<_>>();
     let discovery = slot.discovery_token();
     anyhow::ensure!(
-        tokens.iter().filter(|token| **token == discovery).count() == filesystem_slot_count,
-        "microVM virtio-fs slot {} must be discovered {filesystem_slot_count} time(s) by the effective command line",
+        tokens.iter().filter(|token| **token == discovery).count() == 1,
+        "microVM virtio-fs slot {} must be discovered once by the effective command line",
         slot.stable_id
     );
     // The bootstrap tokens of the attached filesystem, exactly.
@@ -1292,9 +1301,7 @@ pub fn microvm_machine_contract(
                 .collect::<Vec<_>>(),
         "microVM filesystem command line does not match its saved policy"
     );
-    if filesystem_slot_count > 0 {
-        devices.push(microvm_filesystem_device(slot, devices.len()));
-    }
+    devices.push(microvm_filesystem_device(slot, devices.len()));
     let microvm_filesystem = filesystem
         .map(|filesystem| {
             let policy = microvm_filesystem_policy(source_hypervisor, slot, &filesystem)?;
@@ -1303,13 +1310,15 @@ pub fn microvm_machine_contract(
         })
         .transpose()?;
     if let Some(attachment) = console_attachment {
+        // A boot console never has a TCP endpoint, which a guest could reach
+        // through the host-loopback mapping of its gateway.
         let policy_is_valid = match attachment.reconnect_policy.as_str() {
             "recreate-listener" => {
                 !attachment.required
                     && attachment.reconnect_timeout_ms == 0
                     && matches!(
                         attachment.identity_kind.as_str(),
-                        "unix-socket" | "named-pipe" | "tcp"
+                        "unix-socket" | "named-pipe"
                     )
             }
             "reconnect-client" => {
@@ -1318,7 +1327,7 @@ pub fn microvm_machine_contract(
                         == openvmm_defs::microvm::MICROVM_CONSOLE_RECONNECT_TIMEOUT_MS
                     && matches!(
                         attachment.identity_kind.as_str(),
-                        "unix-socket" | "named-pipe" | "tcp"
+                        "unix-socket" | "named-pipe"
                     )
             }
             "require-inherited-attachment" => {
@@ -1358,7 +1367,7 @@ pub fn microvm_machine_contract(
             )],
             irq: Some(openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_IRQ),
             transport: "virtio-mmio".to_owned(),
-            feature_banks: vec![0x3000_0001, 0x0000_0003],
+            feature_banks: feature_banks(openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_FEATURES),
             queue_count: 2,
             queue_max_sizes: vec![256, 256],
         });
@@ -1368,8 +1377,6 @@ pub fn microvm_machine_contract(
     for block in &sandbox_blocks {
         let role = match block.role.as_str() {
             "distro" => openvmm_defs::microvm::MicrovmSandboxBlockRole::Distro,
-            "runtime" => openvmm_defs::microvm::MicrovmSandboxBlockRole::Runtime,
-            "custom" => openvmm_defs::microvm::MicrovmSandboxBlockRole::Custom,
             "scratch" => openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch,
             role => anyhow::bail!("snapshot sandbox block role '{role}' is unsupported"),
         };
@@ -1386,7 +1393,6 @@ pub fn microvm_machine_contract(
             "microVM sandbox block '{}' is missing from the effective command line",
             block.role
         );
-        let features = openvmm_defs::microvm::microvm_sandbox_block_features(role);
         devices.push(SnapshotDevice {
             stable_id: format!("blk:sandbox:{}", role.as_str()),
             state_unit_name: format!("virtio-blk-{}", role.mmio_base()),
@@ -1398,7 +1404,9 @@ pub fn microvm_machine_contract(
             )],
             irq: Some(role.irq()),
             transport: "virtio-mmio".to_owned(),
-            feature_banks: vec![features as u32, (features >> 32) as u32],
+            feature_banks: feature_banks(openvmm_defs::microvm::microvm_sandbox_block_features(
+                role,
+            )),
             queue_count: 1,
             queue_max_sizes: vec![256],
         });
@@ -1458,7 +1466,7 @@ pub fn microvm_machine_contract(
             )],
             irq: Some(openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ),
             transport: "virtio-mmio".to_owned(),
-            feature_banks: vec![0x3000_0001, 0x0000_0003],
+            feature_banks: feature_banks(openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_FEATURES),
             queue_count: 2,
             queue_max_sizes: vec![256, 256],
         });
@@ -1467,7 +1475,7 @@ pub fn microvm_machine_contract(
 
     let mut contract = SnapshotMachineContract {
         machine_profile: "microvm".to_owned(),
-        microvm_abi_version: openvmm_defs::microvm::MICROVM_ABI_VERSION_2,
+        microvm_abi_version: openvmm_defs::microvm::MICROVM_ABI_VERSION,
         source_hypervisor: source_hypervisor.to_owned(),
         effective_command_line: String::new(),
         effective_command_line_sha256: Vec::new(),
@@ -1480,11 +1488,7 @@ pub fn microvm_machine_contract(
         microvm_network,
         microvm_filesystem,
         microvm_sandbox_blocks: sandbox_blocks,
-        microvm_filesystem_slot_version: if filesystem_slot {
-            MICROVM_FILESYSTEM_SLOT_VERSION
-        } else {
-            0
-        },
+        microvm_filesystem_slot_version: MICROVM_FILESYSTEM_SLOT_VERSION,
         boot_online_vp_count,
         virtio_interrupt_mode: MICROVM_SHARED_STATUS_INTERRUPT_MODE.to_owned(),
         virtio_shared_status_page_gpa: openvmm_defs::microvm::MICROVM_SHARED_STATUS_PAGE_GPA,
@@ -1506,7 +1510,7 @@ pub fn requires_post_restore_gate(manifest: &SnapshotManifest) -> bool {
     manifest.machine_contract.as_ref().is_some_and(|contract| {
         matches!(
             contract.microvm_abi_version,
-            openvmm_defs::microvm::MICROVM_ABI_VERSION_2
+            openvmm_defs::microvm::MICROVM_ABI_VERSION
         )
     }) && !manifest.snapshot_tier.is_empty()
 }
@@ -1527,10 +1531,10 @@ pub fn validate_supported_microvm_contract(
     contract: &SnapshotMachineContract,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        contract.microvm_abi_version == openvmm_defs::microvm::MICROVM_ABI_VERSION_2,
+        contract.microvm_abi_version == openvmm_defs::microvm::MICROVM_ABI_VERSION,
         "snapshot microVM ABI version {} is unsupported; this OpenVMM supports version {}",
         contract.microvm_abi_version,
-        openvmm_defs::microvm::MICROVM_ABI_VERSION_2,
+        openvmm_defs::microvm::MICROVM_ABI_VERSION,
     );
     anyhow::ensure!(
         contract.boot_layout_version == MICROVM_BOOT_LAYOUT_VERSION,
@@ -1607,8 +1611,7 @@ pub fn validate_microvm_machine_contract(
         "snapshot processor topology doesn't match the requested machine"
     );
     anyhow::ensure!(
-        contract.boot_online_vp_count == 0
-            || contract.boot_online_vp_count == expected.boot_online_vp_count,
+        contract.boot_online_vp_count == expected.boot_online_vp_count,
         "snapshot boot-online VP count doesn't match the requested machine"
     );
     anyhow::ensure!(
@@ -1724,7 +1727,7 @@ pub(super) fn validate_machine_contract_shape(
             contract.memory_capacity_bytes == 0
                 && contract.memory_block_size_bytes == 0
                 && contract.memory_expansion_ranges.is_empty(),
-            "legacy snapshot has an unexpected RAM capacity contract"
+            "snapshot without memory expansion has a RAM capacity contract"
         ),
         MICROVM_MEMORY_EXPANSION_VERSION => {
             anyhow::ensure!(
@@ -1776,13 +1779,11 @@ pub(super) fn validate_machine_contract_shape(
         *topology == microvm_snapshot_topology(vp_count)?,
         "snapshot processor topology is not canonical for the microVM"
     );
-    if contract.boot_online_vp_count != 0 {
-        anyhow::ensure!(
-            contract.boot_online_vp_count
-                == microvm_boot_online_vp_count(vp_count, &contract.effective_command_line,)?,
-            "snapshot boot-online VP count does not match the effective command line"
-        );
-    }
+    anyhow::ensure!(
+        contract.boot_online_vp_count
+            == microvm_boot_online_vp_count(vp_count, &contract.effective_command_line)?,
+        "snapshot boot-online VP count does not match the effective command line"
+    );
 
     if let Some(network) = &contract.microvm_network {
         anyhow::ensure!(
@@ -1803,14 +1804,13 @@ pub(super) fn validate_machine_contract_shape(
         );
         anyhow::ensure!(
             network.egress_policy_encoding_version
-                <= net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION,
+                == net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION,
             "snapshot egress policy encoding version {} is unsupported",
             network.egress_policy_encoding_version
         );
         validate_sha256(&network.egress_policy_sha256, "egress policy")?;
     }
     let slot = &openvmm_defs::microvm::MICROVM_FILESYSTEM_SLOTS[0];
-    // A snapshot of an earlier OpenVMM can record a second virtio-fs slot.
     anyhow::ensure!(
         contract
             .devices
@@ -1822,7 +1822,7 @@ pub(super) fn validate_machine_contract_shape(
                 .iter()
                 .filter(|attachment| attachment.kind == "virtio-fs")
                 .all(|attachment| attachment.stable_id == slot.stable_id),
-        "snapshot attaches a microVM virtio-fs slot other than {}; this OpenVMM has one virtio-fs slot, so a snapshot that attached a second share cannot be restored",
+        "snapshot attaches a virtio-fs device other than the microVM's slot {}",
         slot.stable_id
     );
     if let Some(filesystem) = &contract.microvm_filesystem {
@@ -1868,7 +1868,7 @@ pub(super) fn validate_machine_contract_shape(
         } else {
             anyhow::ensure!(
                 !filesystem.canonical_host_path.is_empty(),
-                "snapshot filesystem canonical host path is missing; this snapshot predates path-bound filesystem restore"
+                "snapshot filesystem canonical host path is missing"
             );
         }
         let child_roots = filesystem
@@ -1902,34 +1902,25 @@ pub(super) fn validate_machine_contract_shape(
         .attachments
         .iter()
         .any(|attachment| attachment.stable_id == slot.stable_id);
-    match contract.microvm_filesystem_slot_version {
-        0 => anyhow::ensure!(
-            has_filesystem_device == contract.microvm_filesystem.is_some()
-                && has_filesystem_attachment == contract.microvm_filesystem.is_some(),
-            "legacy snapshot microVM filesystem device, policy, and attachment inventories disagree"
-        ),
-        MICROVM_FILESYSTEM_SLOT_VERSION => anyhow::ensure!(
-            has_filesystem_device
-                && has_filesystem_attachment == contract.microvm_filesystem.is_some(),
-            "snapshot reserved microVM filesystem slot, policy, and attachment inventories disagree"
-        ),
-        version => anyhow::bail!(
-            "snapshot microVM filesystem slot capability version {version} is unsupported"
-        ),
-    }
+    anyhow::ensure!(
+        contract.microvm_filesystem_slot_version == MICROVM_FILESYSTEM_SLOT_VERSION,
+        "snapshot microVM filesystem slot capability version {} is unsupported",
+        contract.microvm_filesystem_slot_version
+    );
+    anyhow::ensure!(
+        has_filesystem_device && has_filesystem_attachment == contract.microvm_filesystem.is_some(),
+        "snapshot reserved microVM filesystem slot, policy, and attachment inventories disagree"
+    );
 
     if !contract.microvm_sandbox_blocks.is_empty() {
         anyhow::ensure!(
-            contract.microvm_sandbox_blocks.len() >= 2
-                && contract.microvm_sandbox_blocks.len() <= 4,
-            "microVM snapshot must contain one to three layers and scratch"
+            contract.microvm_sandbox_blocks.len() == 2,
+            "microVM snapshot must contain a distro layer and scratch"
         );
         let mut previous_role = None;
         for block in &contract.microvm_sandbox_blocks {
             let role = match block.role.as_str() {
                 "distro" => openvmm_defs::microvm::MicrovmSandboxBlockRole::Distro,
-                "runtime" => openvmm_defs::microvm::MicrovmSandboxBlockRole::Runtime,
-                "custom" => openvmm_defs::microvm::MicrovmSandboxBlockRole::Custom,
                 "scratch" => openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch,
                 role => anyhow::bail!("snapshot sandbox block role '{role}' is unsupported"),
             };
@@ -1968,43 +1959,29 @@ pub(super) fn validate_machine_contract_shape(
                         "snapshot fresh scratch policy is invalid"
                     );
                 } else {
+                    reject_retired_block_identity(block)?;
                     anyhow::ensure!(
-                        matches!(
-                            block.identity_kind.as_str(),
-                            SNAPSHOT_BLOCK_IDENTITY_SHA256 | SNAPSHOT_BLOCK_IDENTITY_GENERATION
-                        ),
+                        block.identity_kind == SNAPSHOT_BLOCK_IDENTITY_GENERATION,
                         "snapshot paired scratch has an unsupported identity kind"
                     );
-                    match block.identity_kind.as_str() {
-                        SNAPSHOT_BLOCK_IDENTITY_SHA256 => {
-                            validate_sha256(&block.identity, "scratch block")?;
-                        }
-                        SNAPSHOT_BLOCK_IDENTITY_GENERATION => {
-                            anyhow::ensure!(
-                                block.identity.len() == SNAPSHOT_GENERATION_ID_SIZE
-                                    && block.identity.iter().any(|byte| *byte != 0),
-                                "snapshot scratch generation identity is invalid"
-                            );
-                        }
-                        _ => unreachable!(),
-                    }
+                    anyhow::ensure!(
+                        block.identity.len() == SNAPSHOT_GENERATION_ID_SIZE
+                            && block.identity.iter().any(|byte| *byte != 0),
+                        "snapshot scratch generation identity is invalid"
+                    );
                 }
             } else {
+                reject_retired_block_identity(block)?;
                 anyhow::ensure!(
                     block.artifact.is_empty()
                         && matches!(
                             block.identity_kind.as_str(),
-                            SNAPSHOT_BLOCK_IDENTITY_SHA256
-                                | SNAPSHOT_BLOCK_IDENTITY_GENERATION
-                                | "unbound"
+                            SNAPSHOT_BLOCK_IDENTITY_GENERATION | "unbound"
                         ),
                     "snapshot read-only layer '{}' has an invalid identity policy",
                     block.role
                 );
                 match block.identity_kind.as_str() {
-                    SNAPSHOT_BLOCK_IDENTITY_SHA256 => {
-                        validate_sha256(&block.identity, &format!("{} block", block.role))?;
-                    }
                     SNAPSHOT_BLOCK_IDENTITY_GENERATION => {
                         anyhow::ensure!(
                             block.identity.len() == SNAPSHOT_GENERATION_ID_SIZE
@@ -2048,31 +2025,16 @@ pub(super) fn validate_machine_contract_shape(
             previous_role == Some(openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch),
             "microVM snapshot is missing its scratch role"
         );
-        let bound_blocks = contract
+        let mut generations = contract
             .microvm_sandbox_blocks
             .iter()
-            .filter(|block| {
-                matches!(
-                    block.identity_kind.as_str(),
-                    SNAPSHOT_BLOCK_IDENTITY_SHA256 | SNAPSHOT_BLOCK_IDENTITY_GENERATION
-                )
-            })
-            .collect::<Vec<_>>();
-        if let Some(first) = bound_blocks.first() {
+            .filter(|block| block.identity_kind == SNAPSHOT_BLOCK_IDENTITY_GENERATION)
+            .map(|block| &block.identity);
+        if let Some(first) = generations.next() {
             anyhow::ensure!(
-                bound_blocks
-                    .iter()
-                    .all(|block| block.identity_kind == first.identity_kind),
-                "snapshot sandbox blocks use mixed identity policies"
+                generations.all(|generation| generation == first),
+                "snapshot sandbox blocks do not share one storage generation"
             );
-            if first.identity_kind == SNAPSHOT_BLOCK_IDENTITY_GENERATION {
-                anyhow::ensure!(
-                    bound_blocks
-                        .iter()
-                        .all(|block| block.identity == first.identity),
-                    "snapshot sandbox blocks do not share one storage generation"
-                );
-            }
         }
     }
 
@@ -2283,7 +2245,9 @@ pub(super) fn validate_snapshot_tier(manifest: &SnapshotManifest) -> anyhow::Res
                 manifest.restore_policy == SNAPSHOT_RESTORE_POLICY_RESUME,
                 "direct-claimed scratch materialization requires resume restore policy"
             ),
-            _ => unreachable!("machine-contract shape validation rejects unknown restore modes"),
+            // Restore runs this check before the machine-contract shape check,
+            // so refuse an unknown mode here, with that check's error.
+            mode => anyhow::bail!("snapshot scratch restore mode '{mode}' is unsupported"),
         }
     }
     if manifest.snapshot_tier == SNAPSHOT_TIER_PLATFORM {
@@ -2312,6 +2276,46 @@ pub(super) fn validate_snapshot_tier(manifest: &SnapshotManifest) -> anyhow::Res
                 "platform snapshot command line processor capacity does not match its machine contract"
             );
         }
+        // Like the capacity, the boot-online count of the restore-time VP
+        // activation opt-in is the same for every clone. The shape check runs
+        // later, so accept only the canonical token of a valid recorded count.
+        let boot_online_tokens = contract
+            .effective_command_line
+            .split_ascii_whitespace()
+            .filter(|token| token.starts_with("maxcpus="))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            boot_online_tokens.len() <= 1,
+            "platform snapshot command line contains duplicate boot-online processor counts"
+        );
+        if contract.boot_online_vp_count == 0 {
+            anyhow::ensure!(
+                boot_online_tokens.is_empty(),
+                "platform snapshot command line boot-online processor count does not match its machine contract"
+            );
+        } else {
+            let expected = format!("maxcpus={}", contract.boot_online_vp_count);
+            anyhow::ensure!(
+                boot_online_tokens == [expected.as_str()],
+                "platform snapshot command line boot-online processor count does not match its machine contract"
+            );
+            microvm_boot_online_vp_count(manifest.vp_count, &contract.effective_command_line)
+                .context("platform snapshot boot-online processor count is invalid")?;
+        }
+        // The kernel applies the last of a parameter's values, so a tuning
+        // parameter may appear once.
+        let mut tuning_parameters = HashSet::new();
+        for token in contract
+            .effective_command_line
+            .split_ascii_whitespace()
+            .filter(|token| PLATFORM_TUNING_TOKENS.contains(token))
+        {
+            let parameter = token.split_once('=').map_or(token, |(name, _)| name);
+            anyhow::ensure!(
+                tuning_parameters.insert(parameter),
+                "platform snapshot command line contains duplicate kernel tuning parameter '{parameter}'"
+            );
+        }
         anyhow::ensure!(
             contract
                 .effective_command_line
@@ -2322,6 +2326,26 @@ pub(super) fn validate_snapshot_tier(manifest: &SnapshotManifest) -> anyhow::Res
     }
     Ok(())
 }
+
+/// The guest kernel tuning parameters that a platform snapshot's command line
+/// may carry, each parameter at most once. Like the other tokens that the
+/// command line may carry, each is fixed when the guest kernel boots, is the
+/// same for every clone, and carries no tenant data.
+const PLATFORM_TUNING_TOKENS: [&str; 13] = [
+    "mitigations=off",
+    "mitigations=auto",
+    "mitigations=auto,nosmt",
+    "no_timer_check",
+    "quiet",
+    "loglevel=0",
+    "loglevel=1",
+    "loglevel=2",
+    "loglevel=3",
+    "loglevel=4",
+    "loglevel=5",
+    "loglevel=6",
+    "loglevel=7",
+];
 
 fn platform_command_line_token_is_invariant(token: &str) -> bool {
     matches!(
@@ -2335,7 +2359,9 @@ fn platform_command_line_token_is_invariant(token: &str) -> bool {
             | "nvx_config=0xd0010000,65536"
             | "nvx_snapshot_tier=platform"
     ) || token.starts_with("nr_cpus=")
+        || token.starts_with("maxcpus=")
         || token == openvmm_defs::microvm::MICROVM_CONTROL_TTY_COMMAND_LINE
+        || PLATFORM_TUNING_TOKENS.contains(&token)
         || [
             "virtio_mmio.device=",
             "virtnet_ip=",
@@ -2361,8 +2387,22 @@ where
     Ok(())
 }
 
+/// Rejects `block` when it has the identity that earlier releases recorded by
+/// default, the SHA-256 of the block's content, which no restore reads to
+/// verify: such a snapshot must be recaptured with a storage generation.
+fn reject_retired_block_identity(block: &SnapshotMicrovmSandboxBlock) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        block.identity_kind != RETIRED_BLOCK_IDENTITY_SHA256,
+        "snapshot sandbox block '{}' is identified by the SHA-256 of its content, which OpenVMM no longer verifies; recapture the snapshot with a storage generation",
+        block.role
+    );
+    Ok(())
+}
+
+/// The storage generation of the test snapshots that bind their blocks.
 #[cfg(test)]
-const TEST_DISTRO_IDENTITY_BYTE: u8 = 0x11;
+const TEST_STORAGE_GENERATION: [u8; SNAPSHOT_GENERATION_ID_SIZE] =
+    [0x11; SNAPSHOT_GENERATION_ID_SIZE];
 
 #[cfg(test)]
 pub(super) fn paired_scratch_manifest(scratch: &[u8]) -> SnapshotManifest {
@@ -2373,8 +2413,8 @@ pub(super) fn paired_scratch_manifest(scratch: &[u8]) -> SnapshotManifest {
             role: "distro".to_owned(),
             read_only: true,
             length: 512,
-            identity_kind: "sha256".to_owned(),
-            identity: vec![TEST_DISTRO_IDENTITY_BYTE; SHA256_SIZE],
+            identity_kind: SNAPSHOT_BLOCK_IDENTITY_GENERATION.to_owned(),
+            identity: TEST_STORAGE_GENERATION.to_vec(),
             artifact: String::new(),
             logical_block_size: 512,
             physical_block_size: 4096,
@@ -2384,8 +2424,8 @@ pub(super) fn paired_scratch_manifest(scratch: &[u8]) -> SnapshotManifest {
             role: "scratch".to_owned(),
             read_only: false,
             length: scratch.len() as u64,
-            identity_kind: "sha256".to_owned(),
-            identity: sha2::Sha256::digest(scratch).to_vec(),
+            identity_kind: SNAPSHOT_BLOCK_IDENTITY_GENERATION.to_owned(),
+            identity: TEST_STORAGE_GENERATION.to_vec(),
             artifact: SCRATCH_FILE_NAME.to_owned(),
             logical_block_size: 512,
             physical_block_size: 4096,
@@ -2404,7 +2444,7 @@ pub(super) fn paired_scratch_manifest(scratch: &[u8]) -> SnapshotManifest {
 pub(super) fn test_machine_contract() -> SnapshotMachineContract {
     let mut contract = SnapshotMachineContract {
         machine_profile: "microvm".to_owned(),
-        microvm_abi_version: openvmm_defs::microvm::MICROVM_ABI_VERSION_2,
+        microvm_abi_version: openvmm_defs::microvm::MICROVM_ABI_VERSION,
         source_hypervisor: "whp".to_owned(),
         effective_command_line: String::new(),
         effective_command_line_sha256: Vec::new(),
@@ -2453,14 +2493,22 @@ pub(super) fn test_machine_contract() -> SnapshotMachineContract {
                 queue_count: 0,
                 queue_max_sizes: Vec::new(),
             },
+            microvm_filesystem_device(&openvmm_defs::microvm::MICROVM_FILESYSTEM_SLOTS[0], 2),
         ],
-        state_unit_names: vec!["portb".to_owned(), "shutdown".to_owned()],
+        state_unit_names: vec![
+            "portb".to_owned(),
+            "shutdown".to_owned(),
+            format!(
+                "virtiofs-{}",
+                openvmm_defs::microvm::MICROVM_FILESYSTEM_SLOTS[0].mmio_base
+            ),
+        ],
         attachments: Vec::new(),
         boot_layout_version: MICROVM_BOOT_LAYOUT_VERSION,
         microvm_network: None,
         microvm_filesystem: None,
         microvm_sandbox_blocks: Vec::new(),
-        microvm_filesystem_slot_version: 0,
+        microvm_filesystem_slot_version: MICROVM_FILESYSTEM_SLOT_VERSION,
         boot_online_vp_count: 0,
         virtio_interrupt_mode: MICROVM_SHARED_STATUS_INTERRUPT_MODE.to_owned(),
         virtio_shared_status_page_gpa: openvmm_defs::microvm::MICROVM_SHARED_STATUS_PAGE_GPA,
@@ -2481,8 +2529,6 @@ mod tests {
     use super::super::format::validate_manifest_contents;
     use super::super::tests::test_manifest;
     use super::*;
-
-    const TEST_SCRATCH_IDENTITY_BYTE: u8 = 0x22;
 
     fn virtio_state_unit_name(kind: &str, mmio_base: u64) -> String {
         format!("{kind}-{mmio_base}")
@@ -2530,8 +2576,8 @@ mod tests {
             kind: "virtio-console".to_owned(),
             required: false,
             reconnect_policy: "recreate-listener".to_owned(),
-            identity_kind: "tcp".to_owned(),
-            identity: b"127.0.0.1:5555".to_vec(),
+            identity_kind: "unix-socket".to_owned(),
+            identity: b"/run/nvx/console.sock".to_vec(),
             length: 0,
             reconnect_timeout_ms: 0,
         }
@@ -2620,9 +2666,8 @@ mod tests {
         mode: net_backend_resources::egress::EgressPolicyMode,
     ) -> SnapshotMachineContract {
         let egress_policy = network.bind_egress_policy(mode).unwrap();
-        let irq = openvmm_defs::microvm::microvm_virtio_net_irq(Some(source_hypervisor)).unwrap();
         let command_line = format!(
-            "earlycon=xe9 console=hvc0 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0000000:{irq} {}",
+            "earlycon=xe9 console=hvc0 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0000000:16 virtio_mmio.device=0x1000@0xd0001000:17 {}",
             network.command_line_fragment_with_dns(egress_policy.gateway_dns_server())
         );
         microvm_machine_contract(
@@ -2634,7 +2679,6 @@ mod tests {
                 &egress_policy,
                 microvm_network_attachment(source_hypervisor),
             )),
-            false,
             None,
             None,
             None,
@@ -2653,6 +2697,7 @@ mod tests {
                 "microvm-shutdown",
                 "microvm-snapshot-request",
                 "virtio-net-3489660928",
+                "virtiofs-3489665024",
             ]
             .map(str::to_owned)
             .to_vec(),
@@ -2663,15 +2708,20 @@ mod tests {
     }
 
     fn generated_console_contract() -> SnapshotMachineContract {
+        console_contract(microvm_console_attachment()).unwrap()
+    }
+
+    /// Returns the contract of a snapshot whose boot console has the
+    /// attachment `console`.
+    fn console_contract(console: SnapshotAttachment) -> anyhow::Result<SnapshotMachineContract> {
         microvm_machine_contract(
             "whp",
             MICROVM_BOOT_LAYOUT_VERSION,
-            "earlycon=xe9 console=hvc1 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0002000:7"
+            "earlycon=xe9 console=hvc1 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0001000:17 virtio_mmio.device=0x1000@0xd0002000:18"
                 .to_owned(),
             None,
-            false,
             None,
-            Some(microvm_console_attachment()),
+            Some(console),
             None,
             Vec::new(),
             1,
@@ -2687,6 +2737,7 @@ mod tests {
                 "microvm-portb",
                 "microvm-shutdown",
                 "microvm-snapshot-request",
+                "virtiofs-3489665024",
                 "virtio-console-3489669120",
             ]
             .map(str::to_owned)
@@ -2694,7 +2745,6 @@ mod tests {
             crate::snapshot::time::tests::test_time_contract(),
             crate::snapshot::time::tests::test_cpu_profile(),
         )
-        .unwrap()
     }
 
     fn generated_control_console_contract_with_attachment(
@@ -2706,8 +2756,12 @@ mod tests {
              virtio_mmio.device={:#x}@{:#x}:{} \
              virtio_mmio.device={:#x}@{:#x}:{} \
              virtio_mmio.device={:#x}@{:#x}:{} \
+             virtio_mmio.device={:#x}@{:#x}:{} \
              {}",
             openvmm_defs::microvm::MICROVM_CONSOLE_COMMAND_LINE,
+            openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
+            openvmm_defs::microvm::MICROVM_VIRTIO_FS_MMIO_BASE,
+            openvmm_defs::microvm::MICROVM_VIRTIO_FS_IRQ,
             openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
             openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_MMIO_BASE,
             openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_IRQ,
@@ -2715,7 +2769,7 @@ mod tests {
             openvmm_defs::microvm::MICROVM_VIRTIO_BLK_MMIO_BASE,
             openvmm_defs::microvm::MICROVM_VIRTIO_BLK_IRQ,
             openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
-            openvmm_defs::microvm::MICROVM_VIRTIO_SANDBOX_BLOCK_MMIO_BASES[3],
+            openvmm_defs::microvm::MICROVM_VIRTIO_SCRATCH_BLK_MMIO_BASE,
             openvmm_defs::microvm::MICROVM_VIRTIO_SCRATCH_BLK_IRQ,
             openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
             openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE,
@@ -2727,7 +2781,6 @@ mod tests {
             MICROVM_BOOT_LAYOUT_VERSION,
             command_line,
             None,
-            false,
             None,
             Some(microvm_console_attachment()),
             Some(control_console_attachment),
@@ -2736,8 +2789,8 @@ mod tests {
                     role: "distro".to_owned(),
                     read_only: true,
                     length: 512,
-                    identity_kind: "sha256".to_owned(),
-                    identity: vec![0x11; SHA256_SIZE],
+                    identity_kind: SNAPSHOT_BLOCK_IDENTITY_GENERATION.to_owned(),
+                    identity: TEST_STORAGE_GENERATION.to_vec(),
                     artifact: String::new(),
                     logical_block_size: 512,
                     physical_block_size: 4096,
@@ -2747,8 +2800,8 @@ mod tests {
                     role: "scratch".to_owned(),
                     read_only: false,
                     length: 512,
-                    identity_kind: "sha256".to_owned(),
-                    identity: vec![TEST_SCRATCH_IDENTITY_BYTE; SHA256_SIZE],
+                    identity_kind: SNAPSHOT_BLOCK_IDENTITY_GENERATION.to_owned(),
+                    identity: TEST_STORAGE_GENERATION.to_vec(),
                     artifact: SCRATCH_FILE_NAME.to_owned(),
                     logical_block_size: 512,
                     physical_block_size: 4096,
@@ -2769,6 +2822,10 @@ mod tests {
                 "microvm-shutdown".to_owned(),
                 "microvm-snapshot-request".to_owned(),
                 virtio_state_unit_name(
+                    "virtiofs",
+                    openvmm_defs::microvm::MICROVM_VIRTIO_FS_MMIO_BASE,
+                ),
+                virtio_state_unit_name(
                     "virtio-console",
                     openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_MMIO_BASE,
                 ),
@@ -2778,7 +2835,7 @@ mod tests {
                 ),
                 virtio_state_unit_name(
                     "virtio-blk",
-                    openvmm_defs::microvm::MICROVM_VIRTIO_SANDBOX_BLOCK_MMIO_BASES[3],
+                    openvmm_defs::microvm::MICROVM_VIRTIO_SCRATCH_BLK_MMIO_BASE,
                 ),
                 virtio_state_unit_name(
                     "virtio-control-console",
@@ -2821,7 +2878,7 @@ mod tests {
         filesystem: &openvmm_defs::microvm::MicrovmFilesystemConfig,
     ) -> SnapshotMachineContract {
         let command_line = format!(
-            "earlycon=xe9 console=hvc0 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0001000:6 {}",
+            "earlycon=xe9 console=hvc0 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0001000:17 {}",
             filesystem.command_line_fragment(&openvmm_defs::microvm::MICROVM_FILESYSTEM_SLOTS[0])
         );
         microvm_machine_contract(
@@ -2829,7 +2886,6 @@ mod tests {
             MICROVM_BOOT_LAYOUT_VERSION,
             command_line,
             None,
-            true,
             Some(MicrovmFilesystemSource {
                 config: filesystem,
                 canonical_host_path: Path::new(if cfg!(windows) {
@@ -2870,10 +2926,9 @@ mod tests {
         microvm_machine_contract(
             "whp",
             MICROVM_BOOT_LAYOUT_VERSION,
-            "earlycon=xe9 console=hvc0 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0001000:6"
+            "earlycon=xe9 console=hvc0 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0001000:17"
                 .to_owned(),
             None,
-            true,
             None,
             None,
             None,
@@ -2912,7 +2967,6 @@ mod tests {
     fn filesystem_contract(
         source_hypervisor: &str,
         command_line: String,
-        filesystem_slot: bool,
         filesystem: Option<MicrovmFilesystemSource<'_>>,
     ) -> anyhow::Result<SnapshotMachineContract> {
         microvm_machine_contract(
@@ -2920,7 +2974,6 @@ mod tests {
             MICROVM_BOOT_LAYOUT_VERSION,
             command_line,
             None,
-            filesystem_slot,
             filesystem,
             None,
             None,
@@ -2955,7 +3008,6 @@ mod tests {
         openvmm_defs::microvm::append_microvm_virtio_discovery(
             &mut command_line,
             None,
-            true,
             std::slice::from_ref(filesystem),
             false,
             false,
@@ -2987,8 +3039,7 @@ mod tests {
 
     #[test]
     fn microvm_contract_rejects_a_second_virtio_fs_slot() {
-        // A snapshot of an earlier OpenVMM that attached a second share
-        // records a second virtio-fs device and attachment.
+        // A second virtio-fs device and attachment.
         let contract = generated_filesystem_contract("kvm");
         let mut two_slots = contract.clone();
         let mut device = two_slots
@@ -3008,7 +3059,7 @@ mod tests {
         two_slots.attachments.push(attachment);
         let error = validate_machine_contract_shape(&two_slots, 1024, 1).unwrap_err();
         assert!(
-            error.to_string().contains("one virtio-fs slot"),
+            error.to_string().contains("other than the microVM's slot"),
             "{error:#}"
         );
 
@@ -3018,7 +3069,7 @@ mod tests {
         manifest.machine_contract = Some(two_slots);
         let error = validate_microvm_machine_contract(&manifest, &contract).unwrap_err();
         assert!(
-            error.to_string().contains("one virtio-fs slot"),
+            error.to_string().contains("other than the microVM's slot"),
             "{error:#}"
         );
     }
@@ -3027,42 +3078,26 @@ mod tests {
     fn microvm_contract_builder_requires_the_exact_filesystem_bootstrap() {
         let filesystem = workspace_filesystem();
         let command_line = filesystem_command_line(&filesystem);
-        let contract = filesystem_contract(
-            "kvm",
-            command_line.clone(),
-            true,
-            workspace_source(&filesystem),
-        )
-        .unwrap();
+        let contract =
+            filesystem_contract("kvm", command_line.clone(), workspace_source(&filesystem))
+                .unwrap();
         assert_eq!(
             contract.microvm_filesystem.as_ref().unwrap().denied_paths,
             ["secrets"]
         );
 
-        // The filesystem occupies the reserved slot.
-        assert!(
-            filesystem_contract(
-                "kvm",
-                command_line.clone(),
-                false,
-                workspace_source(&filesystem)
-            )
-            .is_err()
-        );
         // The contract requires the slot's discovery token once and the
         // bootstrap tokens exactly.
-        let discovery = " virtio_mmio.device=0x1000@0xd0001000:6";
+        let discovery = " virtio_mmio.device=0x1000@0xd0001000:17";
         for invalid in [
             command_line.replace(discovery, ""),
             command_line.replace(discovery, &format!("{discovery}{discovery}")),
             format!("{command_line} virtfs_mode=ro"),
             format!("{command_line} virtfs_aggregate=1"),
         ] {
-            assert!(
-                filesystem_contract("kvm", invalid, true, workspace_source(&filesystem)).is_err()
-            );
+            assert!(filesystem_contract("kvm", invalid, workspace_source(&filesystem)).is_err());
         }
-        let error = filesystem_contract("kvm", command_line, true, None).unwrap_err();
+        let error = filesystem_contract("kvm", command_line, None).unwrap_err();
         assert!(error.to_string().contains("saved policy"), "{error:#}");
     }
 
@@ -3142,7 +3177,6 @@ mod tests {
             let contract = filesystem_contract(
                 source_hypervisor,
                 filesystem_command_line(&config),
-                true,
                 aggregate_source(&config, &roots),
             )
             .unwrap();
@@ -3208,13 +3242,11 @@ mod tests {
         let contract = filesystem_contract(
             "kvm",
             filesystem_command_line(&config),
-            true,
             aggregate_source(&config, &roots),
         )
         .unwrap();
         let filesystem = contract.microvm_filesystem.as_ref().unwrap();
-        // A directory child records no kind, as snapshots that predate file
-        // children do.
+        // A directory child records no kind.
         assert_eq!(
             filesystem
                 .children
@@ -3264,7 +3296,6 @@ mod tests {
         let contract = filesystem_contract(
             "kvm",
             filesystem_command_line(&config),
-            true,
             aggregate_source(&config, &roots),
         )
         .unwrap();
@@ -3301,14 +3332,12 @@ mod tests {
         let mut source = aggregate_source(&config, &roots).unwrap();
         source.attachment.identity = vec![0; 32];
         assert!(
-            filesystem_contract("kvm", filesystem_command_line(&config), true, Some(source))
-                .is_err()
+            filesystem_contract("kvm", filesystem_command_line(&config), Some(source)).is_err()
         );
         let mut source = aggregate_source(&config, &roots).unwrap();
         source.children.pop();
         assert!(
-            filesystem_contract("kvm", filesystem_command_line(&config), true, Some(source))
-                .is_err()
+            filesystem_contract("kvm", filesystem_command_line(&config), Some(source)).is_err()
         );
     }
 
@@ -3320,11 +3349,38 @@ mod tests {
         assert_eq!(console.state_unit_name, "virtio-console-3489669120");
         assert_eq!(console.ranges[0].start, 0xd000_2000);
         assert_eq!(console.ranges[0].length, 0x1000);
-        assert_eq!(console.irq, Some(7));
+        assert_eq!(console.irq, Some(18));
         assert_eq!(console.transport, "virtio-mmio");
-        assert_eq!(console.feature_banks, [0x3000_0001, 0x0000_0003]);
+        // Indirect descriptors, event index, and virtio version 1: no console
+        // size and no access-platform.
+        assert_eq!(console.feature_banks, [0x3000_0000, 0x0000_0001]);
         assert_eq!(console.queue_max_sizes, [256, 256]);
         assert_eq!(contract.attachments, [microvm_console_attachment()]);
+    }
+
+    #[test]
+    fn generated_microvm_console_contract_refuses_tcp_endpoints() {
+        // A guest reaches loopback TCP through its gateway's host-loopback
+        // mapping, so neither a listener nor a client console is on TCP.
+        let listener = SnapshotAttachment {
+            identity_kind: "tcp".to_owned(),
+            identity: b"127.0.0.1:5555".to_vec(),
+            ..microvm_console_attachment()
+        };
+        let client = SnapshotAttachment {
+            required: true,
+            reconnect_policy: "reconnect-client".to_owned(),
+            reconnect_timeout_ms: openvmm_defs::microvm::MICROVM_CONSOLE_RECONNECT_TIMEOUT_MS,
+            ..listener.clone()
+        };
+        for attachment in [listener, client] {
+            let policy = attachment.reconnect_policy.clone();
+            let error = console_contract(attachment).unwrap_err();
+            assert!(
+                error.to_string().contains("unsupported reconnect policy"),
+                "{policy}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -3345,10 +3401,26 @@ mod tests {
         assert_eq!(control.state_unit_name, "virtio-control-console-3489689600");
         assert_eq!(control.ranges[0].start, 0xd000_7000);
         assert_eq!(control.ranges[0].length, 0x1000);
-        assert_eq!(control.irq, Some(3));
+        assert_eq!(control.irq, Some(23));
         assert_eq!(control.transport, "virtio-mmio");
         assert_eq!(control.feature_banks, boot.feature_banks);
         assert_eq!(control.queue_max_sizes, [256, 256]);
+        // The sandbox blocks between the consoles offer the segment limit,
+        // block size, flush, topology, the ring features, and virtio version
+        // 1, and the distro layer is read-only: no access-platform.
+        let blocks = contract
+            .devices
+            .iter()
+            .filter(|device| device.kind == "virtio-blk")
+            .map(|device| (device.stable_id.as_str(), device.feature_banks.as_slice()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            blocks,
+            [
+                ("blk:sandbox:distro", &[0x3000_0664, 0x0000_0001][..]),
+                ("blk:sandbox:scratch", &[0x3000_0644, 0x0000_0001][..]),
+            ]
+        );
         assert_eq!(
             contract.attachments,
             [
@@ -3367,15 +3439,19 @@ mod tests {
     }
 
     #[test]
-    fn generated_microvm_network_contract_has_backend_specific_fixed_abi() {
-        for (source_hypervisor, irq) in [("kvm", 10), ("mshv", 10), ("whp", 5)] {
+    fn generated_microvm_network_contract_has_one_fixed_abi_on_every_backend() {
+        for source_hypervisor in ["kvm", "mshv", "whp"] {
             let contract = generated_network_contract(source_hypervisor);
-            let network_device = contract.devices.last().unwrap();
+            let network_device = contract
+                .devices
+                .iter()
+                .find(|device| device.kind == "virtio-net")
+                .unwrap();
             assert_eq!(network_device.stable_id, "net:microvm0");
             assert_eq!(network_device.state_unit_name, "virtio-net-3489660928");
             assert_eq!(network_device.ranges[0].start, 0xd000_0000);
             assert_eq!(network_device.ranges[0].length, 0x1000);
-            assert_eq!(network_device.irq, Some(irq));
+            assert_eq!(network_device.irq, Some(16));
             assert_eq!(network_device.transport, "virtio-mmio");
             assert_eq!(network_device.feature_banks, [0x20, 0x1]);
             assert_eq!(network_device.queue_count, 2);
@@ -3429,32 +3505,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_network_predating_ipv6_restores_without_ipv6() {
-        let network = "10.0.0.2/24"
-            .parse::<openvmm_defs::microvm::MicrovmNetworkConfig>()
-            .unwrap()
-            .without_ipv6();
-        let contract = generated_network_contract_for(
-            "kvm",
-            &network,
-            net_backend_resources::egress::EgressPolicyMode::AllowList(vec![
-                "192.0.2.0/24".parse().unwrap(),
-            ]),
-        );
-        validate_machine_contract_shape(&contract, 1024, 1).unwrap();
-        let saved = contract.microvm_network.as_ref().unwrap();
-        assert!(saved.guest_ipv6.is_empty() && saved.gateway_ipv6.is_empty());
-        assert_eq!(saved.ipv6_prefix_length, 0);
-        // A policy without IPv6 keeps the digest encoding that predates IPv6.
-        assert_eq!(saved.egress_policy_encoding_version, 3);
-        assert!(!contract.effective_command_line.contains("virtnet_ip6="));
-        assert_eq!(
-            microvm_network_config_from_snapshot(saved).unwrap(),
-            network
-        );
-    }
-
-    #[test]
     fn snapshot_network_ipv6_identity_must_be_canonical() {
         let contract = generated_network_contract("whp");
         validate_machine_contract_shape(&contract, 1024, 1).unwrap();
@@ -3492,11 +3542,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_network_policy_digest_remains_valid() {
+    fn network_policy_digest_requires_its_encoding_version() {
         let network = "10.0.0.2/24"
             .parse::<openvmm_defs::microvm::MicrovmNetworkConfig>()
-            .unwrap()
-            .without_ipv6();
+            .unwrap();
         let policy = network
             .bind_egress_policy(
                 net_backend_resources::egress::EgressPolicyMode::TcpEndpoints(vec![
@@ -3506,25 +3555,88 @@ mod tests {
             )
             .unwrap();
         let mut saved = SnapshotMicrovmNetwork::new(&network, &policy);
-        saved.egress_policy_encoding_version = 0;
-        saved.egress_policy_sha256 =
-            sha2::Sha256::digest(policy.canonical_bytes_for_version(1).unwrap()).to_vec();
-
         validate_microvm_network_policy(&saved, &policy).unwrap();
-        saved.egress_policy_encoding_version = u32::MAX;
-        assert!(validate_microvm_network_policy(&saved, &policy).is_err());
+        for version in [0, 2, u32::MAX] {
+            saved.egress_policy_encoding_version = version;
+            let error = validate_microvm_network_policy(&saved, &policy).unwrap_err();
+            assert!(error.to_string().contains("is unsupported"), "{error:#}");
+        }
+    }
 
-        // A restore-time policy with IPv6 cannot match a digest that predates IPv6.
-        saved.egress_policy_encoding_version = 3;
-        let ipv6_rules = network
-            .bind_egress_policy(net_backend_resources::egress::EgressPolicyMode::Rules {
-                default_action: net_backend_resources::egress::EgressAction::Deny,
-                allow: vec!["2001:db8::/32:tcp:443".parse().unwrap()],
-                deny: Vec::new(),
-            })
+    #[test]
+    fn only_a_complete_deny_all_network_is_a_template() {
+        use net_backend_resources::egress::EgressAction;
+        use net_backend_resources::egress::EgressPolicyMode;
+
+        let dual_stack = "10.0.0.2/24"
+            .parse::<openvmm_defs::microvm::MicrovmNetworkConfig>()
             .unwrap();
-        let error = validate_microvm_network_policy(&saved, &ipv6_rules).unwrap_err();
-        assert!(error.to_string().contains("predates"), "{error:#}");
+        let network = dual_stack.clone();
+        let template = microvm_network_template_policy(&network).unwrap();
+        assert_eq!(template.mode_name(), "deny-all");
+        assert_eq!(template.host_loopback_action(), EgressAction::Deny);
+        assert_eq!(template.proxy_endpoint(), None);
+        assert_eq!(template.ingress_action(), EgressAction::Deny);
+        assert_eq!(template.host_loopback_ingress_action(), EgressAction::Deny);
+        let saved = SnapshotMicrovmNetwork::new(&network, &template);
+        assert_eq!(
+            saved.egress_policy_encoding_version,
+            net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION
+        );
+
+        // Whatever replaces the template's policy, its contract keeps it.
+        assert_eq!(
+            validate_microvm_network_replacement(&saved).unwrap(),
+            template
+        );
+
+        let gateway_proxy = format!("{}:3128", network.derived_gateway_ipv4)
+            .parse()
+            .unwrap();
+        for captured in [
+            // Plain deny-all egress leaves host loopback allowed.
+            network
+                .bind_egress_policy(EgressPolicyMode::DenyAll)
+                .unwrap(),
+            network
+                .bind_egress_policy(EgressPolicyMode::DenyAll)
+                .unwrap()
+                .with_host_loopback(EgressAction::Deny, Some(gateway_proxy))
+                .unwrap(),
+            template.clone().with_ingress(EgressAction::Allow),
+            template
+                .clone()
+                .with_host_loopback_ingress(EgressAction::Allow),
+            // Rules that deny every destination are not a deny-all.
+            network
+                .bind_egress_policy(EgressPolicyMode::Rules {
+                    default_action: EgressAction::Deny,
+                    allow: Vec::new(),
+                    deny: vec!["0.0.0.0/0".parse().unwrap()],
+                })
+                .unwrap()
+                .with_host_loopback(EgressAction::Deny, None)
+                .unwrap(),
+            network
+                .bind_egress_policy(EgressPolicyMode::AllowAll)
+                .unwrap()
+                .with_host_loopback(EgressAction::Deny, None)
+                .unwrap(),
+        ] {
+            let saved = SnapshotMicrovmNetwork::new(&network, &captured);
+            let error = validate_microvm_network_replacement(&saved).unwrap_err();
+            assert!(
+                error.to_string().contains("not a complete deny-all"),
+                "{error:#}"
+            );
+        }
+
+        // The template's identity must be canonical.
+        let template = microvm_network_template_policy(&dual_stack).unwrap();
+        let mut saved = SnapshotMicrovmNetwork::new(&dual_stack, &template);
+        saved.guest_mac[5] ^= 1;
+        let error = validate_microvm_network_replacement(&saved).unwrap_err();
+        assert!(error.to_string().contains("not canonical"), "{error:#}");
     }
 
     #[test]
@@ -3536,9 +3648,9 @@ mod tests {
             assert_eq!(filesystem_device.state_unit_name, "virtiofs-3489665024");
             assert_eq!(filesystem_device.ranges[0].start, 0xd000_1000);
             assert_eq!(filesystem_device.ranges[0].length, 0x1000);
-            assert_eq!(filesystem_device.irq, Some(6));
+            assert_eq!(filesystem_device.irq, Some(17));
             assert_eq!(filesystem_device.transport, "virtio-mmio");
-            assert_eq!(filesystem_device.feature_banks, [0x3000_0000, 0x0000_0003]);
+            assert_eq!(filesystem_device.feature_banks, [0x3000_0000, 0x0000_0001]);
             assert_eq!(filesystem_device.queue_count, 2);
             assert_eq!(filesystem_device.queue_max_sizes, [256, 256]);
             assert_eq!(
@@ -3581,7 +3693,7 @@ mod tests {
         assert_eq!(filesystem.stable_id, "fs:microvm0");
         assert_eq!(filesystem.state_unit_name, "virtiofs-3489665024");
         assert_eq!(filesystem.ranges[0].start, 0xd000_1000);
-        assert_eq!(filesystem.irq, Some(6));
+        assert_eq!(filesystem.irq, Some(17));
     }
 
     #[test]
@@ -3605,7 +3717,7 @@ mod tests {
         for mode in ["vmm", "root", "Caller"] {
             assert!(snapshot_microvm_filesystem_owner(mode).is_err());
         }
-        // VMM ownership keeps the encoding of snapshots that predate the field.
+        // VMM ownership records no mode.
         for (owner, mode) in [
             (MicrovmFilesystemOwner::Vmm, ""),
             (MicrovmFilesystemOwner::Caller, "caller"),
@@ -3726,7 +3838,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_microvm_network_contract_rejects_legacy_missing_profile() {
+    fn validate_microvm_network_contract_rejects_a_missing_profile() {
         let contract = generated_network_contract("whp");
         let mut manifest = test_manifest();
         manifest.memory_size_bytes = 1024;
@@ -3754,7 +3866,7 @@ mod tests {
         manifest.vp_count = 1;
         manifest.machine_contract = Some(contract.clone());
         let mut expected = contract;
-        expected.attachments[0].identity = b"127.0.0.1:6666".to_vec();
+        expected.attachments[0].identity = b"/run/nvx/other-console.sock".to_vec();
         let error = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
         assert!(error.to_string().contains("attachment inventory"));
     }
@@ -3790,10 +3902,10 @@ mod tests {
         let mut manifest = test_manifest();
         let expected = test_machine_contract();
         let mut contract = expected.clone();
-        contract.microvm_abi_version = 1;
+        contract.microvm_abi_version = openvmm_defs::microvm::MICROVM_ABI_VERSION + 1;
         manifest.machine_contract = Some(contract);
         let err = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
-        assert!(err.to_string().contains("ABI version 1 is unsupported"));
+        assert!(err.to_string().contains("ABI version 2 is unsupported"));
     }
 
     #[test]
@@ -3859,12 +3971,12 @@ mod tests {
         let mut manifest = test_manifest();
         let expected = test_machine_contract();
         let mut contract = expected.clone();
-        contract.boot_layout_version = 1;
+        contract.boot_layout_version = MICROVM_BOOT_LAYOUT_VERSION + 1;
         manifest.machine_contract = Some(contract);
         let err = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
         assert!(
             err.to_string()
-                .contains("boot layout version 1 is unsupported")
+                .contains("boot layout version 2 is unsupported")
         );
     }
 
@@ -3877,7 +3989,7 @@ mod tests {
             assert_eq!(topology.cores_per_die, processor_count);
             assert_eq!(topology.threads_per_core, 1);
             assert_eq!(topology.apic_ids, (0..processor_count).collect::<Vec<_>>());
-            assert_eq!(MICROVM_BOOT_LAYOUT_VERSION, 2);
+            assert_eq!(MICROVM_BOOT_LAYOUT_VERSION, 1);
         }
 
         for processor_count in [0, 3, 5, 16] {
@@ -4059,7 +4171,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_memory_contract_rejects_malformed_and_legacy_snapshots() {
+    fn restore_memory_contract_rejects_malformed_and_fixed_snapshots() {
         const MB: u64 = 1024 * 1024;
         const GB: u64 = 1024 * MB;
 
@@ -4090,10 +4202,10 @@ mod tests {
                 .contains("unsupported")
         );
 
-        let mut legacy = test_manifest();
-        legacy.machine_contract = Some(test_machine_contract());
+        let mut fixed = test_manifest();
+        fixed.machine_contract = Some(test_machine_contract());
         assert!(
-            validate_restore_memory_target(&legacy, 1024)
+            validate_restore_memory_target(&fixed, 1024)
                 .unwrap_err()
                 .to_string()
                 .contains("does not declare")
@@ -4110,7 +4222,6 @@ mod tests {
                 MICROVM_BOOT_LAYOUT_VERSION,
                 "console=hvc0".to_owned(),
                 None,
-                false,
                 None,
                 None,
                 None,
@@ -4127,22 +4238,58 @@ mod tests {
         assert!(canonical_microvm_memory_ranges(u64::MAX).is_err());
     }
 
-    fn canonical_worker_platform_command_line(processor_count: u32) -> String {
-        let mut command_line = openvmm_defs::microvm::build_microvm_control_command_line(
-            &[
-                "nvx_sandbox=1".to_owned(),
-                "nvx_config=0xd0010000,65536".to_owned(),
-            ],
-            true,
+    #[test]
+    fn memory_expansion_near_gpa_limit_does_not_overflow() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        // RAM beyond 3 GiB resumes at 4 GiB, so base RAM of 2^64 - 4 GiB ends
+        // at 2^64 - 3 GiB, where its expansion to a capacity of 2^64 - 2 GiB
+        // begins.
+        let memory_size = u64::MAX - 4 * GB + 1;
+        let capacity = u64::MAX - 2 * GB + 1;
+        let expansion = [SnapshotMemoryExpansionRange {
+            gpa_start: u64::MAX - 3 * GB + 1,
+            length: 2 * GB,
+        }];
+        assert_eq!(
+            canonical_memory_expansion_ranges(memory_size, capacity).unwrap(),
+            expansion
+        );
+
+        // Opening the snapshot checks the contract's shape, and a restore to
+        // the capacity selects the whole expansion.
+        let manifest = expandable_memory_manifest(memory_size, capacity);
+        validate_machine_contract_shape(
+            manifest.machine_contract.as_ref().unwrap(),
+            memory_size,
+            manifest.vp_count,
         )
         .unwrap();
+        assert_eq!(
+            validate_restore_memory_target(&manifest, capacity).unwrap(),
+            expansion
+        );
+    }
+
+    fn canonical_worker_platform_command_line(processor_count: u32) -> String {
+        worker_platform_command_line(processor_count, &[])
+    }
+
+    /// Returns the worker's effective platform command line with the caller's
+    /// `user_args`, such as `--cmdline maxcpus=1`, after the sandbox tokens.
+    fn worker_platform_command_line(processor_count: u32, user_args: &[&str]) -> String {
+        let mut args = vec![
+            "nvx_sandbox=1".to_owned(),
+            "nvx_config=0xd0010000,65536".to_owned(),
+        ];
+        args.extend(user_args.iter().map(|arg| (*arg).to_owned()));
+        let mut command_line =
+            openvmm_defs::microvm::build_microvm_control_command_line(&args, true).unwrap();
         openvmm_defs::microvm::append_microvm_processor_limit(&mut command_line, processor_count)
             .unwrap();
         command_line.push_str(" nvx_snapshot_tier=platform");
         openvmm_defs::microvm::append_microvm_virtio_discovery(
             &mut command_line,
             None,
-            false,
             &[],
             true,
             true,
@@ -4184,7 +4331,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_v2_snapshot_tier_contract_is_canonical() {
+    fn snapshot_tier_contract_is_canonical() {
         let scratch = vec![0x5a; 512];
         let mut manifest = paired_scratch_manifest(&scratch);
         validate_manifest_contents(&manifest).unwrap();
@@ -4275,6 +4422,33 @@ mod tests {
     }
 
     #[test]
+    fn sha256_block_identities_ask_for_a_recapture() {
+        // An earlier OpenVMM identified the bound blocks of a snapshot by the
+        // SHA-256 of their content by default; one block is enough.
+        for (retired, role) in [(&[0, 1][..], "distro"), (&[1][..], "scratch")] {
+            let mut manifest = paired_scratch_manifest(&[0x5a; 512]);
+            let contract = manifest.machine_contract.as_mut().unwrap();
+            for &index in retired {
+                let block = &mut contract.microvm_sandbox_blocks[index];
+                block.identity_kind = "sha256".to_owned();
+                block.identity = vec![0x22; 32];
+            }
+            let error = validate_machine_contract_shape(
+                manifest.machine_contract.as_ref().unwrap(),
+                manifest.memory_size_bytes,
+                manifest.vp_count,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "snapshot sandbox block '{role}' is identified by the SHA-256 of its content, which OpenVMM no longer verifies; recapture the snapshot with a storage generation"
+                )
+            );
+        }
+    }
+
+    #[test]
     fn platform_snapshot_rejects_tenant_command_line() {
         let scratch = vec![0x5a; 512];
         let mut manifest = paired_scratch_manifest(&scratch);
@@ -4359,6 +4533,104 @@ mod tests {
         );
     }
 
+    /// Returns a platform snapshot with `capacity` VPs whose capture booted
+    /// with `maxcpus={boot_online}`, as the capture records it.
+    fn platform_snapshot_with_boot_online(capacity: u32, boot_online: u32) -> SnapshotManifest {
+        let mut manifest = paired_scratch_manifest(&[0x5a; 512]);
+        manifest.vp_count = capacity;
+        manifest.machine_contract.as_mut().unwrap().topology =
+            microvm_snapshot_topology(capacity).unwrap();
+        make_platform_snapshot(&mut manifest);
+        let contract = manifest.machine_contract.as_mut().unwrap();
+        // A platform capture's fresh scratch carries no restore mode.
+        contract
+            .microvm_sandbox_blocks
+            .last_mut()
+            .unwrap()
+            .restore_mode
+            .clear();
+        contract.set_effective_command_line(worker_platform_command_line(
+            capacity,
+            &[&format!("maxcpus={boot_online}")],
+        ));
+        contract.boot_online_vp_count = boot_online;
+        manifest
+    }
+
+    #[test]
+    fn platform_snapshot_accepts_restore_time_vp_activation() {
+        assert!(platform_command_line_token_is_invariant("maxcpus=1"));
+        let manifest = platform_snapshot_with_boot_online(4, 1);
+        let contract = manifest.machine_contract.as_ref().unwrap();
+        assert!(
+            contract
+                .effective_command_line
+                .split_ascii_whitespace()
+                .any(|token| token == "nr_cpus=4")
+        );
+        validate_manifest_contents(&manifest).unwrap();
+        validate_machine_contract_shape(contract, manifest.memory_size_bytes, manifest.vp_count)
+            .unwrap();
+        assert_eq!(contract.boot_online_vp_count, 1);
+
+        for target in [1, 2, 4] {
+            validate_restore_online_vp_count(&manifest, target).unwrap();
+        }
+        for (target, expected) in [
+            (0, "is not supported"),
+            (3, "is not supported"),
+            (8, "exceeds VP capacity 4"),
+        ] {
+            let error = validate_restore_online_vp_count(&manifest, target).unwrap_err();
+            assert!(error.to_string().contains(expected), "{target}: {error:#}");
+        }
+
+        // A platform capture without the opt-in still refuses a target.
+        let mut manifest = paired_scratch_manifest(&[0x5a; 512]);
+        manifest.vp_count = 4;
+        manifest.machine_contract.as_mut().unwrap().topology =
+            microvm_snapshot_topology(4).unwrap();
+        make_platform_snapshot(&mut manifest);
+        validate_manifest_contents(&manifest).unwrap();
+        let error = validate_restore_online_vp_count(&manifest, 4).unwrap_err();
+        assert!(error.to_string().contains("does not declare"), "{error:#}");
+    }
+
+    #[test]
+    fn platform_snapshot_rejects_noncanonical_boot_online_count() {
+        const MISMATCH: &str = "boot-online processor count does not match its machine contract";
+        let cases: [(&[&str], u32, &str); 8] = [
+            (
+                &["maxcpus=1", "maxcpus=1"],
+                1,
+                "duplicate boot-online processor counts",
+            ),
+            (&["maxcpus=01"], 1, MISMATCH),
+            (&["maxcpus=+1"], 1, MISMATCH),
+            (&["maxcpus=2"], 1, MISMATCH),
+            (&["maxcpus=1"], 0, MISMATCH),
+            (&[], 1, MISMATCH),
+            (
+                &["maxcpus=3"],
+                3,
+                "does not support a boot-online count of 3",
+            ),
+            (
+                &["maxcpus=8"],
+                8,
+                "boot-online count 8 exceeds VP capacity 4",
+            ),
+        ];
+        for (user_args, boot_online, expected) in cases {
+            let mut manifest = platform_snapshot_with_boot_online(4, 1);
+            let contract = manifest.machine_contract.as_mut().unwrap();
+            contract.set_effective_command_line(worker_platform_command_line(4, user_args));
+            contract.boot_online_vp_count = boot_online;
+            let error = format!("{:#}", validate_manifest_contents(&manifest).unwrap_err());
+            assert!(error.contains(expected), "{user_args:?}: {error}");
+        }
+    }
+
     #[test]
     fn platform_snapshot_accepts_worker_effective_canonical_command_line() {
         let scratch = vec![0x5a; 512];
@@ -4374,10 +4646,11 @@ mod tests {
             "earlycon=xe9 console=hvc1 reboot=t panic=-1 \
                   nvx_sandbox=1 nvx_config=0xd0010000,65536 nr_cpus=2 \
                  nvx_snapshot_tier=platform \
-                 virtio_mmio.device=0x1000@0xd0002000:7 \
-                 virtio_mmio.device=0x1000@0xd0003000:4 \
-                 virtio_mmio.device=0x1000@0xd0006000:11 \
-             virtio_mmio.device=0x1000@0xd0007000:3 \
+                 virtio_mmio.device=0x1000@0xd0001000:17 \
+                 virtio_mmio.device=0x1000@0xd0002000:18 \
+                 virtio_mmio.device=0x1000@0xd0003000:19 \
+                 virtio_mmio.device=0x1000@0xd0006000:22 \
+             virtio_mmio.device=0x1000@0xd0007000:23 \
              nvx_control_tty=hvc2"
         );
         validate_manifest_contents(&manifest).unwrap();
@@ -4437,8 +4710,208 @@ mod tests {
         }
     }
 
+    /// Returns a platform snapshot whose capture booted with `user_args`
+    /// after the sandbox tokens, as the worker records its command line.
+    fn platform_snapshot_with(user_args: &[&str]) -> SnapshotManifest {
+        let mut manifest = paired_scratch_manifest(&[0x5a; 512]);
+        make_platform_snapshot(&mut manifest);
+        let contract = manifest.machine_contract.as_mut().unwrap();
+        // A platform capture's fresh scratch carries no restore mode.
+        contract
+            .microvm_sandbox_blocks
+            .last_mut()
+            .unwrap()
+            .restore_mode
+            .clear();
+        let processor_count = u32::try_from(contract.topology.apic_ids.len()).unwrap();
+        contract
+            .set_effective_command_line(worker_platform_command_line(processor_count, user_args));
+        manifest
+    }
+
+    /// Publishes `manifest`, with zeroed memory, as the snapshot `snap` in
+    /// `parent`, and returns its path.
+    fn publish_in(
+        parent: &Path,
+        manifest: &SnapshotManifest,
+    ) -> Result<std::path::PathBuf, super::super::publish::SnapshotWriteError> {
+        let memory = parent.join("memory.bin");
+        std::fs::write(&memory, vec![0_u8; manifest.memory_size_bytes as usize]).unwrap();
+        let snap_dir = parent.join("snap");
+        super::super::publish::write_snapshot(&snap_dir, manifest, b"state", &memory)?;
+        Ok(snap_dir)
+    }
+
+    /// The kernel tuning parameters that a platform snapshot's command line
+    /// may carry.
+    fn kernel_tuning_parameters() -> Vec<String> {
+        let mut parameters = [
+            "mitigations=off",
+            "mitigations=auto",
+            "mitigations=auto,nosmt",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        parameters.extend(["no_timer_check", "quiet"].map(str::to_owned));
+        parameters.extend((0..=7).map(|level| format!("loglevel={level}")));
+        parameters
+    }
+
     #[test]
-    fn abi_v2_contract_rejects_scratch_without_a_lower_layer() {
+    fn platform_snapshot_carries_kernel_tuning_parameters_through_publish_and_restore() {
+        let parameters = kernel_tuning_parameters();
+        for parameter in &parameters {
+            assert!(
+                platform_command_line_token_is_invariant(parameter),
+                "{parameter}"
+            );
+        }
+        // Each parameter alone, then one of each after the boot-online count,
+        // as a template that boots as its cold sandboxes do passes them.
+        let mut cases = parameters
+            .iter()
+            .map(|parameter| (vec![parameter.as_str()], 0))
+            .collect::<Vec<_>>();
+        cases.push((
+            vec![
+                "maxcpus=1",
+                "mitigations=auto,nosmt",
+                "no_timer_check",
+                "quiet",
+                "loglevel=0",
+            ],
+            1,
+        ));
+        for (user_args, boot_online) in cases {
+            let mut manifest = platform_snapshot_with(&user_args);
+            manifest
+                .machine_contract
+                .as_mut()
+                .unwrap()
+                .boot_online_vp_count = boot_online;
+            let dir = tempfile::tempdir().unwrap();
+            let snap_dir = publish_in(dir.path(), &manifest)
+                .unwrap_or_else(|error| panic!("{user_args:?}: {error:#}"));
+            let opened = super::super::restore::OpenedSnapshot::open(&snap_dir)
+                .unwrap_or_else(|error| panic!("{user_args:?}: {error:#}"));
+            let command_line = &opened
+                .manifest()
+                .machine_contract
+                .as_ref()
+                .unwrap()
+                .effective_command_line;
+            assert_eq!(
+                command_line,
+                &manifest
+                    .machine_contract
+                    .as_ref()
+                    .unwrap()
+                    .effective_command_line
+            );
+            let tokens = command_line.split_ascii_whitespace().collect::<Vec<_>>();
+            for token in &user_args {
+                assert_eq!(
+                    tokens.iter().filter(|found| *found == token).count(),
+                    1,
+                    "{token} in {command_line}"
+                );
+            }
+            super::super::restore::claim_snapshot_for_restore(&snap_dir, opened.manifest())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn platform_snapshot_refuses_repeated_or_other_kernel_tuning_at_publish_and_restore() {
+        const DUPLICATE: &str = "platform snapshot command line contains duplicate kernel \
+                                 tuning parameter";
+        const UNSUPPORTED: &str =
+            "platform snapshot command line contains tenant or unsupported configuration";
+        let mut cases: Vec<(Vec<&str>, String)> = Vec::new();
+        for (user_args, parameter) in [
+            (&["quiet", "quiet"][..], "quiet"),
+            (&["no_timer_check", "no_timer_check"][..], "no_timer_check"),
+            (&["mitigations=off", "mitigations=off"][..], "mitigations"),
+            (&["mitigations=off", "mitigations=auto"][..], "mitigations"),
+            (
+                &["mitigations=auto,nosmt", "mitigations=off"][..],
+                "mitigations",
+            ),
+            (&["loglevel=0", "loglevel=7"][..], "loglevel"),
+            (&["loglevel=3", "quiet", "loglevel=3"][..], "loglevel"),
+        ] {
+            cases.push((user_args.to_vec(), format!("{DUPLICATE} '{parameter}'")));
+        }
+        for token in [
+            // `mitigations=` with another value.
+            "mitigations=on",
+            "mitigations=",
+            "mitigations",
+            "mitigations=Off",
+            "mitigations=auto,nosmt,off",
+            "mitigations=nosmt",
+            // Log levels outside 0 to 7.
+            "loglevel=8",
+            "loglevel=-1",
+            "loglevel=07",
+            "loglevel=",
+            "loglevel",
+            // The parameters that take no value, with one.
+            "quiet=1",
+            "no_timer_check=1",
+            // The kernel takes a dash in a name for an underscore, but the
+            // command line holds the canonical spelling alone.
+            "no-timer-check",
+            // Unknown tokens.
+            "nokaslr",
+            "debug",
+            "init=/bin/sh",
+        ] {
+            cases.push((vec![token], UNSUPPORTED.to_owned()));
+        }
+        // A token outside the set stays refused beside the admitted one.
+        cases.push((
+            vec!["mitigations=off", "mitigations=on"],
+            UNSUPPORTED.to_owned(),
+        ));
+        for (user_args, expected) in cases {
+            let manifest = platform_snapshot_with(&user_args);
+            let error = format!("{:#}", validate_manifest_contents(&manifest).unwrap_err());
+            assert_eq!(error, expected, "{user_args:?}");
+
+            // Publication refuses it, and publishes nothing.
+            let dir = tempfile::tempdir().unwrap();
+            let error = publish_in(dir.path(), &manifest).unwrap_err();
+            assert!(error.is_rollback_safe(), "{user_args:?}: {error:#}");
+            assert_eq!(format!("{error:#}"), expected, "{user_args:?}");
+            assert!(!dir.path().join("snap").exists(), "{user_args:?}");
+
+            // Restore refuses it in a snapshot whose manifest records it, and
+            // leaves the snapshot as it is.
+            let snap_dir = publish_in(dir.path(), &platform_snapshot_with(&[])).unwrap();
+            let mut recorded = super::super::restore::read_snapshot_manifest(&snap_dir).unwrap();
+            recorded.machine_contract = manifest.machine_contract.clone();
+            let encoded = mesh::payload::encode(recorded.clone());
+            let manifest_path = snap_dir.join(super::super::format::MANIFEST_FILE_NAME);
+            std::fs::write(&manifest_path, &encoded).unwrap();
+            for error in [
+                super::super::restore::OpenedSnapshot::open(&snap_dir)
+                    .err()
+                    .unwrap(),
+                super::super::restore::read_snapshot_manifest(&snap_dir)
+                    .err()
+                    .unwrap(),
+                super::super::restore::claim_snapshot_for_restore(&snap_dir, &recorded)
+                    .unwrap_err(),
+            ] {
+                assert_eq!(format!("{error:#}"), expected, "{user_args:?}");
+            }
+            assert_eq!(std::fs::read(&manifest_path).unwrap(), encoded);
+        }
+    }
+
+    #[test]
+    fn contract_rejects_scratch_without_a_lower_layer() {
         let scratch = vec![0x5a_u8; 1024];
         let mut manifest = paired_scratch_manifest(&scratch);
         manifest
@@ -4453,7 +4926,51 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("one to three layers and scratch")
+                .contains("must contain a distro layer and scratch")
         );
+    }
+
+    #[test]
+    fn contract_rejects_unknown_sandbox_block_roles() {
+        let scratch = vec![0x5a_u8; 1024];
+        for role in ["runtime", "custom"] {
+            // In place of the distro layer.
+            let mut manifest = paired_scratch_manifest(&scratch);
+            manifest
+                .machine_contract
+                .as_mut()
+                .unwrap()
+                .microvm_sandbox_blocks[0]
+                .role = role.to_owned();
+            let contract = manifest.machine_contract.clone().unwrap();
+            let error = validate_microvm_machine_contract(&manifest, &contract)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!(
+                    "snapshot sandbox block role '{role}' is unsupported"
+                )),
+                "{error}"
+            );
+
+            // Above the distro layer.
+            let mut manifest = paired_scratch_manifest(&scratch);
+            let blocks = &mut manifest
+                .machine_contract
+                .as_mut()
+                .unwrap()
+                .microvm_sandbox_blocks;
+            let mut layer = blocks[0].clone();
+            layer.role = role.to_owned();
+            blocks.insert(1, layer);
+            let contract = manifest.machine_contract.clone().unwrap();
+            let error = validate_microvm_machine_contract(&manifest, &contract)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("must contain a distro layer and scratch"),
+                "{error}"
+            );
+        }
     }
 }

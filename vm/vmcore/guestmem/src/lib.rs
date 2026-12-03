@@ -66,6 +66,10 @@ struct NotMapped;
 #[error("page inaccessible in bitmap")]
 struct BitmapFailure;
 
+#[derive(Debug, Error)]
+#[error("address outside the ranges that this view admits")]
+struct NotAdmitted;
+
 /// A trait for a guest memory backing that is fully available via a virtual
 /// address mapping, as opposed to the fallback functions such as
 /// [`GuestMemoryAccess::read_fallback`].
@@ -457,16 +461,21 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     /// or permission changes until they are unlocked.
     ///
     /// Returns a boolean indicating whether unlocking is required.
-    fn lock_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+    fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
         let _ = gpns;
         Ok(false)
+    }
+
+    /// Locks guest pages for direct access by usermode.
+    fn lock_user_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        self.lock_kernel_gpns(gpns)
     }
 
     /// Unlocks the specified guest physical pages (GPNs) after exclusive access.
     ///
     /// Panics if asked to unlock a page that was not previously locked. The
     /// caller must ensure that the given slice has the same ordering as the
-    /// one passed to `lock_gpns`.
+    /// one passed to `lock_kernel_gpns` or `lock_user_gpns`.
     fn unlock_gpns(&self, gpns: &[u64]) {
         let _ = gpns;
     }
@@ -481,7 +490,7 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     }
 
     /// Returns whether this backing supports locking pages via
-    /// [`lock_gpns`](Self::lock_gpns).
+    /// [`lock_kernel_gpns`](Self::lock_kernel_gpns).
     ///
     /// Locking requires a stable host mapping (see
     /// [`mapping`](Self::mapping)), so the default returns whether a mapping
@@ -492,8 +501,13 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     ///
     /// This is authoritative: when it returns `false`, the corresponding
     /// [`GuestMemory`] locking APIs fail without invoking
-    /// [`lock_gpns`](Self::lock_gpns).
-    fn supports_locking(&self) -> bool {
+    /// [`lock_kernel_gpns`](Self::lock_kernel_gpns).
+    fn supports_kernel_lock(&self) -> bool {
+        self.mapping().is_some()
+    }
+
+    /// Returns whether pages can be locked for direct access by usermode.
+    fn supports_user_lock(&self) -> bool {
         self.mapping().is_some()
     }
 }
@@ -543,7 +557,9 @@ trait DynGuestMemoryAccess: 'static + Send + Sync + Any {
 
     fn expose_va(&self, address: u64, len: u64) -> Result<(), GuestMemoryBackingError>;
 
-    fn lock_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError>;
+    fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError>;
+
+    fn lock_user_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError>;
 
     fn unlock_gpns(&self, gpns: &[u64]);
 
@@ -607,8 +623,12 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for T {
         self.expose_va(address, len)
     }
 
-    fn lock_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
-        self.lock_gpns(gpns)
+    fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        self.lock_kernel_gpns(gpns)
+    }
+
+    fn lock_user_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        self.lock_user_gpns(gpns)
     }
 
     fn unlock_gpns(&self, gpns: &[u64]) {
@@ -724,6 +744,26 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
     fn sharing(&self) -> Option<GuestMemorySharing> {
         self.as_ref().sharing()
     }
+
+    fn supports_kernel_lock(&self) -> bool {
+        self.as_ref().supports_kernel_lock()
+    }
+
+    fn supports_user_lock(&self) -> bool {
+        self.as_ref().supports_user_lock()
+    }
+
+    fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        self.as_ref().lock_kernel_gpns(gpns)
+    }
+
+    fn lock_user_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        self.as_ref().lock_user_gpns(gpns)
+    }
+
+    fn unlock_gpns(&self, gpns: &[u64]) {
+        self.as_ref().unlock_gpns(gpns)
+    }
 }
 
 // SAFETY: the allocation will stay valid for the lifetime of the object.
@@ -743,6 +783,8 @@ struct GuestMemoryAccessRange {
     offset: u64,
     len: u64,
     region: usize,
+    /// Every enclosing subrange must start on a page boundary for page locks.
+    lockable: bool,
 }
 
 impl GuestMemoryAccessRange {
@@ -757,10 +799,34 @@ impl GuestMemoryAccessRange {
             ))
         }
     }
+
+    fn translate_gpns(&self, gpns: &[u64]) -> Result<Vec<u64>, GuestMemoryBackingError> {
+        // GPNs are relative to this subrange. Convert them to the backing's
+        // page numbers before calling its lock or unlock methods.
+        // Check each full page; the lock probe checks only its first byte.
+        if !self.lockable {
+            return Err(GuestMemoryBackingError::other(self.offset, NotLockable));
+        }
+        gpns.iter()
+            .map(|&gpn| {
+                let address = gpn_to_gpa(gpn).map_err(GuestMemoryBackingError::gpn)?;
+                Ok(self.adjust_range(address, PAGE_SIZE64)? / PAGE_SIZE64)
+            })
+            .collect()
+    }
 }
 
 // SAFETY: `mapping()` is guaranteed to be valid for the lifetime of the object.
 unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
+    // A mapped subrange must not regain locking denied by its parent.
+    fn supports_kernel_lock(&self) -> bool {
+        self.lockable && self.base.supports_kernel_lock
+    }
+
+    fn supports_user_lock(&self) -> bool {
+        self.lockable && self.base.supports_user_lock
+    }
+
     fn mapping(&self) -> Option<NonNull<u8>> {
         let region = &self.base.regions[self.region];
         region.mapping.and_then(|mapping| {
@@ -811,6 +877,7 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
                 offset: address,
                 len,
                 region: self.region,
+                lockable: self.lockable && offset.is_multiple_of(PAGE_SIZE64),
             },
         )))
     }
@@ -884,6 +951,22 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
         let region = &self.base.regions[self.region];
         Some(region.base_iova? + (self.offset & self.base.region_def.region_mask))
     }
+
+    // Let the backing prevent permission changes while these pages are locked.
+    fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        self.base.imp.lock_kernel_gpns(&self.translate_gpns(gpns)?)
+    }
+
+    fn lock_user_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        self.base.imp.lock_user_gpns(&self.translate_gpns(gpns)?)
+    }
+
+    fn unlock_gpns(&self, gpns: &[u64]) {
+        let gpns = self
+            .translate_gpns(gpns)
+            .expect("previously locked subrange pages must remain valid");
+        self.base.imp.unlock_gpns(&gpns);
+    }
 }
 
 /// Create a default guest memory subrange that verifies range limits and calls
@@ -902,8 +985,149 @@ fn create_memory_subrange(
             offset,
             len,
             region,
+            lockable: offset.is_multiple_of(PAGE_SIZE64),
         },
     ))
+}
+
+/// A hook that a [restricted](GuestMemory::restrict) view calls with the
+/// address and length of each access that it refuses.
+pub type RefusalHook = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+/// An error returned by [`GuestMemory::restrict`].
+#[derive(Debug, Error)]
+pub enum RestrictError {
+    /// A range does not begin and end on page boundaries.
+    #[error("range {0:#x?} does not begin and end on page boundaries")]
+    Unaligned(Range<u64>),
+    /// The memory is already a restricted view.
+    #[error("the memory is already a restricted view")]
+    AlreadyRestricted,
+}
+
+/// The ranges that a restricted view admits.
+struct Restriction {
+    /// Sorted, disjoint, nonadjacent, nonempty, page-aligned ranges.
+    ranges: Box<[Range<u64>]>,
+    on_refused: Option<RefusalHook>,
+}
+
+impl Restriction {
+    fn admits(&self, gpa: u64, len: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = gpa.checked_add(len) else {
+            return false;
+        };
+        // Only the last range that begins at or below `gpa` can hold the
+        // access.
+        let i = self.ranges.partition_point(|range| range.start <= gpa);
+        i > 0 && end <= self.ranges[i - 1].end
+    }
+
+    fn check(&self, gpa: u64, len: u64) -> Result<(), GuestMemoryBackingError> {
+        if self.admits(gpa, len) {
+            return Ok(());
+        }
+        if let Some(on_refused) = &self.on_refused {
+            on_refused(gpa, len);
+        }
+        Err(GuestMemoryBackingError::new(
+            GuestMemoryErrorKind::OutOfRange,
+            gpa,
+            NotAdmitted,
+        ))
+    }
+}
+
+/// The backing of a restricted view, which is the backing of the memory that
+/// it restricts.
+///
+/// The view shares that memory's regions, and so its mappings, and keeps the
+/// memory alive. [`GuestMemoryInner::region`] applies the restriction before
+/// an access reaches a mapping or this backing.
+struct RestrictedAccess {
+    base: Arc<GuestMemoryInner>,
+}
+
+impl DynGuestMemoryAccess for RestrictedAccess {
+    fn subrange(
+        &self,
+        _offset: u64,
+        _len: u64,
+        _allow_preemptive_locking: bool,
+    ) -> Result<Option<GuestMemory>, GuestMemoryBackingError> {
+        // The default subrange applies the restriction, which a subrange of
+        // the base memory would bypass.
+        Ok(None)
+    }
+
+    fn page_fault(
+        &self,
+        address: u64,
+        len: usize,
+        write: bool,
+        bitmap_failure: bool,
+    ) -> PageFaultAction {
+        self.base
+            .imp
+            .page_fault(address, len, write, bitmap_failure)
+    }
+
+    unsafe fn read_fallback(
+        &self,
+        addr: u64,
+        dest: *mut u8,
+        len: usize,
+    ) -> Result<(), GuestMemoryBackingError> {
+        // SAFETY: guaranteed by caller.
+        unsafe { self.base.imp.read_fallback(addr, dest, len) }
+    }
+
+    unsafe fn write_fallback(
+        &self,
+        addr: u64,
+        src: *const u8,
+        len: usize,
+    ) -> Result<(), GuestMemoryBackingError> {
+        // SAFETY: guaranteed by caller.
+        unsafe { self.base.imp.write_fallback(addr, src, len) }
+    }
+
+    fn fill_fallback(&self, addr: u64, val: u8, len: usize) -> Result<(), GuestMemoryBackingError> {
+        self.base.imp.fill_fallback(addr, val, len)
+    }
+
+    fn compare_exchange_fallback(
+        &self,
+        addr: u64,
+        current: &mut [u8],
+        new: &[u8],
+    ) -> Result<bool, GuestMemoryBackingError> {
+        self.base.imp.compare_exchange_fallback(addr, current, new)
+    }
+
+    fn expose_va(&self, address: u64, len: u64) -> Result<(), GuestMemoryBackingError> {
+        self.base.imp.expose_va(address, len)
+    }
+
+    fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        self.base.imp.lock_kernel_gpns(gpns)
+    }
+
+    fn lock_user_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        self.base.imp.lock_user_gpns(gpns)
+    }
+
+    fn unlock_gpns(&self, gpns: &[u64]) {
+        self.base.imp.unlock_gpns(gpns)
+    }
+
+    fn sharing(&self) -> Option<GuestMemorySharing> {
+        // Sharing would expose all of the base memory.
+        None
+    }
 }
 
 struct MultiRegionGuestMemoryAccess<T> {
@@ -995,11 +1219,20 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
         }
     }
 
-    fn lock_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+    fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
         let mut ret = false;
         for gpn in gpns {
             let (region, offset_in_region) = self.region(gpn * PAGE_SIZE64, PAGE_SIZE64)?;
-            ret |= region.lock_gpns(&[offset_in_region / PAGE_SIZE64])?;
+            ret |= region.lock_kernel_gpns(&[offset_in_region / PAGE_SIZE64])?;
+        }
+        Ok(ret)
+    }
+
+    fn lock_user_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        let mut ret = false;
+        for gpn in gpns {
+            let (region, offset_in_region) = self.region(gpn * PAGE_SIZE64, PAGE_SIZE64)?;
+            ret |= region.lock_user_gpns(&[offset_in_region / PAGE_SIZE64])?;
         }
         Ok(ret)
     }
@@ -1037,9 +1270,11 @@ struct GuestMemoryInner<T: ?Sized = dyn DynGuestMemoryAccess> {
     regions: Vec<MemoryRegion>,
     debug_name: Arc<str>,
     allocated: bool,
-    /// Cached result of [`GuestMemoryAccess::supports_locking`], since it is
-    /// queried on hot zero-copy paths and never changes for a given backing.
-    supports_locking: bool,
+    /// Cached backing capabilities for hot zero-copy paths.
+    supports_kernel_lock: bool,
+    supports_user_lock: bool,
+    /// The ranges that a [restricted](GuestMemory::restrict) view admits.
+    restriction: Option<Restriction>,
     imp: T,
 }
 
@@ -1048,6 +1283,13 @@ impl<T: ?Sized> Debug for GuestMemoryInner<T> {
         f.debug_struct("GuestMemoryInner")
             .field("region_def", &self.region_def)
             .field("regions", &self.regions)
+            .field(
+                "admitted",
+                &self
+                    .restriction
+                    .as_ref()
+                    .map(|restriction| &restriction.ranges),
+            )
             .finish()
     }
 }
@@ -1182,9 +1424,13 @@ unsafe impl GuestMemoryAccess for Empty {
         0
     }
 
-    fn supports_locking(&self) -> bool {
+    fn supports_kernel_lock(&self) -> bool {
         // This implementation trivially supports locking since there are no
         // pages to lock.
+        true
+    }
+
+    fn supports_user_lock(&self) -> bool {
         true
     }
 }
@@ -1238,7 +1484,8 @@ impl GuestMemory {
 
     fn new_inner(debug_name: Arc<str>, imp: impl GuestMemoryAccess, allocated: bool) -> Self {
         let regions = vec![MemoryRegion::new(&imp)];
-        let supports_locking = imp.supports_locking();
+        let supports_kernel_lock = imp.supports_kernel_lock();
+        let supports_user_lock = imp.supports_user_lock();
         Self {
             inner: Arc::new(GuestMemoryInner {
                 imp,
@@ -1250,7 +1497,9 @@ impl GuestMemory {
                 },
                 regions,
                 allocated,
-                supports_locking,
+                supports_kernel_lock,
+                supports_user_lock,
+                restriction: None,
             }),
         }
     }
@@ -1321,11 +1570,14 @@ impl GuestMemory {
         };
 
         imps.resize_with(region_count, || None);
-        // Locking is only supported if every backing region supports it.
-        let supports_locking = imps
+        let supports_kernel_lock = imps
             .iter()
             .flatten()
-            .all(GuestMemoryAccess::supports_locking);
+            .all(GuestMemoryAccess::supports_kernel_lock);
+        let supports_user_lock = imps
+            .iter()
+            .flatten()
+            .all(GuestMemoryAccess::supports_user_lock);
         let imp = MultiRegionGuestMemoryAccess { imps, region_def };
 
         let inner = GuestMemoryInner {
@@ -1334,7 +1586,9 @@ impl GuestMemory {
             regions,
             imp,
             allocated: false,
-            supports_locking,
+            supports_kernel_lock,
+            supports_user_lock,
+            restriction: None,
         };
 
         Ok(Self {
@@ -1456,11 +1710,89 @@ impl GuestMemory {
         self.subrange(offset, len, true)
     }
 
+    /// Returns a view of this memory that admits only the accesses that lie
+    /// wholly inside one of `ranges`.
+    ///
+    /// The view refuses any other access before it touches memory: the access
+    /// fails with [`GuestMemoryErrorKind::OutOfRange`], and the view calls
+    /// `on_refused`, if set, with the address and length of the access. Every
+    /// access path of the view and of its subranges applies the restriction,
+    /// including page locks, so a holder of the view reaches no memory outside
+    /// `ranges`. The view shares the mappings of this memory, so an admitted
+    /// access takes the same path that it takes through this memory.
+    ///
+    /// The view admits the union of `ranges`, which may be unsorted, overlap,
+    /// or abut. Each range must begin and end on a page boundary, because a
+    /// page lock admits a page by its first byte. Empty ranges are ignored.
+    pub fn restrict(
+        &self,
+        ranges: impl IntoIterator<Item = Range<u64>>,
+        on_refused: Option<RefusalHook>,
+    ) -> Result<GuestMemory, RestrictError> {
+        if self.inner.restriction.is_some() {
+            return Err(RestrictError::AlreadyRestricted);
+        }
+        let mut ranges: Vec<_> = ranges
+            .into_iter()
+            .filter(|range| !range.is_empty())
+            .collect();
+        if let Some(range) = ranges
+            .iter()
+            .find(|range| (range.start | range.end) % PAGE_SIZE64 != 0)
+        {
+            return Err(RestrictError::Unaligned(range.clone()));
+        }
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut admitted: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            match admitted.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => admitted.push(range),
+            }
+        }
+
+        let base = &self.inner;
+        Ok(GuestMemory {
+            inner: Arc::new(GuestMemoryInner {
+                region_def: base.region_def,
+                regions: base.regions.clone(),
+                debug_name: base.debug_name.clone(),
+                allocated: false,
+                supports_kernel_lock: base.supports_kernel_lock,
+                supports_user_lock: base.supports_user_lock,
+                restriction: Some(Restriction {
+                    ranges: admitted.into(),
+                    on_refused,
+                }),
+                imp: RestrictedAccess { base: base.clone() },
+            }),
+        })
+    }
+
+    /// Checks that this memory admits an access to `gpa..gpa + len`, without
+    /// touching memory.
+    ///
+    /// Only a [restricted](Self::restrict) view refuses a range, as it would
+    /// refuse an access to it, including the call to its refusal hook. The
+    /// check does not tell whether memory backs the range, which the access
+    /// itself checks.
+    pub fn check_admitted(&self, gpa: u64, len: u64) -> Result<(), GuestMemoryError> {
+        let Some(restriction) = &self.inner.restriction else {
+            return Ok(());
+        };
+        self.with_op(Some((gpa, len)), GuestMemoryOperation::Probe, || {
+            restriction.check(gpa, len)
+        })
+    }
+
     /// Returns the mapping for all of guest memory.
     ///
-    /// Returns `None` if there is more than one region or if the memory is not
-    /// mapped.
+    /// Returns `None` if there is more than one region, if the memory is not
+    /// mapped, or if the memory is a [restricted](Self::restrict) view.
     pub fn full_mapping(&self) -> Option<(*mut u8, usize)> {
+        if self.inner.restriction.is_some() {
+            return None;
+        }
         if let [region] = self.inner.regions.as_slice() {
             #[cfg(feature = "bitmap")]
             if region.bitmaps.is_some() {
@@ -1488,15 +1820,20 @@ impl GuestMemory {
     }
 
     /// Returns whether this memory supports locking pages via
-    /// [`lock_gpns`](Self::lock_gpns) and [`lock_range`](Self::lock_range).
+    /// [`lock_kernel_gpns`](Self::lock_kernel_gpns) and [`lock_range`](Self::lock_range).
     ///
     /// Memory behind an emulated IOMMU has no stable host mapping and cannot
     /// be locked; zero-copy callers should check this and fall back to a
     /// copying path when it returns `false`. This is authoritative: when it
-    /// returns `false`, [`lock_gpns`](Self::lock_gpns) and
+    /// returns `false`, [`lock_kernel_gpns`](Self::lock_kernel_gpns) and
     /// [`lock_range`](Self::lock_range) fail with a `NotLockable` error.
-    pub fn supports_locking(&self) -> bool {
-        self.inner.supports_locking
+    pub fn supports_kernel_lock(&self) -> bool {
+        self.inner.supports_kernel_lock
+    }
+
+    /// Returns whether this view can lock pages for direct access by usermode.
+    pub fn supports_user_lock(&self) -> bool {
+        self.inner.supports_user_lock
     }
 
     /// Gets a pointer to the VA range for `gpa..gpa+len`.
@@ -1566,24 +1903,30 @@ impl GuestMemory {
             loop {
                 match f(&mut param, mapping) {
                     Ok(t) => return Ok(t),
-                    Err(fault) => {
-                        match self.inner.imp.page_fault(
-                            gpa + fault.offset() as u64,
-                            len - fault.offset(),
-                            access_type == AccessType::Write,
-                            false,
-                        ) {
-                            PageFaultAction::Fail(err) => {
-                                return Err(GuestMemoryBackingError::new(
-                                    err.kind,
-                                    gpa + fault.offset() as u64,
-                                    err.err,
-                                ));
-                            }
-                            PageFaultAction::Retry => {}
-                            PageFaultAction::Fallback => return fallback(&mut param),
+                    Err(fault) => match fault.kind() {
+                        trycopy::MemoryErrorKind::UnalignedAtomicAccess
+                        | trycopy::MemoryErrorKind::UnsupportedAtomicAccess => {
+                            return Err(GuestMemoryBackingError::other(gpa, fault));
                         }
-                    }
+                        trycopy::MemoryErrorKind::AccessViolation => {
+                            match self.inner.imp.page_fault(
+                                gpa + fault.offset() as u64,
+                                len - fault.offset(),
+                                access_type == AccessType::Write,
+                                false,
+                            ) {
+                                PageFaultAction::Fail(err) => {
+                                    return Err(GuestMemoryBackingError::new(
+                                        err.kind,
+                                        gpa + fault.offset() as u64,
+                                        err.err,
+                                    ));
+                                }
+                                PageFaultAction::Retry => {}
+                                PageFaultAction::Fallback => return fallback(&mut param),
+                            }
+                        }
+                    },
                 }
             }
         };
@@ -1775,6 +2118,13 @@ impl GuestMemory {
     }
 
     /// Attempts a sequentially-consistent compare exchange of the value at `gpa`.
+    ///
+    /// `T` must be 1, 2, 4, 8, or 16 bytes, with an alignment of at least its
+    /// size.
+    ///
+    /// Direct accesses to unaligned host addresses are supported where the
+    /// platform supports them; otherwise, they return an error.
+    /// On x86_64, direct 16-byte accesses also require CMPXCHG16B support.
     pub fn compare_exchange<T: IntoBytes + FromBytes + Immutable + KnownLayout + Copy>(
         &self,
         gpa: u64,
@@ -1782,7 +2132,7 @@ impl GuestMemory {
         new: T,
     ) -> Result<Result<T, T>, GuestMemoryError> {
         const {
-            assert!(matches!(size_of::<T>(), 1 | 2 | 4 | 8));
+            assert!(matches!(size_of::<T>(), 1 | 2 | 4 | 8 | 16));
             assert!(align_of::<T>() >= size_of::<T>());
         };
         let len = size_of_val(&new);
@@ -1922,7 +2272,7 @@ impl GuestMemory {
     /// meaningless without a mapping (there is nothing to fault in), and not all
     /// backings implement that fallback. Callers must only reach this after
     /// confirming the page is mapped, as the lock path does via
-    /// [`GuestMemory::supports_locking`]. A non-mapping backing therefore fails
+    /// [`GuestMemory::supports_kernel_lock`]. A non-mapping backing therefore fails
     /// with a clear error rather than silently taking an unsupported path.
     fn probe_mapped_page_writable(&self, gpa: u64) -> Result<(), GuestMemoryBackingError> {
         self.run_on_mapping(
@@ -1953,14 +2303,36 @@ impl GuestMemory {
     /// read-only-until-write backing (e.g. Windows soft large pages) is raised
     /// to read-write before the caller writes through the returned pointer,
     /// while a read-only lock (e.g. read-only DMA) only faults for read.
-    pub fn lock_gpns(
+    pub fn lock_kernel_gpns(
+        &self,
+        access: AccessType,
+        gpns: &[u64],
+    ) -> Result<LockedPages, GuestMemoryError> {
+        self.lock_pages(access, true, gpns)
+    }
+
+    /// Locks guest pages for direct access by usermode.
+    pub fn lock_user_gpns(
+        &self,
+        access: AccessType,
+        gpns: &[u64],
+    ) -> Result<UserLockedPages, GuestMemoryError> {
+        self.lock_pages(access, false, gpns).map(UserLockedPages)
+    }
+
+    fn lock_pages(
         &self,
         access: AccessType,
         with_kernel_access: bool,
         gpns: &[u64],
     ) -> Result<LockedPages, GuestMemoryError> {
         self.with_op(None, GuestMemoryOperation::Lock, || {
-            if !self.inner.supports_locking {
+            let supports_locking = if with_kernel_access {
+                self.supports_kernel_lock()
+            } else {
+                self.supports_user_lock()
+            };
+            if !supports_locking {
                 let gpa = gpns.first().map_or(0, |&gpn| gpn.wrapping_mul(PAGE_SIZE64));
                 return Err(GuestMemoryBackingError::other(gpa, NotLockable));
             }
@@ -1970,7 +2342,11 @@ impl GuestMemory {
                 let page = self.probe_page_for_lock(access, with_kernel_access, gpa)?;
                 pages.push(PagePtr(page));
             }
-            let store_gpns = self.inner.imp.lock_gpns(gpns)?;
+            let store_gpns = if with_kernel_access {
+                self.inner.imp.lock_kernel_gpns(gpns)?
+            } else {
+                self.inner.imp.lock_user_gpns(gpns)?
+            };
             Ok(LockedPages {
                 pages: pages.into_boxed_slice(),
                 gpns: store_gpns.then(|| gpns.to_vec().into_boxed_slice()),
@@ -2005,7 +2381,7 @@ impl GuestMemory {
     }
 
     /// Gets a slice of guest memory assuming the memory was already locked via
-    /// [`GuestMemory::lock_gpns`].
+    /// [`GuestMemory::lock_kernel_gpns`].
     ///
     /// This is dangerous--if the pages have not been locked, then it could
     /// cause an access violation or guest memory corruption.
@@ -2147,7 +2523,7 @@ impl GuestMemory {
     ) -> Result<LockedRangeImpl<'a, T>, GuestMemoryError> {
         self.with_op(None, GuestMemoryOperation::Lock, || {
             let gpns = paged_range.gpns();
-            if !self.inner.supports_locking {
+            if !self.supports_kernel_lock() {
                 let gpa = gpns.first().map_or(0, |&gpn| gpn.wrapping_mul(PAGE_SIZE64));
                 return Err(GuestMemoryBackingError::other(gpa, NotLockable));
             }
@@ -2161,7 +2537,7 @@ impl GuestMemory {
                     self.dangerous_access_pre_locked_memory(range.start, range.len() as usize),
                 );
             }
-            let store_gpns = self.inner.imp.lock_gpns(paged_range.gpns())?;
+            let store_gpns = self.inner.imp.lock_kernel_gpns(paged_range.gpns())?;
             Ok(LockedRangeImpl {
                 mem: &self.inner,
                 gpns: store_gpns.then(|| paged_range.gpns().to_vec().into_boxed_slice()),
@@ -2206,6 +2582,9 @@ impl GuestMemoryInner {
         gpa: u64,
         len: u64,
     ) -> Result<(&MemoryRegion, u64, usize), GuestMemoryBackingError> {
+        if let Some(restriction) = &self.restriction {
+            restriction.check(gpa, len)?;
+        }
         let (index, offset) = self.region_def.region(gpa, len)?;
         let region = &self.regions[index];
         if offset + len > region.len {
@@ -2265,6 +2644,17 @@ impl LockedPages {
 impl<'a> AsRef<[&'a Page]> for &'a LockedPages {
     fn as_ref(&self) -> &[&'a Page] {
         self.pages()
+    }
+}
+
+/// Guest pages locked for direct access by usermode.
+#[derive(Debug)]
+pub struct UserLockedPages(LockedPages);
+
+impl UserLockedPages {
+    /// Returns pages for direct access by usermode for the lifetime of this lock.
+    pub fn pages(&self) -> &[&Page] {
+        self.0.pages()
     }
 }
 
@@ -2378,16 +2768,246 @@ pub trait UnmapRom: Send + Sync {
 #[cfg(test)]
 #[expect(clippy::undocumented_unsafe_blocks)]
 mod tests {
+    use crate::AccessType;
     use crate::GuestMemory;
+    use crate::GuestMemoryAccess;
+    use crate::GuestMemoryBackingError;
+    use crate::GuestMemoryError;
     use crate::PAGE_SIZE64;
     use crate::PageFaultAction;
     use crate::PageFaultError;
 
+    use parking_lot::Mutex;
     use sparse_mmap::SparseMapping;
     use std::ptr::NonNull;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use test_with_tracing::test;
     use thiserror::Error;
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum LockOperation {
+        Lock(Vec<u64>),
+        Unlock(Vec<u64>),
+    }
+
+    struct LockMapping {
+        mapping: SparseMapping,
+        lockable: bool,
+        unlock_required: bool,
+        operations: Mutex<Vec<LockOperation>>,
+    }
+
+    impl LockMapping {
+        fn new(size: usize, lockable: bool, unlock_required: bool) -> Self {
+            let mapping = SparseMapping::new(size).unwrap();
+            mapping.alloc(0, size).unwrap();
+            Self {
+                mapping,
+                lockable,
+                unlock_required,
+                operations: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_operations(&self) -> Vec<LockOperation> {
+            std::mem::take(&mut *self.operations.lock())
+        }
+    }
+
+    // SAFETY: the mapping remains allocated for the full reported range.
+    unsafe impl GuestMemoryAccess for LockMapping {
+        fn mapping(&self) -> Option<NonNull<u8>> {
+            NonNull::new(self.mapping.as_ptr().cast())
+        }
+
+        fn max_address(&self) -> u64 {
+            self.mapping.len() as u64
+        }
+
+        fn supports_kernel_lock(&self) -> bool {
+            self.lockable
+        }
+
+        fn supports_user_lock(&self) -> bool {
+            self.lockable
+        }
+
+        fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+            self.operations
+                .lock()
+                .push(LockOperation::Lock(gpns.to_vec()));
+            Ok(self.unlock_required)
+        }
+
+        fn lock_user_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+            GuestMemoryAccess::lock_kernel_gpns(self, gpns)
+        }
+
+        fn unlock_gpns(&self, gpns: &[u64]) {
+            self.operations
+                .lock()
+                .push(LockOperation::Unlock(gpns.to_vec()));
+        }
+    }
+
+    fn lock_pages(
+        memory: &GuestMemory,
+        access: AccessType,
+        kernel: bool,
+        gpns: &[u64],
+    ) -> Result<(), GuestMemoryError> {
+        if kernel {
+            memory.lock_kernel_gpns(access, gpns).map(drop)
+        } else {
+            memory.lock_user_gpns(access, gpns).map(drop)
+        }
+    }
+
+    fn check_locks(memory: &GuestMemory, backing: &LockMapping, gpns: &[u64], expected: &[u64]) {
+        for access in [AccessType::Read, AccessType::Write] {
+            for kernel in [false, true] {
+                lock_pages(memory, access, kernel, gpns).unwrap();
+                let mut operations = vec![LockOperation::Lock(expected.to_vec())];
+                if backing.unlock_required {
+                    operations.push(LockOperation::Unlock(expected.to_vec()));
+                }
+                assert_eq!(backing.take_operations(), operations);
+            }
+        }
+    }
+
+    #[test]
+    fn arc_preserves_locking_support_and_hooks() {
+        for lockable in [false, true] {
+            let backing = Arc::new(LockMapping::new(PAGE_SIZE * 2, lockable, true));
+            let memory = GuestMemory::new("arc-locking", backing.clone());
+            assert_eq!(memory.supports_kernel_lock(), lockable);
+            assert_eq!(memory.supports_user_lock(), lockable);
+            if lockable {
+                check_locks(&memory, &backing, &[1, 0], &[1, 0]);
+            } else {
+                for access in [AccessType::Read, AccessType::Write] {
+                    for kernel in [false, true] {
+                        assert!(lock_pages(&memory, access, kernel, &[0]).is_err());
+                    }
+                }
+                assert!(backing.take_operations().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn subranges_preserve_locking_support() {
+        for lockable in [false, true] {
+            let backing = Arc::new(LockMapping::new(PAGE_SIZE * 4, lockable, true));
+            let memory = GuestMemory::new("subrange-locking", backing.clone());
+            let range = memory
+                .subrange(PAGE_SIZE64, PAGE_SIZE64 * 2, false)
+                .unwrap();
+            let nested = range.subrange(PAGE_SIZE64, PAGE_SIZE64, false).unwrap();
+            for view in [&range, &nested] {
+                assert_eq!(view.supports_kernel_lock(), lockable);
+                assert_eq!(view.supports_user_lock(), lockable);
+                for access in [AccessType::Read, AccessType::Write] {
+                    for kernel in [false, true] {
+                        assert_eq!(lock_pages(view, access, kernel, &[0]).is_ok(), lockable);
+                    }
+                }
+            }
+            if !lockable {
+                assert!(backing.take_operations().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn subranges_forward_lock_hooks_with_offsets() {
+        for unlock_required in [false, true] {
+            let backing = Arc::new(LockMapping::new(PAGE_SIZE * 5, true, unlock_required));
+            let memory = GuestMemory::new("subrange-hooks", backing.clone());
+            let range = memory
+                .subrange(PAGE_SIZE64, PAGE_SIZE64 * 3, false)
+                .unwrap();
+            check_locks(&range, &backing, &[2, 0], &[3, 1]);
+            let nested = range.subrange(PAGE_SIZE64, PAGE_SIZE64 * 2, false).unwrap();
+            check_locks(&nested, &backing, &[1, 0], &[3, 2]);
+        }
+    }
+
+    #[test]
+    fn multi_region_subranges_preserve_parent_support_and_translate_gpns() {
+        for first in [false, true] {
+            for second in [false, true] {
+                let backings = [
+                    Arc::new(LockMapping::new(PAGE_SIZE, first, true)),
+                    Arc::new(LockMapping::new(PAGE_SIZE, second, true)),
+                ];
+                let memory = GuestMemory::new_multi_region(
+                    "multi-subrange",
+                    PAGE_SIZE64 * 2,
+                    backings.iter().cloned().map(Some).collect(),
+                )
+                .unwrap();
+                let range = memory
+                    .subrange(PAGE_SIZE64 * 2, PAGE_SIZE64, false)
+                    .unwrap();
+                assert_eq!(range.supports_kernel_lock(), first && second);
+                assert_eq!(range.supports_user_lock(), first && second);
+                if first && second {
+                    check_locks(&range, &backings[1], &[0], &[0]);
+                } else {
+                    for access in [AccessType::Read, AccessType::Write] {
+                        for kernel in [false, true] {
+                            assert!(lock_pages(&range, access, kernel, &[0]).is_err());
+                        }
+                    }
+                    assert!(backings[1].take_operations().is_empty());
+                }
+                assert!(backings[0].take_operations().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn unaligned_subranges_allow_copies_but_not_page_locks() {
+        let backing = Arc::new(LockMapping::new(PAGE_SIZE * 4, true, true));
+        let memory = GuestMemory::new("unaligned-subrange", backing.clone());
+        let range = memory.subrange(1, PAGE_SIZE64 * 2, false).unwrap();
+        let nested = range.subrange(PAGE_SIZE64 - 1, PAGE_SIZE64, false).unwrap();
+        for view in [&range, &nested] {
+            view.write_at(0, &[0x5a]).unwrap();
+            let mut value = [0];
+            view.read_at(0, &mut value).unwrap();
+            assert_eq!(value, [0x5a]);
+            assert!(!view.supports_kernel_lock());
+            assert!(!view.supports_user_lock());
+            for access in [AccessType::Read, AccessType::Write] {
+                for kernel in [false, true] {
+                    assert!(lock_pages(view, access, kernel, &[0]).is_err());
+                }
+            }
+        }
+        assert!(backing.take_operations().is_empty());
+    }
+
+    #[test]
+    fn subrange_locks_reject_partial_pages_and_invalid_gpns() {
+        let backing = Arc::new(LockMapping::new(PAGE_SIZE * 4, true, true));
+        let memory = GuestMemory::new("subrange-bounds", backing.clone());
+        let range = memory
+            .subrange(PAGE_SIZE64, PAGE_SIZE64 + 1, false)
+            .unwrap();
+        for access in [AccessType::Read, AccessType::Write] {
+            for kernel in [false, true] {
+                for gpns in [&[1][..], &[2], &[0, u64::MAX]] {
+                    assert!(lock_pages(&range, access, kernel, gpns).is_err());
+                    assert!(backing.take_operations().is_empty());
+                }
+            }
+        }
+    }
     /// An implementation of a GuestMemoryAccess trait that expects all of
     /// guest memory to be mapped at a given base, with mmap or the Windows
     /// equivalent. Pages that are not backed by RAM will return failure
@@ -2398,7 +3018,7 @@ mod tests {
         bitmap: Option<Vec<u8>>,
     }
 
-    unsafe impl crate::GuestMemoryAccess for GuestMemoryMapping {
+    unsafe impl GuestMemoryAccess for GuestMemoryMapping {
         fn mapping(&self) -> Option<NonNull<u8>> {
             NonNull::new(self.mapping.as_ptr().cast())
         }
@@ -2485,6 +3105,79 @@ mod tests {
     }
 
     #[test]
+    fn test_compare_exchange_u128() {
+        const OLD: u128 = 0x0123456789abcdef_fedcba9876543210;
+        const NEW: u128 = 0x1122334455667788_99aabbccddeeff00;
+        let gm = GuestMemory::new("test", create_test_mapping());
+        let addr = PAGE_SIZE64 - 16;
+        gm.write_plain(addr - 16, &OLD).unwrap();
+        gm.write_plain(addr, &OLD).unwrap();
+        gm.write_plain(addr + 16, &OLD).unwrap();
+
+        let result = gm.compare_exchange(addr, OLD, NEW);
+        // xtask-fmt allow-target-arch cpu-intrinsic
+        #[cfg(target_arch = "x86_64")]
+        if !std::is_x86_feature_detected!("cmpxchg16b") {
+            let error = result.unwrap_err();
+            let source = std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<trycopy::MemoryError>()
+                .unwrap();
+            assert_eq!(
+                source.kind(),
+                trycopy::MemoryErrorKind::UnsupportedAtomicAccess
+            );
+            assert_eq!(gm.read_plain::<u128>(addr).unwrap(), OLD);
+            return;
+        }
+        assert_eq!(result.unwrap(), Ok(NEW));
+        for current in [NEW ^ 1, NEW ^ (1 << 64)] {
+            assert_eq!(gm.compare_exchange(addr, current, OLD).unwrap(), Err(NEW));
+            assert_eq!(gm.read_plain::<u128>(addr).unwrap(), NEW);
+        }
+        assert_eq!(gm.read_plain::<u128>(addr - 16).unwrap(), OLD);
+        assert_eq!(gm.read_plain::<u128>(addr + 16).unwrap(), OLD);
+        gm.compare_exchange(SIZE_1MB as u64, OLD, NEW).unwrap_err();
+        gm.compare_exchange(4 * SIZE_1MB as u64, OLD, NEW)
+            .unwrap_err();
+    }
+
+    #[test]
+    fn test_compare_exchange_u128_concurrent() {
+        // test_compare_exchange_u128 covers the unsupported result.
+        // xtask-fmt allow-target-arch cpu-intrinsic
+        #[cfg(target_arch = "x86_64")]
+        if !std::is_x86_feature_detected!("cmpxchg16b") {
+            return;
+        }
+        let gm = GuestMemory::allocate(PAGE_SIZE);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let gm = &gm;
+                scope.spawn(move || {
+                    let mut current = 0u128;
+                    for _ in 0..1000 {
+                        loop {
+                            let new = current + (1 << 64) + 1;
+                            match gm.compare_exchange(0, current, new).unwrap() {
+                                Ok(_) => {
+                                    current = new;
+                                    break;
+                                }
+                                Err(actual) => {
+                                    assert_eq!(actual as u64, (actual >> 64) as u64);
+                                    current = actual;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(gm.read_plain::<u128>(0).unwrap(), (4000 << 64) | 4000);
+    }
+
+    #[test]
     fn test_multi() {
         let len = SIZE_1MB * 4;
         let mapping = SparseMapping::new(len).unwrap();
@@ -2541,7 +3234,7 @@ mod tests {
     #[error("fault")]
     struct Fault;
 
-    unsafe impl crate::GuestMemoryAccess for FaultingMapping {
+    unsafe impl GuestMemoryAccess for FaultingMapping {
         fn mapping(&self) -> Option<NonNull<u8>> {
             NonNull::new(self.mapping.as_ptr().cast())
         }
@@ -2598,6 +3291,43 @@ mod tests {
         gm.write_plain::<u8>(PAGE_SIZE64 * 3 - 1, &0).unwrap_err();
     }
 
+    #[test]
+    fn test_compare_exchange_alignment() {
+        trycopy::initialize_try_copy();
+        let mapping = FaultingMapping::new(PAGE_SIZE * 4);
+        mapping.mapping.alloc(0, PAGE_SIZE).unwrap();
+        let gm = GuestMemory::new("atomic-alignment", mapping);
+        const NEW: u64 = 0x123456789abcdef0;
+        for (offset, gpa) in [(0, 1), (1, 0), (1, 7), (0, 8)] {
+            let view = gm.subrange(offset, 16, false).unwrap();
+            let mut expected = [0xa5; 32];
+            gm.write_at(0, &expected).unwrap();
+
+            let result = view.compare_exchange(gpa, u64::from_ne_bytes([0xa5; 8]), NEW);
+            // Test expectations depend on host support for unaligned atomic accesses.
+            // xtask-fmt allow-target-arch cpu-intrinsic
+            if !cfg!(target_arch = "x86_64") && !(offset + gpa).is_multiple_of(8) {
+                let error = result.unwrap_err();
+                let source = std::error::Error::source(&error)
+                    .unwrap()
+                    .downcast_ref::<trycopy::MemoryError>()
+                    .unwrap();
+                assert_eq!(
+                    source.kind(),
+                    trycopy::MemoryErrorKind::UnalignedAtomicAccess
+                );
+            } else {
+                assert_eq!(result.unwrap(), Ok(NEW));
+                let start = (offset + gpa) as usize;
+                expected[start..start + 8].copy_from_slice(&NEW.to_ne_bytes());
+            }
+
+            let mut actual = [0; 32];
+            gm.read_at(0, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
     #[cfg(feature = "bitmap")]
     #[test]
     fn test_zero_length_access_at_offset_zero() {
@@ -2640,23 +3370,32 @@ mod tests {
     }
 
     /// A backing whose locking support can be toggled, used to exercise
-    /// [`GuestMemory::supports_locking`] aggregation. Backed by a real mapping
+    /// [`GuestMemory::supports_kernel_lock`] aggregation. Backed by a real mapping
     /// so it can participate in single- and multi-region construction.
     struct ToggleLockMapping {
         mapping: SparseMapping,
         lockable: bool,
+        locks: AtomicUsize,
+        unlocks: AtomicUsize,
+        exposures: AtomicUsize,
     }
 
     impl ToggleLockMapping {
         fn new(size: usize, lockable: bool) -> Self {
             let mapping = SparseMapping::new(size).unwrap();
             mapping.alloc(0, size).unwrap();
-            Self { mapping, lockable }
+            Self {
+                mapping,
+                lockable,
+                locks: AtomicUsize::new(0),
+                unlocks: AtomicUsize::new(0),
+                exposures: AtomicUsize::new(0),
+            }
         }
     }
 
     // SAFETY: the mapping is valid for the full range reported by `max_address`.
-    unsafe impl crate::GuestMemoryAccess for ToggleLockMapping {
+    unsafe impl GuestMemoryAccess for ToggleLockMapping {
         fn mapping(&self) -> Option<NonNull<u8>> {
             NonNull::new(self.mapping.as_ptr().cast())
         }
@@ -2665,24 +3404,75 @@ mod tests {
             self.mapping.len() as u64
         }
 
-        fn supports_locking(&self) -> bool {
+        fn supports_kernel_lock(&self) -> bool {
             self.lockable
+        }
+
+        fn supports_user_lock(&self) -> bool {
+            self.lockable
+        }
+
+        fn lock_kernel_gpns(&self, _gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+            self.locks.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+
+        fn unlock_gpns(&self, _gpns: &[u64]) {
+            self.unlocks.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn expose_va(&self, _address: u64, _len: u64) -> Result<(), GuestMemoryBackingError> {
+            self.exposures.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         }
     }
 
     #[test]
-    fn test_supports_locking() {
+    fn usermode_locks_do_not_prepare_kernel_io() {
+        let backing = Arc::new(ToggleLockMapping::new(PAGE_SIZE, true));
+        let gm = GuestMemory::new("lock-access", backing.clone());
+        let pages = gm.lock_user_gpns(AccessType::Write, &[0]).unwrap();
+        assert_eq!(backing.exposures.load(Ordering::Relaxed), 0);
+        assert_eq!(backing.locks.load(Ordering::Relaxed), 1);
+        drop(pages);
+        assert_eq!(backing.unlocks.load(Ordering::Relaxed), 1);
+
+        let pages = gm.lock_kernel_gpns(AccessType::Write, &[0]).unwrap();
+        assert_eq!(backing.exposures.load(Ordering::Relaxed), 1);
+        assert_eq!(backing.locks.load(Ordering::Relaxed), 2);
+        drop(pages);
+        assert_eq!(backing.unlocks.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_arc_lock_forwarding() {
+        let backing = Arc::new(ToggleLockMapping::new(PAGE_SIZE, true));
+        let gm = GuestMemory::new("arc-lock", backing.clone());
+        let pages = gm.lock_kernel_gpns(AccessType::Read, &[0]).unwrap();
+        assert_eq!(backing.locks.load(Ordering::Relaxed), 1);
+        assert_eq!(backing.exposures.load(Ordering::Relaxed), 1);
+        drop(pages);
+        assert_eq!(backing.unlocks.load(Ordering::Relaxed), 1);
+        let backing = Arc::new(ToggleLockMapping::new(PAGE_SIZE, false));
+        let gm = GuestMemory::new("arc-no-lock", backing.clone());
+        assert!(!gm.supports_kernel_lock());
+        assert!(gm.lock_kernel_gpns(AccessType::Read, &[0]).is_err());
+        assert_eq!(backing.locks.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_supports_kernel_lock() {
         // A mapping-backed backing supports locking by default.
         let gm = GuestMemory::allocate(0x10000);
-        assert!(gm.supports_locking());
+        assert!(gm.supports_kernel_lock());
 
         // A backing that reports no locking support (e.g. on-demand
         // translation behind an emulated IOMMU) does not support locking, and
-        // `supports_locking` is authoritative: locking fails without touching
-        // the backing's `lock_gpns`.
+        // `supports_kernel_lock` is authoritative: locking fails without touching
+        // the backing's `lock_kernel_gpns`.
         let gm = GuestMemory::new("nolock", ToggleLockMapping::new(SIZE_1MB, false));
-        assert!(!gm.supports_locking());
-        assert!(gm.lock_gpns(crate::AccessType::Write, false, &[0]).is_err());
+        assert!(!gm.supports_kernel_lock());
+        assert!(gm.lock_user_gpns(AccessType::Write, &[0]).is_err());
 
         // Multi-region: locking is supported only when every present backing
         // supports it.
@@ -2695,7 +3485,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(gm.supports_locking());
+        assert!(gm.supports_kernel_lock());
 
         let gm = GuestMemory::new_multi_region(
             "multi-mixed",
@@ -2706,6 +3496,268 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(!gm.supports_locking());
+        assert!(!gm.supports_kernel_lock());
+    }
+
+    #[test]
+    fn test_restrict() {
+        const P: u64 = PAGE_SIZE64;
+        let gm = GuestMemory::allocate(8 * PAGE_SIZE);
+        gm.fill_at(0, 0xaa, 8 * PAGE_SIZE).unwrap();
+        let (refusals, refused) = std::sync::mpsc::channel();
+        let on_refused: crate::RefusalHook =
+            Arc::new(move |gpa, len| refusals.send((gpa, len)).unwrap());
+        // Pages 0, 1, 3, 6, and 7, with pages 0 and 1 given as abutting
+        // ranges and pages 6 and 7 as overlapping ones.
+        let view = gm
+            .restrict(
+                [6 * P..8 * P, P..2 * P, 3 * P..4 * P, 0..P, 6 * P..7 * P],
+                Some(on_refused),
+            )
+            .unwrap();
+
+        // An access inside an admitted range, even one that spans abutting
+        // ranges, takes the mapping of the memory.
+        view.write_at(0, &[1; 2 * PAGE_SIZE]).unwrap();
+        view.read_plain::<u8>(3 * P).unwrap();
+        view.fill_at(6 * P, 2, 2 * PAGE_SIZE).unwrap();
+        assert_eq!(gm.read_plain::<u8>(2 * P - 1).unwrap(), 1);
+        assert_eq!(gm.read_plain::<u8>(8 * P - 1).unwrap(), 2);
+        assert!(refused.try_recv().is_err());
+
+        // An access that lies in or crosses into a page outside the ranges
+        // fails without touching memory, not even its admitted part.
+        view.write_at(P, &[3; 2 * PAGE_SIZE]).unwrap_err();
+        view.read_plain::<u8>(2 * P).unwrap_err();
+        view.write_plain::<u8>(4 * P, &3).unwrap_err();
+        view.compare_exchange(5 * P, 0xaau8, 3).unwrap_err();
+        view.fill_at(3 * P, 3, 2 * PAGE_SIZE).unwrap_err();
+        assert_eq!(gm.read_plain::<u8>(P).unwrap(), 1);
+        assert_eq!(gm.read_plain::<u8>(2 * P).unwrap(), 0xaa);
+        assert_eq!(gm.read_plain::<u8>(3 * P).unwrap(), 0xaa);
+        assert_eq!(gm.read_plain::<u8>(4 * P).unwrap(), 0xaa);
+        assert_eq!(gm.read_plain::<u8>(5 * P).unwrap(), 0xaa);
+
+        // Page locks, subranges, and checks apply the restriction too.
+        view.lock_user_gpns(AccessType::Read, &[0, 1, 3]).unwrap();
+        view.lock_user_gpns(AccessType::Write, &[1, 2]).unwrap_err();
+        view.subrange(P, 2 * P, false).unwrap_err();
+        let subrange = view.subrange(6 * P, 2 * P, false).unwrap();
+        subrange.write_at(0, &[4; 2 * PAGE_SIZE]).unwrap();
+        subrange.read_plain::<u8>(2 * P).unwrap_err();
+        assert_eq!(gm.read_plain::<u8>(6 * P).unwrap(), 4);
+        view.check_admitted(3 * P, P).unwrap();
+        view.check_admitted(2 * P, 0).unwrap();
+        view.check_admitted(3 * P, P + 1).unwrap_err();
+        view.check_admitted(u64::MAX, 2).unwrap_err();
+        assert_eq!(
+            refused.try_iter().collect::<Vec<_>>(),
+            [
+                (P, 2 * P),
+                (2 * P, 1),
+                (4 * P, 1),
+                (5 * P, 1),
+                (3 * P, 2 * P),
+                (2 * P, 1),
+                (P, 2 * P),
+                (3 * P, P + 1),
+                (u64::MAX, 2),
+            ]
+        );
+
+        // The view exposes no whole mapping or sharing, while the memory that
+        // it restricts still admits everything.
+        assert!(view.full_mapping().is_none());
+        assert!(view.sharing().is_none());
+        assert!(gm.full_mapping().is_some());
+        gm.check_admitted(2 * P, P).unwrap();
+        gm.write_plain::<u8>(2 * P, &5).unwrap();
+    }
+
+    #[test]
+    fn test_restrict_rejects_invalid_restrictions() {
+        let gm = GuestMemory::allocate(4 * PAGE_SIZE);
+        assert!(matches!(
+            gm.restrict([0..PAGE_SIZE64 + 1], None),
+            Err(crate::RestrictError::Unaligned(_))
+        ));
+        assert!(matches!(
+            gm.restrict([1..PAGE_SIZE64], None),
+            Err(crate::RestrictError::Unaligned(_))
+        ));
+        let view = gm.restrict([0..PAGE_SIZE64], None).unwrap();
+        assert!(matches!(
+            view.restrict([0..PAGE_SIZE64], None),
+            Err(crate::RestrictError::AlreadyRestricted)
+        ));
+
+        // A view without ranges admits nothing.
+        let view = gm.restrict([], None).unwrap();
+        view.read_plain::<u8>(0).unwrap_err();
+    }
+}
+
+#[cfg(test)]
+mod lock_mode_tests {
+    use super::*;
+    use sparse_mmap::SparseMapping;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use test_with_tracing::test;
+
+    struct LockMapping {
+        mapping: SparseMapping,
+        user_lockable: bool,
+        kernel_lockable: bool,
+        user_locks: AtomicUsize,
+        kernel_locks: AtomicUsize,
+        exposures: AtomicUsize,
+        unlocks: AtomicUsize,
+    }
+
+    impl LockMapping {
+        fn new(user_lockable: bool, kernel_lockable: bool) -> Self {
+            let mapping = SparseMapping::new(PAGE_SIZE).unwrap();
+            mapping.alloc(0, PAGE_SIZE).unwrap();
+            Self {
+                mapping,
+                user_lockable,
+                kernel_lockable,
+                user_locks: AtomicUsize::new(0),
+                kernel_locks: AtomicUsize::new(0),
+                exposures: AtomicUsize::new(0),
+                unlocks: AtomicUsize::new(0),
+            }
+        }
+
+        fn counts(&self) -> [usize; 4] {
+            [
+                self.user_locks.load(Ordering::Relaxed),
+                self.kernel_locks.load(Ordering::Relaxed),
+                self.exposures.load(Ordering::Relaxed),
+                self.unlocks.load(Ordering::Relaxed),
+            ]
+        }
+    }
+
+    // SAFETY: the mapping remains allocated for the full reported range.
+    unsafe impl GuestMemoryAccess for LockMapping {
+        fn mapping(&self) -> Option<NonNull<u8>> {
+            NonNull::new(self.mapping.as_ptr().cast())
+        }
+
+        fn max_address(&self) -> u64 {
+            PAGE_SIZE64
+        }
+
+        fn supports_user_lock(&self) -> bool {
+            self.user_lockable
+        }
+
+        fn supports_kernel_lock(&self) -> bool {
+            self.kernel_lockable
+        }
+
+        fn lock_user_gpns(&self, _gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+            self.user_locks.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+
+        fn lock_kernel_gpns(&self, _gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+            self.kernel_locks.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+
+        fn expose_va(&self, _address: u64, _len: u64) -> Result<(), GuestMemoryBackingError> {
+            self.exposures.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn unlock_gpns(&self, _gpns: &[u64]) {
+            self.unlocks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn check_lock_modes(memory: &GuestMemory, backings: &[Arc<LockMapping>], gpns: &[u64]) {
+        let user_lockable = backings.iter().all(|backing| backing.user_lockable);
+        let kernel_lockable = backings.iter().all(|backing| backing.kernel_lockable);
+        assert_eq!(memory.supports_user_lock(), user_lockable);
+        assert_eq!(memory.supports_kernel_lock(), kernel_lockable);
+
+        for access in [AccessType::Read, AccessType::Write] {
+            for kernel in [false, true] {
+                let before: Vec<_> = backings.iter().map(|backing| backing.counts()).collect();
+                let supported = if kernel {
+                    kernel_lockable
+                } else {
+                    user_lockable
+                };
+                let result = if kernel {
+                    memory.lock_kernel_gpns(access, gpns).map(drop)
+                } else {
+                    memory.lock_user_gpns(access, gpns).map(drop)
+                };
+                assert_eq!(result.is_ok(), supported, "{access:?}, kernel={kernel}");
+                for (backing, [user, kernel_count, exposures, unlocks]) in
+                    backings.iter().zip(before)
+                {
+                    assert_eq!(
+                        backing.counts(),
+                        [
+                            user + usize::from(supported && !kernel),
+                            kernel_count + usize::from(supported && kernel),
+                            exposures + usize::from(supported && kernel),
+                            unlocks + usize::from(supported),
+                        ],
+                        "{access:?}, kernel={kernel}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arc_preserves_independent_lock_modes() {
+        for user in [false, true] {
+            for kernel in [false, true] {
+                let backing = Arc::new(LockMapping::new(user, kernel));
+                let memory = GuestMemory::new("lock-modes", backing.clone());
+                check_lock_modes(&memory, &[backing], &[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn subranges_preserve_independent_lock_modes() {
+        for user in [false, true] {
+            for kernel in [false, true] {
+                let backing = Arc::new(LockMapping::new(user, kernel));
+                let memory = GuestMemory::new("subrange-lock-modes", backing.clone());
+                let range = memory.subrange(0, PAGE_SIZE64, false).unwrap();
+                check_lock_modes(&range, std::slice::from_ref(&backing), &[0]);
+                let nested = range.subrange(0, PAGE_SIZE64, false).unwrap();
+                check_lock_modes(&nested, &[backing], &[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn multi_region_aggregates_lock_modes_independently() {
+        let modes = [(false, false), (true, false), (false, true), (true, true)];
+        for (first_user, first_kernel) in modes {
+            for (second_user, second_kernel) in modes {
+                let backings = [
+                    Arc::new(LockMapping::new(first_user, first_kernel)),
+                    Arc::new(LockMapping::new(second_user, second_kernel)),
+                ];
+                let memory = GuestMemory::new_multi_region(
+                    "multi-lock-modes",
+                    PAGE_SIZE64 * 2,
+                    backings.iter().cloned().map(Some).collect(),
+                )
+                .unwrap();
+                check_lock_modes(&memory, &backings, &[0, 2]);
+            }
+        }
     }
 }

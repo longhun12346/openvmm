@@ -25,6 +25,9 @@ impl Worker {
         host: &WorkerHost,
         cfg: Config,
         shared_memory: Option<openvmm_defs::worker::SharedMemoryFd>,
+        saved_state: Option<mesh::payload::message::ProtobufMessage>,
+        microvm_snapshot_boundary: Option<crate::openvmm::microvm::SnapshotBoundaryChannels>,
+        restore_gate_timeout: Option<std::time::Duration>,
     ) -> anyhow::Result<(Self, mesh::Receiver<HaltReason>)> {
         let (vm_rpc, rpc_recv) = mesh::channel();
         let (notify_send, notify_recv) = mesh::channel();
@@ -34,18 +37,21 @@ impl Worker {
             openvmm_helpers::hypervisor::choose_hypervisor,
             openvmm_helpers::hypervisor::microvm::choose_microvm_hypervisor,
         )?;
+        let (snapshot_boundary_requests, snapshot_ready) = microvm_snapshot_boundary
+            .map(|channels| (channels.requests, channels.ready))
+            .unzip();
         let params = VmWorkerParameters {
             hypervisor,
             cfg,
-            saved_state: None,
+            saved_state,
             shared_memory,
             shared_memory_copy_on_write: false,
             snapshot_restore_guards: None,
-            snapshot_boundary_requests: None,
-            snapshot_ready: None,
+            snapshot_boundary_requests,
+            snapshot_ready,
             restore_time: None,
             restore_ready_sink: None,
-            restore_gate_timeout: None,
+            restore_gate_timeout,
             restore_vp_count: None,
             rpc: rpc_recv,
             notify: notify_send,
@@ -61,8 +67,13 @@ impl Worker {
         ))
     }
 
-    pub(crate) async fn pause(&self) -> Result<bool, RpcError> {
-        self.rpc.call(VmRpc::Pause, ()).await
+    pub(crate) async fn pause(&self) -> anyhow::Result<bool> {
+        Ok(self.rpc.call_failable(VmRpc::Pause, ()).await?)
+    }
+
+    /// The VM worker's management RPC channel.
+    pub(crate) fn rpc(&self) -> &mesh::Sender<VmRpc> {
+        &self.rpc
     }
 
     pub(crate) async fn resume(&self) -> anyhow::Result<bool> {
@@ -150,6 +161,24 @@ impl Worker {
     pub(crate) async fn remove_pcie_device(&self, port_name: String) -> anyhow::Result<()> {
         self.rpc
             .call_failable(VmRpc::RemovePcieDevice, port_name)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn add_vpci_device(
+        &self,
+        instance_id: guid::Guid,
+        resource: vm_resource::Resource<vm_resource::kind::PciDeviceHandleKind>,
+    ) -> anyhow::Result<()> {
+        self.rpc
+            .call_failable(VmRpc::AddVpciDevice, (instance_id, resource))
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn remove_vpci_device(&self, instance_id: guid::Guid) -> anyhow::Result<()> {
+        self.rpc
+            .call_failable(VmRpc::RemoveVpciDevice, instance_id)
             .await?;
         Ok(())
     }

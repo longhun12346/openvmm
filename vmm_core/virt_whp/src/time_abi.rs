@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! The NVX time ABI v1 on WHP.
+//! The NVX time ABI on WHP.
 //!
 //! Active only for partitions built with
 //! [`ProtoPartitionConfig::time_abi`](virt::ProtoPartitionConfig::time_abi).
@@ -48,6 +48,11 @@
 //!   resumes explicitly before any VP runs, so the guest TSC runs from the
 //!   restore anchor. Every VP exists from partition creation, so no VP can be
 //!   created after the set.
+//! - **Guest TSC offset.** With partition time running, VP 0's TSC is the
+//!   host TSC plus a constant offset. The backend measures it at every start
+//!   by reading VP 0's TSC between two host TSC reads, after resuming
+//!   partition time, which a stop, a reset, and a new partition suspend; the
+//!   offset pairs the guest TSC with host UTC in every time sample.
 //!
 //! These semantics were measured on Windows Server 2025 bare metal (Xeon Gold
 //! 6138, Skylake-SP) and on Azure runners (Xeon Platinum 8370C and 8573C).
@@ -88,7 +93,12 @@ use virt::time_abi::identity::IDENTITY_CPUID_RANGE;
 use virt::time_abi::identity::IDENTITY_MAX_LEAF;
 use virt::time_abi::msr::amd_config_msr_read;
 use virt::time_abi::msr::amd_config_msr_write;
+use virt::time_abi::phase_us;
+use virt::time_abi::publish::NativeRateBasis;
 use virt::time_abi::surface::SupportedCpuSurface;
+use virt::time_abi::tsc::GuestTscOffset;
+use virt::time_abi::tsc::OffsetSearch;
+use virt::time_abi::tsc_restart;
 use virt::x86::topology::per_vp_cpuid_bits;
 use whp::abi::WHV_CPUID_OUTPUT;
 use whp::abi::WHV_EXTENDED_VM_EXITS;
@@ -1084,6 +1094,7 @@ impl TimeAbiBackend for WhpPartitionInner {
         Ok(BackendPreflight {
             msr_route: IdentityMsrRoute::ExitToVmm,
             sync: TscSyncMethod::FrozenWrite,
+            native_rate: NativeRateBasis::Hypervisor,
         })
     }
 
@@ -1161,6 +1172,7 @@ impl TimeAbiBackend for WhpPartitionInner {
     ) -> Result<TscSetReport, TimeAbiError> {
         let started = std::time::Instant::now();
         self.time_abi_state()?;
+        let tsc_hz = self.native_tsc_hz()?;
         let partition = &self.vtl0.whp;
 
         // While partition time is suspended, every VP's TSC holds its last
@@ -1206,6 +1218,7 @@ impl TimeAbiBackend for WhpPartitionInner {
         // Resume before any VP runs, so the guest TSC runs from the restore
         // anchor rather than from the first VP run. A failed set leaves time
         // suspended: the restore is rejected and no VP runs.
+        let resuming = sample_host_time();
         if result.is_ok() {
             partition.resume_time().map_err(|err| {
                 TimeAbiError::new(
@@ -1214,23 +1227,64 @@ impl TimeAbiBackend for WhpPartitionInner {
                 )
             })?;
         }
+        let resumed = sample_host_time();
         tracing::info!(
             vps = readback.len(),
             target,
             readback_equal = result.is_ok(),
             suspend_us = suspended.as_micros() as u64,
-            write_us = (written - suspended).as_micros() as u64,
-            readback_us = (read - written).as_micros() as u64,
+            write_us = phase_us(suspended, written),
+            readback_us = phase_us(written, read),
             total_us = started.elapsed().as_micros() as u64,
             "time ABI: synchronized TSC set with partition time suspended"
         );
         result?;
+        // The hypervisor restarts every VP's TSC from the target somewhere
+        // inside the call that resumes partition time, which can take a
+        // hundred microseconds to return. VP 0's TSC, read with host time
+        // after the call, places the restart.
+        let before = sample_host_time()?;
+        let tsc = partition
+            .vp(VpIndex::BSP.index())
+            .get_register(whp::Register64::Tsc)
+            .map_err(|err| failed(VpIndex::BSP, "read", err))?;
+        let after = sample_host_time()?;
+        let pair = AnchorCandidate { tsc, before, after }.anchor();
         Ok(TscSetReport {
             target,
             sample,
+            resumed: tsc_restart(target, tsc_hz, &resuming?, &resumed?, &pair),
             readback,
             method: TscSyncMethod::FrozenWrite,
         })
+    }
+
+    fn guest_tsc_offset(&self) -> Result<GuestTscOffset, TimeAbiError> {
+        self.time_abi_state()?;
+        // Partition time stays suspended after creation, a reset, or a stop
+        // until the partition starts, which resumes it before any VP runs.
+        // Resume it now, so that the guest TSC keeps the measured offset.
+        for (_, vtlp) in self.vtlps() {
+            vtlp.set_time_frozen(false);
+        }
+        let tsc_hz = self.native_tsc_hz()?;
+        let search = OffsetSearch::at_rate(tsc_hz);
+        let bsp = self.vtl0.whp.vp(VpIndex::BSP.index());
+        let measured = GuestTscOffset::measure(search, || bsp.get_register(whp::Register64::Tsc))
+            .map_err(|err| {
+                TimeAbiError::new(
+                    TimeAbiCode::TscAnchor,
+                    format!("cannot read the TSC of VP 0: {err}"),
+                )
+            })?
+            .ok_or_else(|| {
+                TimeAbiError::new(
+                    TimeAbiCode::TscAnchor,
+                    "the host TSC went backwards around every read of VP 0's TSC",
+                )
+            })?;
+        measured.log(tsc_hz);
+        measured.within_bound(search, tsc_hz)
     }
 }
 
@@ -1314,14 +1368,18 @@ pub(crate) mod test_cpuid {
     use vm_topology::processor::x86::ApicMode;
     use vm_topology::processor::x86::X2ApicState;
 
-    /// Pinned CPU profiles of each vendor.
-    pub const PROFILES: [&str; 6] = [
+    /// Pinned CPU profiles of each vendor, and Granite Rapids', the first to
+    /// reach the V2 extended topology leaf `0x1F`.
+    pub const PROFILES: [&str; 9] = [
         "intel.skylake-sp.v1",
         "intel.icelake-sp.v1",
         "intel.emeraldrapids.v1",
+        "intel.graniterapids.v1",
         "amd.milan.v1",
         "amd.genoa.v1",
+        "amd.genoa.v2",
         "amd.turin.v1",
+        "amd.turin.v2",
     ];
 
     /// Returns the topology of a VM with `vp_count` VPs in one socket.
@@ -2983,6 +3041,53 @@ mod whp_tests {
         println!("second resume: {:?}", partition.resume_time());
     }
 
+    /// A guest whose CPU profile enumerates a control of IA32_SPEC_CTRL can
+    /// write the MSR, which the VP's saved state then holds. Checks, with the
+    /// processor features of this host's profile, that WHP presents the
+    /// profile's controls to the guest and takes the register that the
+    /// backend reads and writes for that state. Only the Skylake-SP and Alder
+    /// Lake profiles enumerate a control, so the test skips on other hosts.
+    #[test]
+    #[ignore = "requires WHP"]
+    fn host_profile_partition_takes_spec_ctrl_where_it_enumerates_a_control() {
+        let Some(Partition {
+            partition,
+            time_abi,
+            effective,
+            ..
+        }) = partition(1)
+        else {
+            return;
+        };
+        let enumerates = |lookup: &dyn Fn(u32, u32) -> [u32; 4]| {
+            virt::x86::enumerates_spec_ctrl(lookup(7, 0), lookup(0x8000_0008, 0))
+        };
+        let profile = enumerates(&|function, index| effective.lookup(function, index));
+        let presented = enumerates(&|function, index| native(&partition, function, index).unwrap());
+        assert_eq!(
+            presented, profile,
+            "WHP does not present the profile's controls"
+        );
+        if !profile {
+            println!(
+                "skipped: the {} profile hides the SPEC_CTRL controls",
+                time_abi.cpu_profile.id()
+            );
+            return;
+        }
+        let vp = partition.vp(0);
+        assert_eq!(vp.get_register(whp::Register64::SpecCtrl).unwrap(), 0);
+        // IBRS, STIBP, and SSBD, each alone and together, and cleared again.
+        for value in [1, 2, 4, 7, 0] {
+            vp.set_register(whp::Register64::SpecCtrl, value).unwrap();
+            assert_eq!(vp.get_register(whp::Register64::SpecCtrl).unwrap(), value);
+        }
+        println!(
+            "{}: the guest's IA32_SPEC_CTRL takes IBRS, STIBP, and SSBD",
+            time_abi.cpu_profile.id()
+        );
+    }
+
     #[test]
     #[ignore = "requires WHP"]
     fn synchronized_set_is_exact_while_suspended() {
@@ -3050,5 +3155,27 @@ mod whp_tests {
         println!("bracket widths (ns): {widths:?}");
         let anchor = select_anchor(&candidates, MAX_ANCHOR_PAIRING_NS).unwrap();
         println!("pairing {} ns", anchor.pairing_ns);
+    }
+
+    #[test]
+    #[ignore = "requires WHP"]
+    fn guest_tsc_keeps_its_offset_from_the_host_tsc() {
+        let Some(Partition { partition, .. }) = partition(1) else {
+            return;
+        };
+        partition.resume_time().unwrap();
+        let bsp = partition.vp(0);
+        let search = OffsetSearch::at_rate(whp::capabilities::processor_clock_frequency().unwrap());
+        let measure = || {
+            GuestTscOffset::measure(search, || bsp.get_register(whp::Register64::Tsc))
+                .unwrap()
+                .unwrap()
+                .offset
+        };
+        let first = measure();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let second = measure();
+        println!("offsets: {first:x?}, {second:x?}");
+        assert!(first.agrees_with(&second), "{first:x?} {second:x?}");
     }
 }

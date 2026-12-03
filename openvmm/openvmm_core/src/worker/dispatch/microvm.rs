@@ -5,6 +5,7 @@
 
 use super::InitializedVm;
 use super::LoadedVm;
+#[cfg(guest_arch = "x86_64")]
 use super::LoadedVmInner;
 use super::Manifest;
 use super::RestartState;
@@ -32,11 +33,12 @@ use openvmm_defs::rpc::PulseSaveRestoreError;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::VmWorkerParameters;
 use std::sync::Arc;
-use std::time::Duration;
 use virtio::VirtioMmioDevice;
 use virtio::VirtioMmioInterruptMode;
 use virtio::resolve::ResolvedVirtioDevice;
+#[cfg(guest_arch = "x86_64")]
 use vm_loader::InitialLoad;
+use vm_topology::memory::MemoryLayout;
 use vmcore::vm_task::VmTaskDriverSource;
 use vmm_core::partition_unit::StopGuard;
 
@@ -132,8 +134,6 @@ pub(super) struct SnapshotBoundary {
     stop_guard: Option<StopGuard>,
     /// Completes the guest's snapshot transaction when the boundary is released.
     transaction_complete: Option<Rpc<(), ()>>,
-    /// Input-gate timeout of the active boundary.
-    input_gate_timeout: Option<Duration>,
 }
 
 impl SnapshotBoundary {
@@ -170,11 +170,7 @@ pub(super) fn load_linux_x86_mptable(
         .vps_arch()
         .map(|vp| vp.apic_id)
         .collect::<Vec<_>>();
-    let reserved_memory_ranges = [MemoryRange::new(
-        openvmm_defs::microvm::MICROVM_SHARED_STATUS_PAGE_GPA
-            ..openvmm_defs::microvm::MICROVM_SHARED_STATUS_PAGE_GPA
-                + openvmm_defs::microvm::MICROVM_SHARED_STATUS_PAGE_SIZE,
-    )];
+    let reserved_memory_ranges = reserved_memory_ranges();
     let kernel_config = crate::worker::vm_loaders::linux::KernelConfig {
         kernel,
         initrd,
@@ -188,6 +184,7 @@ pub(super) fn load_linux_x86_mptable(
         &vm.gm,
         &apic_ids,
         &openvmm_defs::microvm::MICROVM_LEVEL_TRIGGERED_IRQS,
+        openvmm_defs::microvm::MICROVM_IOAPIC_INPUTS,
         &reserved_memory_ranges,
     )?)
 }
@@ -214,28 +211,33 @@ impl LoadedVm {
 
         if self.snapshot_restore.input_gated {
             // A boundary under the armed post-restore input gate is the
-            // guest's acknowledgement of the restore.
-            self.snapshot_restore.restore_acknowledged();
+            // guest's acknowledgement of the restore. One that the run loop
+            // handles only after the gate's deadline is too late, and stops
+            // the VM as the deadline does. One in time stops the deadline,
+            // which the run loop does not watch while the boundary is
+            // established; the boundary then holds the acknowledged VM,
+            // still gated, until the controller releases it or rolls it
+            // back, and one that fails to establish tears the VM down.
+            if !self.snapshot_restore.restore_acknowledged() {
+                request.transaction_complete.complete(());
+                self.handle_restore_gate_timeout().await;
+                return false;
+            }
         }
         if !self.snapshot_restore.input_gated {
+            // The gate waits for every unit. When a unit fails it, roll it
+            // back and let the guest continue without a snapshot; only a
+            // failed rollback ends the VM.
             let input_gate = openvmm_defs::profile::ProfileSpan::start();
-            if let Err(error) = self
-                .state_units
-                .quiesce_input_for_save(request.input_gate_timeout)
-                .await
-            {
+            if let Err(error) = self.state_units.quiesce_input_for_save().await {
                 tracelimit::error_ratelimited!(
                     error = error.as_ref() as &dyn std::error::Error,
                     "failed to gate host input before snapshot boundary"
                 );
-                if let Err(resume_error) = self
-                    .state_units
-                    .resume_input_after_save(request.input_gate_timeout)
-                    .await
-                {
+                if let Err(resume_error) = self.state_units.resume_input_after_save().await {
                     tracelimit::error_ratelimited!(
                         error = resume_error.as_ref() as &dyn std::error::Error,
-                        "host-input gate rollback is uncertain; terminating VM worker"
+                        "failed to roll back the host-input gate; terminating VM worker"
                     );
                     request.transaction_complete.complete(());
                     return false;
@@ -262,7 +264,6 @@ impl LoadedVm {
                 );
                 self.snapshot_boundary.stop_guard = Some(stop_guard);
                 self.snapshot_boundary.transaction_complete = Some(request.transaction_complete);
-                self.snapshot_boundary.input_gate_timeout = Some(request.input_gate_timeout);
                 snapshot_ready.send(request.scratch_policy);
                 true
             }
@@ -277,14 +278,25 @@ impl LoadedVm {
         }
     }
 
+    /// Releases the guest-requested snapshot boundary of a running VM: resumes
+    /// host input, completes the guest's snapshot transaction, and lets the
+    /// vCPUs run.
+    ///
+    /// The boundary of a quiesced VM, whose snapshot the controller holds, is
+    /// released only by [`Self::resume_after_failed_snapshot`], which starts
+    /// the VM's state units first: the boundary keeps refusing an ordinary
+    /// resume until then.
     pub(super) async fn release_snapshot_boundary(&mut self) -> anyhow::Result<()> {
-        let input_gate_timeout = self
-            .snapshot_boundary
-            .input_gate_timeout
-            .context("snapshot boundary is missing its input-gate timeout")?;
-        self.state_units
-            .resume_input_after_save(input_gate_timeout)
-            .await?;
+        // Resume host input only while a boundary holds it.
+        anyhow::ensure!(
+            self.snapshot_boundary.transaction_complete.is_some(),
+            "no active microVM snapshot boundary"
+        );
+        anyhow::ensure!(
+            self.running,
+            "the snapshot boundary of a quiesced microVM is released only by its rollback"
+        );
+        self.state_units.resume_input_after_save().await?;
         let transaction_complete = self
             .snapshot_boundary
             .transaction_complete
@@ -296,7 +308,6 @@ impl LoadedVm {
             .take()
             .context("snapshot boundary is missing its vCPU stop guard")?;
         let restore_gate_profile = self.snapshot_restore.gate_profile.take();
-        self.snapshot_boundary.input_gate_timeout = None;
         self.snapshot_restore.gate_timeout = None;
         self.snapshot_restore.gate_deadline = None;
         self.snapshot_restore.input_gated = false;
@@ -308,9 +319,23 @@ impl LoadedVm {
         Ok(())
     }
 
+    /// Quiesces the VM for a guest-requested snapshot and saves its state,
+    /// leaving it stopped.
+    ///
+    /// The VM must be running at a snapshot boundary that its guest requested,
+    /// which holds the stopped VM until the snapshot's rollback: outside one,
+    /// the request is rejected and changes nothing, since an ordinary resume
+    /// would run the VM again after its state was saved.
+    ///
+    /// The quiesce stops every state unit and has no deadline: a unit that
+    /// never stops stalls the capture until the process that drives the VM
+    /// ends it, with nothing published and the source never resumed. A unit
+    /// whose task does not answer fails the quiesce instead: it can never
+    /// start again, so the VM can neither roll back nor run, and the worker
+    /// tears it down. Each error after the quiesce leaves every unit stopped,
+    /// so the VM can roll back with [`Self::resume_after_failed_snapshot`].
     pub(super) async fn quiesce_for_snapshot(
         &mut self,
-        timeout: Duration,
     ) -> Result<openvmm_defs::rpc::SnapshotSaveResponse, openvmm_defs::rpc::SnapshotQuiesceError>
     {
         use mesh::payload::message::ProtobufMessage;
@@ -327,21 +352,41 @@ impl LoadedVm {
                 RemoteError::new(anyhow::anyhow!("VM is already stopped")),
             ));
         }
+        if self.snapshot_boundary.stop_guard.is_none() {
+            return Err(openvmm_defs::rpc::SnapshotQuiesceError::Rejected(
+                RemoteError::new(anyhow::anyhow!(
+                    "guest-requested snapshot quiesce requires an active snapshot boundary"
+                )),
+            ));
+        }
 
         let quiesce = openvmm_defs::profile::ProfileSpan::start();
-        if let Err(error) = self.state_units.quiesce_for_save(timeout).await {
-            return Err(if error.has_uncertain_state() {
-                openvmm_defs::rpc::SnapshotQuiesceError::Uncertain(RemoteError::new(error))
-            } else {
-                openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
-            });
-        }
-        quiesce.complete("capture", "quiesce", Default::default());
+        // The VM no longer runs even if a unit does not stop, which leaves
+        // the units running for the worker to tear down.
         self.running = false;
+        self.state_units.stop().await.map_err(|error| {
+            openvmm_defs::rpc::SnapshotQuiesceError::Unrecoverable(RemoteError::new(error))
+        })?;
+        quiesce.complete("capture", "quiesce", Default::default());
+
+        // A VP can hold an INIT or a SIPI that it has not accepted yet: one
+        // that another VP sent it after it stopped, which a save would accept
+        // between reading the VP's registers and the rest of its state, or an
+        // INIT that the VP cannot accept yet, which the saved state cannot
+        // hold. Every VP and unit has stopped, so none can send one after this
+        // check, and the rollback starts them again.
+        #[cfg(guest_arch = "x86_64")]
+        self.inner
+            .partition_unit
+            .check_no_pending_init_sipi()
+            .await
+            .map_err(|error| {
+                openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
+            })?;
 
         // The time ABI's capture checks and records: the LAPIC timers, then
         // the capture anchor and records. The PIT checks itself when saved.
-        #[cfg_attr(not(guest_arch = "x86_64"), allow(unused_mut))]
+        #[cfg_attr(not(guest_arch = "x86_64"), expect(unused_mut))]
         let mut time = self.capture_time_abi().await.map_err(|error| {
             openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
         })?;
@@ -351,7 +396,9 @@ impl LoadedVm {
             openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
         })?;
         #[cfg(guest_arch = "x86_64")]
-        super::time_abi::record_vm_time_cut(&mut time.time, &saved_state);
+        super::time_abi::record_vm_time_cut(&mut time.time, &saved_state).map_err(|error| {
+            openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
+        })?;
         save_state.complete("capture", "save_state", Default::default());
         let mapped_memory_flush = openvmm_defs::profile::ProfileSpan::start();
         self.inner
@@ -402,13 +449,25 @@ impl LoadedVm {
         anyhow::bail!("microVM snapshots require an x86-64 guest")
     }
 
-    /// Resumes the VM after a rollback-safe snapshot failure and releases the
-    /// snapshot boundary.
-    pub(super) async fn resume_after_failed_snapshot(
-        &mut self,
-        timeout: Duration,
-    ) -> anyhow::Result<()> {
-        self.state_units.resume_after_failed_save(timeout).await?;
+    /// Resumes the VM after a snapshot failure that followed a complete
+    /// quiesce, and releases the snapshot boundary. This is the only request
+    /// that runs a quiesced VM again.
+    ///
+    /// The VM must be at a snapshot boundary: outside one, the request is
+    /// rejected before it starts anything, since it would start a paused VM
+    /// without what an ordinary resume does first, such as measuring the time
+    /// ABI's guest TSC offset or gating a restored VM's host input.
+    ///
+    /// A unit whose task does not answer leaves the units that did start
+    /// stopped again, and fails the rollback. A unit that such a unit depends
+    /// on, or that does not answer its stop, stays running instead, and the
+    /// worker then tears the VM down.
+    pub(super) async fn resume_after_failed_snapshot(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.snapshot_boundary.transaction_complete.is_some(),
+            "no active microVM snapshot boundary"
+        );
+        self.state_units.start().await?;
         self.running = true;
         self.release_snapshot_boundary().await?;
         Ok(())
@@ -420,9 +479,11 @@ impl LoadedVm {
         match event {
             Ok(request) => {
                 if !self.establish_snapshot_boundary(request).await {
-                    if self.running {
-                        self.state_units.stop().await;
-                        self.running = false;
+                    if let Err(error) = self.pause().await {
+                        tracing::error!(
+                            error = error.as_ref() as &dyn std::error::Error,
+                            "failed to stop the VM after its snapshot boundary failed"
+                        );
                     }
                     return false;
                 }
@@ -473,6 +534,8 @@ impl LoadedVm {
     }
 }
 
+/// Returns the fixed slot of the microVM virtio device `id`: its MMIO window,
+/// interrupt, exact guest-visible feature mask, and interrupt-status delivery.
 fn virtio_mmio_config(
     id: &str,
     sandbox_blocks: &[openvmm_defs::microvm::MicrovmSandboxBlockConfig],
@@ -480,10 +543,11 @@ fn virtio_mmio_config(
     filesystem_index: &mut usize,
     chipset_mmio: ChipsetMmioRanges,
 ) -> anyhow::Result<(u64, u64, u32, u64, VirtioMmioInterruptMode)> {
-    let (start, irq) = match id {
+    let (start, irq, features) = match id {
         "virtio-net" => (
             openvmm_defs::microvm::MICROVM_VIRTIO_NET_MMIO_BASE,
-            openvmm_defs::microvm::microvm_virtio_net_irq(None)?,
+            openvmm_defs::microvm::MICROVM_VIRTIO_NET_IRQ,
+            openvmm_defs::microvm::MICROVM_VIRTIO_NET_FEATURES,
         ),
         // The configuration orders virtio-fs devices by slot.
         "virtiofs" => {
@@ -491,22 +555,32 @@ fn virtio_mmio_config(
                 .get(*filesystem_index)
                 .context("microVM has more virtio-fs devices than fixed slots")?;
             *filesystem_index += 1;
-            (slot.mmio_base, slot.irq)
+            (
+                slot.mmio_base,
+                slot.irq,
+                openvmm_defs::microvm::MICROVM_VIRTIO_FS_FEATURES,
+            )
         }
         "virtio-console" => (
             openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_MMIO_BASE,
             openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_IRQ,
+            openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_FEATURES,
         ),
         openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_ID => (
             openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE,
             openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ,
+            openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_FEATURES,
         ),
         "virtio-blk" => {
             let block = sandbox_blocks
                 .get(*sandbox_block_index)
                 .context("microVM virtio-blk device has no sandbox role")?;
             *sandbox_block_index += 1;
-            (block.role.mmio_base(), block.role.irq())
+            (
+                block.role.mmio_base(),
+                block.role.irq(),
+                openvmm_defs::microvm::microvm_sandbox_block_features(block.role),
+            )
         }
         _ => anyhow::bail!("unsupported microVM virtio device '{id}' reached worker construction"),
     };
@@ -518,23 +592,21 @@ fn virtio_mmio_config(
                 .is_some_and(|end| end <= chipset_mmio.low.end()),
         "microVM virtio slot for '{id}' is outside the fixed low-MMIO aperture"
     );
-    let disabled_features = match id {
-        "virtio-net" => !openvmm_defs::microvm::MICROVM_VIRTIO_NET_FEATURES,
-        "virtiofs" => !openvmm_defs::microvm::MICROVM_VIRTIO_FS_FEATURES,
-        "virtio-blk" => {
-            let block = sandbox_blocks
-                .iter()
-                .find(|block| block.role.mmio_base() == start)
-                .context("microVM block slot has no role")?;
-            !openvmm_defs::microvm::microvm_sandbox_block_features(block.role)
-        }
-        _ => 1 << 34,
-    };
     let interrupt_mode = VirtioMmioInterruptMode::SharedStatus {
         status_gpa: openvmm_defs::microvm::microvm_virtio_status_gpa(start)
             .context("microVM slot has no shared-status word")?,
     };
-    Ok((start, len, irq, disabled_features, interrupt_mode))
+    Ok((start, len, irq, features, interrupt_mode))
+}
+
+/// The guest memory that the microVM e820 map reserves inside RAM besides the
+/// ISA hole: the shared virtio interrupt-status page.
+fn reserved_memory_ranges() -> [MemoryRange; 1] {
+    [MemoryRange::new(
+        openvmm_defs::microvm::MICROVM_SHARED_STATUS_PAGE_GPA
+            ..openvmm_defs::microvm::MICROVM_SHARED_STATUS_PAGE_GPA
+                + openvmm_defs::microvm::MICROVM_SHARED_STATUS_PAGE_SIZE,
+    )]
 }
 
 /// Assigns the fixed virtio-mmio slots of the microVM profile to devices, in
@@ -544,22 +616,46 @@ pub(super) struct VirtioMmioSlots<'a> {
     sandbox_block_index: usize,
     filesystem_index: usize,
     chipset_mmio: ChipsetMmioRanges,
+    mem_layout: &'a MemoryLayout,
+    /// The RAM ranges of the e820 map, computed for the first device.
+    dma_ranges: Option<Vec<MemoryRange>>,
 }
 
 impl<'a> VirtioMmioSlots<'a> {
     pub(super) fn new(
         sandbox_blocks: &'a [openvmm_defs::microvm::MicrovmSandboxBlockConfig],
         chipset_mmio: ChipsetMmioRanges,
+        mem_layout: &'a MemoryLayout,
     ) -> Self {
         Self {
             sandbox_blocks,
             sandbox_block_index: 0,
             filesystem_index: 0,
             chipset_mmio,
+            mem_layout,
+            dma_ranges: None,
         }
     }
 
-    /// Adds a virtio-mmio device at its fixed microVM slot.
+    /// Returns the guest memory that a microVM device may access with DMA:
+    /// the RAM ranges of the e820 map, which leave out the shared
+    /// interrupt-status page, the ISA hole, and the MMIO aperture. After a
+    /// restore, they include the RAM that the restore adds.
+    fn dma_ranges(&mut self) -> anyhow::Result<&[MemoryRange]> {
+        if self.dma_ranges.is_none() {
+            self.dma_ranges = Some(
+                loader::linux::mptable_boot::mptable_ram_ranges(
+                    self.mem_layout,
+                    &reserved_memory_ranges(),
+                )
+                .context("failed to find the RAM ranges of the microVM e820 map")?,
+            );
+        }
+        Ok(self.dma_ranges.as_deref().unwrap_or_default())
+    }
+
+    /// Adds a virtio-mmio device at its fixed microVM slot, restricting its
+    /// DMA to the RAM ranges of the e820 map.
     pub(super) fn add_device(
         &mut self,
         chipset_builder: &vmotherboard::ChipsetBuilder<'_>,
@@ -569,17 +665,22 @@ impl<'a> VirtioMmioSlots<'a> {
         id: &str,
         device: ResolvedVirtioDevice,
     ) -> anyhow::Result<()> {
-        let (mmio_start, mmio_len, irq, disabled_features, interrupt_mode) = virtio_mmio_config(
+        let (mmio_start, mmio_len, irq, features, interrupt_mode) = virtio_mmio_config(
             id,
             self.sandbox_blocks,
             &mut self.sandbox_block_index,
             &mut self.filesystem_index,
             self.chipset_mmio,
         )?;
+        let dma_ranges = self
+            .dma_ranges()?
+            .iter()
+            .map(|range| range.start()..range.end())
+            .collect::<Vec<_>>();
         let id = format!("{id}-{mmio_start}");
         let gm = gm.clone();
         chipset_builder.arc_mutex_device(id).try_add(|services| {
-            VirtioMmioDevice::new_with_disabled_features_and_interrupt_mode(
+            let mut device = VirtioMmioDevice::new_with_disabled_features_and_interrupt_mode(
                 device.0,
                 &driver_source.simple(),
                 gm,
@@ -587,9 +688,14 @@ impl<'a> VirtioMmioSlots<'a> {
                 partition.clone().into_doorbell_registration(Vtl::Vtl0),
                 mmio_start,
                 mmio_len,
-                disabled_features,
+                !features,
                 interrupt_mode,
             )
+            .context("failed to create the virtio-mmio transport")?;
+            device
+                .restrict_dma(dma_ranges)
+                .context("failed to restrict device DMA to RAM")?;
+            anyhow::Ok(device)
         })?;
         Ok(())
     }
@@ -708,6 +814,7 @@ pub(super) fn virtio_mmio_count(
     }
 }
 
+#[cfg(guest_arch = "x86_64")]
 pub(super) fn level_triggered_irqs(machine_profile: MachineProfile) -> &'static [u32] {
     match machine_profile {
         MachineProfile::Microvm => &openvmm_defs::microvm::MICROVM_LEVEL_TRIGGERED_IRQS,
@@ -757,5 +864,164 @@ pub(super) fn x86_topology_builder(
         Ok(vm_topology::processor::TopologyBuilder::new_x86())
     } else {
         Ok(vm_topology::processor::TopologyBuilder::from_host_topology()?)
+    }
+}
+
+// The microVM runs on Linux and Windows hosts alone.
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod tests {
+    use super::virtio_mmio_config;
+    use crate::worker::memory_layout::ChipsetMmioRanges;
+    use chipset_device::io::IoResult;
+    use chipset_device::mmio::MmioIntercept;
+    use guestmem::GuestMemory;
+    use inspect::InspectMut;
+    use memory_range::MemoryRange;
+    use openvmm_defs::microvm::MicrovmSandboxBlockConfig;
+    use openvmm_defs::microvm::MicrovmSandboxBlockRole;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use virtio::DeviceTraits;
+    use virtio::QueueResources;
+    use virtio::VirtioDevice;
+    use virtio::VirtioMmioDevice;
+    use virtio::queue::QueueState;
+    use virtio::spec::VirtioDeviceFeatures;
+    use virtio::spec::mmio::VirtioMmioRegister;
+    use vmcore::line_interrupt::LineInterrupt;
+    use vmcore::vm_task::SingleDriverBackend;
+    use vmcore::vm_task::VmTaskDriverSource;
+
+    /// A device that offers every feature, so that its transport offers the
+    /// guest exactly the features that the microVM configuration admits.
+    #[derive(InspectMut)]
+    struct EveryFeatureDevice;
+
+    impl VirtioDevice for EveryFeatureDevice {
+        fn traits(&self) -> DeviceTraits {
+            DeviceTraits {
+                device_features: VirtioDeviceFeatures::from_bits(u64::MAX),
+                max_queues: 1,
+                ..Default::default()
+            }
+        }
+
+        async fn read_registers_u32(&mut self, _offset: u16) -> u32 {
+            0
+        }
+
+        async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
+
+        async fn start_queue(
+            &mut self,
+            _idx: u16,
+            _resources: QueueResources,
+            _features: &VirtioDeviceFeatures,
+            _initial_state: Option<QueueState>,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("the test never starts a queue")
+        }
+
+        async fn stop_queue(&mut self, _idx: u16) -> Option<QueueState> {
+            None
+        }
+    }
+
+    /// Returns the numbers of the feature bits that the transport at
+    /// `mmio_base` offers the guest, read as a driver reads them, one 32-bit
+    /// bank at a time.
+    fn offered_feature_bits(device: &mut VirtioMmioDevice, mmio_base: u64) -> Vec<u32> {
+        let select = mmio_base + u64::from(VirtioMmioRegister::DEVICE_FEATURES_SEL.0);
+        let register = mmio_base + u64::from(VirtioMmioRegister::DEVICE_FEATURES.0);
+        let mut features = 0;
+        for bank in 0..2u32 {
+            assert!(matches!(
+                device.mmio_write(select, &bank.to_le_bytes()),
+                IoResult::Ok
+            ));
+            let mut value = [0; 4];
+            assert!(matches!(
+                device.mmio_read(register, &mut value),
+                IoResult::Ok
+            ));
+            features |= u64::from(u32::from_le_bytes(value)) << (32 * bank);
+        }
+        (0..u64::BITS)
+            .filter(|bit| features & (1 << bit) != 0)
+            .collect()
+    }
+
+    #[async_test]
+    async fn microvm_devices_offer_exactly_their_feature_masks(driver: DefaultDriver) {
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+        // The memory holds the page of the slots' shared interrupt-status
+        // words.
+        let gm = GuestMemory::allocate(
+            (openvmm_defs::microvm::MICROVM_SHARED_STATUS_PAGE_GPA
+                + openvmm_defs::microvm::MICROVM_SHARED_STATUS_PAGE_SIZE) as usize,
+        );
+        let chipset_mmio = ChipsetMmioRanges {
+            low: MemoryRange::new(0xc000_0000..0x1_0000_0000),
+            high: MemoryRange::EMPTY,
+            vtl2: MemoryRange::EMPTY,
+        };
+        let blocks = [
+            MicrovmSandboxBlockConfig {
+                role: MicrovmSandboxBlockRole::Distro,
+                read_only: true,
+            },
+            MicrovmSandboxBlockConfig {
+                role: MicrovmSandboxBlockRole::Scratch,
+                read_only: false,
+            },
+        ];
+        let mut sandbox_block_index = 0;
+        let mut filesystem_index = 0;
+        // Each device in the order of the slots of its kind, with its window,
+        // its IOAPIC input, and the features that the guest sees: never
+        // access-platform, which the transport offers every device, nor the
+        // console size, which the virtio-console device offers.
+        let devices: [(&str, u64, u32, &[u32]); 6] = [
+            ("virtio-net", 0xd000_0000, 16, &[5, 32]),
+            ("virtiofs", 0xd000_1000, 17, &[28, 29, 32]),
+            ("virtio-console", 0xd000_2000, 18, &[28, 29, 32]),
+            ("virtio-blk", 0xd000_3000, 19, &[2, 5, 6, 9, 10, 28, 29, 32]),
+            ("virtio-blk", 0xd000_6000, 22, &[2, 6, 9, 10, 28, 29, 32]),
+            (
+                openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_ID,
+                0xd000_7000,
+                23,
+                &[28, 29, 32],
+            ),
+        ];
+        for (id, mmio_base, input, bits) in devices {
+            let (start, len, irq, features, interrupt_mode) = virtio_mmio_config(
+                id,
+                &blocks,
+                &mut sandbox_block_index,
+                &mut filesystem_index,
+                chipset_mmio,
+            )
+            .unwrap();
+            assert_eq!(start, mmio_base, "{id}");
+            assert_eq!(irq, input, "{id}");
+            let mut device = VirtioMmioDevice::new_with_disabled_features_and_interrupt_mode(
+                Box::new(EveryFeatureDevice),
+                &driver_source.simple(),
+                gm.clone(),
+                LineInterrupt::detached(),
+                None,
+                start,
+                len,
+                !features,
+                interrupt_mode,
+            )
+            .unwrap();
+            assert_eq!(
+                offered_feature_bits(&mut device, start),
+                bits,
+                "{id} at {start:#x}"
+            );
+        }
     }
 }

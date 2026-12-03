@@ -65,6 +65,7 @@ fuse_operations! {
     FUSE_REMOVEMAPPING RemoveMapping arg:fuse_removemapping_in mappings:[u8];
     FUSE_SYNCFS SyncFs _arg:fuse_syncfs_in;
     FUSE_STATX StatX arg:fuse_statx_in;
+    FUSE_COPY_FILE_RANGE_64 CopyFileRange64 arg:fuse_copy_file_range_in;
     FUSE_CANONICAL_PATH CanonicalPath;
 }
 
@@ -131,7 +132,11 @@ impl Request {
     }
 
     fn read_operation(header: &fuse_in_header, mut reader: impl RequestReader) -> FuseOperation {
-        if header.len as usize > reader.remaining_len() + size_of_val(header) {
+        // The length counts the whole message, header included, so it can be
+        // neither smaller than the header nor larger than the data received.
+        if (header.len as usize) < size_of_val(header)
+            || header.len as usize > reader.remaining_len() + size_of_val(header)
+        {
             tracelimit::error_ratelimited!(
                 opcode = header.opcode,
                 unique = header.unique,
@@ -217,7 +222,14 @@ pub trait RequestReader: io::Read {
     fn remaining_len(&self) -> usize;
 
     /// Consume the next `count` bytes.
+    ///
+    /// Fails with `EINVAL`, as a short read does, when fewer than `count`
+    /// bytes remain, which it checks before allocating: `count` often comes
+    /// from the request itself, which can declare any size.
     fn read_count(&mut self, count: usize) -> lx::Result<Box<[u8]>> {
+        if count > self.remaining_len() {
+            return Err(lx::Error::EINVAL);
+        }
         let mut buffer = vec![0u8; count];
         self.read_exact(&mut buffer)?;
         Ok(buffer.into_boxed_slice())
@@ -269,6 +281,7 @@ impl RequestReader for &[u8] {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     #[test]
     fn parse_init() {
@@ -304,6 +317,74 @@ pub(crate) mod tests {
         data.extend_from_slice(&[7, 0, 0, 0, 27, 0, 0, 0]); // only major + minor
         let request = Request::new(data.as_slice()).unwrap();
         assert!(matches!(request.operation, FuseOperation::Invalid));
+    }
+
+    /// Returns a message of `opcode` whose header declares a length of `len`,
+    /// followed by `payload`.
+    fn message_with_len(opcode: u32, len: u32, payload: &[u8]) -> Vec<u8> {
+        let header = fuse_in_header {
+            len,
+            opcode,
+            unique: 1,
+            nodeid: 1,
+            uid: 0,
+            gid: 0,
+            pid: 0,
+            padding: 0,
+        };
+        let mut data = header.as_bytes().to_vec();
+        data.extend_from_slice(payload);
+        data
+    }
+
+    #[test]
+    fn parse_init_len_smaller_than_header_is_invalid() {
+        // The length counts the whole message, header included, so a
+        // FUSE_INIT whose length cannot hold its header is invalid, even when
+        // a whole extended payload follows the header.
+        let init_in = fuse_init_in {
+            major: 7,
+            minor: 39,
+            max_readahead: 131072,
+            flags: FUSE_INIT_EXT,
+            flags2: 0,
+            unused: [0; 11],
+        };
+        for len in [0, 8, size_of::<fuse_in_header>() as u32 - 1] {
+            let data = message_with_len(FUSE_INIT, len, init_in.as_bytes());
+            let request = Request::new(data.as_slice()).unwrap();
+            assert!(
+                matches!(request.operation, FuseOperation::Invalid),
+                "len {len}: {:?}",
+                request.operation
+            );
+        }
+    }
+
+    #[test]
+    fn parse_len_smaller_than_header_is_invalid() {
+        // Any other operation whose length cannot hold its header is invalid
+        // too, rather than parsed from the bytes that follow the header.
+        let getattr_in = fuse_getattr_in::new_zeroed();
+        for len in [0, 8, size_of::<fuse_in_header>() as u32 - 1] {
+            let data = message_with_len(FUSE_GETATTR, len, getattr_in.as_bytes());
+            let request = Request::new(data.as_slice()).unwrap();
+            assert!(
+                matches!(request.operation, FuseOperation::Invalid),
+                "len {len}: {:?}",
+                request.operation
+            );
+        }
+
+        // A length of exactly the header's size is the whole message of an
+        // operation without arguments.
+        let data = message_with_len(FUSE_STATFS, size_of::<fuse_in_header>() as u32, &[]);
+        let request = Request::new(data.as_slice()).unwrap();
+        assert!(
+            matches!(request.operation, FuseOperation::StatFs {}),
+            "{:?}",
+            request.operation
+        );
     }
 
     #[test]
@@ -606,5 +687,118 @@ pub(crate) mod tests {
         let data = b"valid_file.txt\0";
         let mut reader: &[u8] = &data[..];
         assert!(reader.name().is_ok());
+    }
+
+    #[test]
+    fn read_count_past_remaining_data_is_einval() {
+        let data = [0xAB; 5];
+
+        // A count past the remaining data fails as the short read would,
+        // even one that no allocation could hold.
+        for count in [data.len() + 1, u32::MAX as usize, usize::MAX] {
+            let mut reader: &[u8] = &data;
+            assert_eq!(
+                reader.read_count(count),
+                Err(lx::Error::EINVAL),
+                "count {count}"
+            );
+        }
+
+        let mut reader: &[u8] = &data;
+        assert_eq!(*reader.read_count(data.len()).unwrap(), data);
+        assert_eq!(reader.remaining_len(), 0);
+    }
+
+    /// Builds a request of `opcode` from the parts of its body, with the
+    /// header's `len` the length of the whole message.
+    fn request_bytes(opcode: u32, body: &[&[u8]]) -> Vec<u8> {
+        let len = size_of::<fuse_in_header>() + body.iter().map(|part| part.len()).sum::<usize>();
+        let header = fuse_in_header {
+            len: len.try_into().unwrap(),
+            opcode,
+            unique: 1,
+            nodeid: 1,
+            uid: 0,
+            gid: 0,
+            pid: 0,
+            padding: 0,
+        };
+        let mut message = header.as_bytes().to_vec();
+        for part in body {
+            message.extend_from_slice(part);
+        }
+        message
+    }
+
+    fn write_request(size: u32, data: &[u8]) -> Vec<u8> {
+        let arg = fuse_write_in {
+            fh: 1,
+            offset: 0,
+            size,
+            write_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+        request_bytes(FUSE_WRITE, &[arg.as_bytes(), data])
+    }
+
+    fn setxattr_request(size: u32, value: &[u8]) -> Vec<u8> {
+        let arg = fuse_setxattr_in { size, flags: 0 };
+        request_bytes(FUSE_SETXATTR, &[arg.as_bytes(), b"user.test\0", value])
+    }
+
+    fn ioctl_request(in_size: u32, data: &[u8]) -> Vec<u8> {
+        let arg = fuse_ioctl_in {
+            fh: 1,
+            flags: 0,
+            cmd: 0,
+            arg: 0,
+            in_size,
+            out_size: 0,
+        };
+        request_bytes(FUSE_IOCTL, &[arg.as_bytes(), data])
+    }
+
+    /// The data that an operation sized by its argument carries.
+    fn sized_data(operation: &FuseOperation) -> Option<&[u8]> {
+        match operation {
+            FuseOperation::Write { data, .. } | FuseOperation::Ioctl { data, .. } => Some(data),
+            FuseOperation::SetXAttr { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn parse_data_size_past_payload_is_einval() {
+        let data = [0xAB; 5];
+        let builders: [(&str, fn(u32, &[u8]) -> Vec<u8>); 3] = [
+            ("FUSE_WRITE", write_request),
+            ("FUSE_SETXATTR", setxattr_request),
+            ("FUSE_IOCTL", ioctl_request),
+        ];
+        for (name, build) in builders {
+            // A size that the message carries decodes to its data.
+            let message = build(data.len() as u32, &data);
+            let request = Request::new(message.as_slice()).unwrap();
+            assert_eq!(
+                sized_data(&request.operation),
+                Some(&data[..]),
+                "{name}: {:?}",
+                request.operation
+            );
+
+            // A size past it decodes to the short read's error, even the
+            // largest, whose data the decoder must not allocate first.
+            for size in [data.len() as u32 + 1, u32::MAX] {
+                let message = build(size, &data);
+                let request = Request::new(message.as_slice()).unwrap();
+                assert!(
+                    matches!(request.operation, FuseOperation::Error(e) if e == lx::Error::EINVAL),
+                    "{name} size {size}: {:?}",
+                    request.operation
+                );
+            }
+        }
     }
 }

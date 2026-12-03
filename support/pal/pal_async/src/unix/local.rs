@@ -60,8 +60,8 @@ impl State {
         })
     }
 
-    fn remove_fd(&mut self, index: usize) {
-        self.entries.remove(index);
+    fn remove_fd(&mut self, index: usize) -> FdEntry {
+        self.entries.remove(index)
     }
 
     fn poll_fd(
@@ -180,7 +180,8 @@ pub struct FdReady {
 
 impl Drop for FdReady {
     fn drop(&mut self) {
-        self.inner.lock_sys_state().remove_fd(self.index);
+        // Waker destruction may re-enter the driver, so defer it until unlocked.
+        let _entry = self.inner.lock_sys_state().remove_fd(self.index);
     }
 }
 
@@ -222,7 +223,10 @@ impl crate::process::macos::ProcessWaitDriver for LocalDriver {
 impl crate::io_uring::IoUringDriver for LocalDriver {
     type Submitter = crate::io_uring::NoIoUring;
 
-    fn io_uring_submitter(&self) -> Option<&Self::Submitter> {
-        None
+    fn io_uring_submitter(&self) -> io::Result<&Self::Submitter> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "driver does not support io-uring",
+        ))
     }
 }

@@ -145,6 +145,16 @@ impl WindowsPipeSerialBackend {
         }
         Ok(())
     }
+
+    fn disconnect_and_log_failure(&mut self, reason: &'static str) {
+        if let Err(error) = self.disconnect() {
+            tracelimit::error_ratelimited!(
+                error = &error as &dyn std::error::Error,
+                reason,
+                "failed to prepare named pipe for reconnection"
+            );
+        }
+    }
 }
 
 impl From<WindowsPipeSerialBackend> for Resource<SerialBackendHandle> {
@@ -178,12 +188,7 @@ impl SerialIo for WindowsPipeSerialBackend {
             PipeState::Done | PipeState::Listening(_) => Poll::Ready(Ok(())),
             PipeState::Connected(pipe) => {
                 ready!(pipe.poll_closing(cx))?;
-                if let Err(err) = self.disconnect() {
-                    tracing::error!(
-                        error = &err as &dyn std::error::Error,
-                        "failed to prepare named pipe for reconnection"
-                    );
-                }
+                self.disconnect_and_log_failure("peer closed");
                 Poll::Ready(Ok(()))
             }
         }
@@ -199,8 +204,8 @@ impl SerialIo for WindowsPipeSerialBackend {
 }
 
 fn named_pipe_peer_identity(pipe: &File) -> io::Result<LocalPeerIdentity> {
-    let process_id = pal::windows::pipe::peer::client_process_id(pipe)?;
-    let sid = pal::windows::security::user_sid::process_user_sid(process_id)?;
+    let process_id = pipe.get_pipe_peer_process_id()?;
+    let sid = pal::windows::security::process_user_sid(process_id)?;
     let (bytes, length) = sid.to_fixed_bytes();
     LocalPeerIdentity::windows_sid(bytes, length)
 }
@@ -214,16 +219,18 @@ impl AsyncRead for WindowsPipeSerialBackend {
         match &mut self.state {
             PipeState::Done | PipeState::Listening(_) => Poll::Ready(Ok(0)),
             PipeState::Connected(pipe) => {
-                let r = ready!(Pin::new(pipe).poll_read(cx, buf));
-                if matches!(r, Ok(0)) {
-                    if let Err(err) = self.disconnect() {
-                        tracing::error!(
-                            error = &err as &dyn std::error::Error,
-                            "failed to prepare named pipe for reconnection"
-                        );
+                let result = ready!(Pin::new(pipe).poll_read(cx, buf));
+                match result {
+                    Ok(0) => {
+                        self.disconnect_and_log_failure("read EOF");
+                        Poll::Ready(Ok(0))
                     }
+                    Err(_) => {
+                        self.disconnect_and_log_failure("read failure");
+                        Poll::Ready(Ok(0))
+                    }
+                    result => Poll::Ready(result),
                 }
-                Poll::Ready(r)
             }
         }
     }
@@ -239,13 +246,8 @@ impl AsyncWrite for WindowsPipeSerialBackend {
             PipeState::Done | PipeState::Listening(_) => Poll::Ready(Ok(buf.len())),
             PipeState::Connected(pipe) => {
                 let result = ready!(Pin::new(pipe).poll_write(cx, buf));
-                if result.is_err()
-                    && let Err(error) = self.disconnect()
-                {
-                    tracing::error!(
-                        error = &error as &dyn std::error::Error,
-                        "failed to prepare named pipe after a write failure"
-                    );
+                if result.is_err() {
+                    self.disconnect_and_log_failure("write failure");
                 }
                 Poll::Ready(result)
             }
@@ -256,11 +258,11 @@ impl AsyncWrite for WindowsPipeSerialBackend {
         match &mut self.state {
             PipeState::Done | PipeState::Listening(_) => Poll::Ready(Ok(())),
             PipeState::Connected(pipe) => {
-                let r = ready!(Pin::new(pipe).poll_flush(cx));
-                if matches!(&r, Err(err) if err.kind() == io::ErrorKind::BrokenPipe) {
-                    return Poll::Ready(Ok(()));
+                let result = ready!(Pin::new(pipe).poll_flush(cx));
+                if result.is_err() {
+                    self.disconnect_and_log_failure("flush failure");
                 }
-                Poll::Ready(r)
+                Poll::Ready(result)
             }
         }
     }
@@ -269,11 +271,11 @@ impl AsyncWrite for WindowsPipeSerialBackend {
         match &mut self.state {
             PipeState::Done | PipeState::Listening(_) => Poll::Ready(Ok(())),
             PipeState::Connected(pipe) => {
-                let r = ready!(Pin::new(pipe).poll_close(cx));
-                if matches!(&r, Err(err) if err.kind() == io::ErrorKind::BrokenPipe) {
-                    return Poll::Ready(Ok(()));
+                let result = ready!(Pin::new(pipe).poll_close(cx));
+                if result.is_err() {
+                    self.disconnect_and_log_failure("close failure");
                 }
-                Poll::Ready(r)
+                Poll::Ready(result)
             }
         }
     }
@@ -287,7 +289,7 @@ mod tests {
     fn named_pipe_reports_the_current_process_identity() {
         let (server, _client) = pal::windows::pipe::bidirectional_pair(false).unwrap();
         let actual = named_pipe_peer_identity(&server).unwrap();
-        let sid = pal::windows::security::user_sid::current_process_user_sid().unwrap();
+        let sid = pal::windows::security::current_process_user_sid().unwrap();
         let (bytes, length) = sid.to_fixed_bytes();
         let expected = LocalPeerIdentity::windows_sid(bytes, length).unwrap();
         assert_eq!(actual, expected);

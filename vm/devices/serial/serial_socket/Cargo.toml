@@ -24,6 +24,7 @@ pal.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 pal.workspace = true
+tracelimit.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys.workspace = true

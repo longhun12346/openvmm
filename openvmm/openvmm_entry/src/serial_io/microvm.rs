@@ -5,13 +5,15 @@
 
 #[cfg(target_os = "linux")]
 use serial_socket::net::OpenSocketSerialConfig;
+#[cfg(any(target_os = "linux", windows))]
 use std::fs::File;
 use std::io;
-#[cfg(any(unix, windows))]
+#[cfg(any(target_os = "linux", windows))]
 use std::io::Read;
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use unix_socket::UnixListener;
+#[cfg(any(target_os = "linux", windows))]
 use vm_resource::IntoResource;
 use vm_resource::Resource;
 use vm_resource::kind::SerialBackendHandle;
@@ -93,14 +95,13 @@ pub fn bind_control_serial(path: &Path) -> io::Result<Resource<SerialBackendHand
         ));
     }
 
-    let user_sid = pal::windows::security::user_sid::current_process_user_sid()?;
+    let user_sid = pal::windows::security::current_process_user_sid()?;
     let descriptor = format!("D:P(A;;GA;;;SY)(A;;GA;;;{})", user_sid.to_string_sid())
         .parse::<LocalSecurityDescriptor>()?;
-    let pipe = pal::windows::pipe::peer::new_named_pipe_with_security(
+    let pipe = pal::windows::pipe::new_named_pipe_with_security(
         path,
         windows_sys::Win32::Foundation::GENERIC_READ
             | windows_sys::Win32::Foundation::GENERIC_WRITE,
-        pal::windows::pipe::Disposition::Create,
         pal::windows::pipe::PipeMode::Byte,
         &descriptor,
     )?;
@@ -116,7 +117,7 @@ pub fn bind_control_serial(_path: &Path) -> io::Result<Resource<SerialBackendHan
 }
 
 /// Consumes a one-way pipe containing exactly one nonzero 32-byte control capability.
-#[cfg(any(unix, windows))]
+#[cfg(any(target_os = "linux", windows))]
 pub fn read_control_capability(mut file: File) -> io::Result<[u8; 32]> {
     const CONTROL_CAPABILITY_LEN: usize = 32;
 
@@ -137,7 +138,8 @@ pub fn read_control_capability(mut file: File) -> io::Result<[u8; 32]> {
         use pal::windows::pipe::PipeExt as _;
         use windows_sys::Win32::System::Pipes::PIPE_NOWAIT;
 
-        if !pal::windows::pipe::peer::is_pipe(&file) {
+        // Only a pipe has a pipe state.
+        if file.get_pipe_state().is_err() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "control authentication input is not a one-way pipe",
@@ -204,6 +206,7 @@ pub fn read_control_capability(mut file: File) -> io::Result<[u8; 32]> {
     Ok(capability)
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn control_pipe_would_block(error: &io::Error) -> bool {
     if error.kind() == io::ErrorKind::WouldBlock {
         return true;
@@ -218,6 +221,7 @@ fn control_pipe_would_block(error: &io::Error) -> bool {
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn control_pipe_is_closed(error: &io::Error) -> bool {
     #[cfg(windows)]
     {
@@ -423,6 +427,16 @@ mod windows_tests {
         assert_eq!(
             read_control_capability(read).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn control_capability_rejects_non_pipe_input() {
+        assert_eq!(
+            read_control_capability(tempfile::tempfile().unwrap())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
         );
     }
 }

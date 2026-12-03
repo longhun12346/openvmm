@@ -13,7 +13,6 @@ use mesh::rpc::FailableRpc;
 use mesh::rpc::Rpc;
 use std::fmt;
 use std::fs::File;
-use std::time::Duration;
 use vm_resource::Resource;
 use vm_resource::kind::PciDeviceHandleKind;
 use vm_resource::kind::VmbusDeviceHandleKind;
@@ -21,19 +20,29 @@ use vm_resource::kind::VmbusDeviceHandleKind;
 #[derive(MeshPayload)]
 pub enum VmRpc {
     Save(FailableRpc<(), ProtobufMessage>),
-    /// Boundedly quiesce the VM and return saved state while leaving it stopped.
-    QuiesceForSnapshot(Rpc<Duration, Result<SnapshotSaveResponse, SnapshotQuiesceError>>),
-    /// Resume a VM after a rollback-safe snapshot failure before commit.
-    ResumeAfterFailedSnapshot(FailableRpc<Duration, ()>),
+    /// Quiesce the VM and return saved state while leaving it stopped.
+    ///
+    /// The quiesce has no deadline: the process that drives the VM bounds the
+    /// capture.
+    QuiesceForSnapshot(Rpc<(), Result<SnapshotSaveResponse, SnapshotQuiesceError>>),
+    /// Resume a VM after a snapshot failure that followed a complete quiesce,
+    /// before commit.
+    ResumeAfterFailedSnapshot(FailableRpc<(), ()>),
     /// Release a post-OUT boundary without starting a snapshot transaction.
     ReleaseSnapshotBoundary(FailableRpc<(), ()>),
     Resume(FailableRpc<(), bool>),
-    Pause(Rpc<(), bool>),
+    /// Pause the VM, returning whether it was running.
+    ///
+    /// Fails if a state unit does not stop; the worker then tears the VM
+    /// down, since that unit can never start again.
+    Pause(FailableRpc<(), bool>),
     ClearHalt(Rpc<(), bool>),
     Reset(FailableRpc<(), ()>),
     Nmi(Rpc<u32, ()>),
     AddVmbusDevice(FailableRpc<(DeviceVtl, Resource<VmbusDeviceHandleKind>), ()>),
     ConnectHvsock(FailableRpc<(CancelContext, Guid, DeviceVtl), unix_socket::UnixStream>),
+    AddHvsockListener(FailableRpc<(DeviceVtl, Guid, unix_socket::UnixListener), ()>),
+    RemoveHvsockListener(FailableRpc<(DeviceVtl, Guid), ()>),
     PulseSaveRestore(Rpc<(), Result<(), PulseSaveRestoreError>>),
     StartReloadIgvm(FailableRpc<File, ()>),
     CompleteReloadIgvm(FailableRpc<bool, ()>),
@@ -60,7 +69,7 @@ pub enum VmRpc {
     DumpState(FailableRpc<File, ()>),
 }
 
-/// State returned after a successful bounded snapshot quiesce.
+/// State returned after a successful snapshot quiesce.
 #[derive(Debug, MeshPayload)]
 pub struct SnapshotSaveResponse {
     /// Encoded VM saved state.
@@ -69,23 +78,23 @@ pub struct SnapshotSaveResponse {
     pub state_unit_names: Vec<String>,
     /// Effective Linux direct command line loaded into the guest.
     pub effective_command_line: String,
-    /// The NVX time ABI records of the capture, which make the manifest
-    /// version 6.
+    /// The NVX time ABI records of the capture.
     pub time: crate::time_abi::TimeCapture,
 }
 
-/// Failure classification for a bounded snapshot quiesce/save operation.
+/// Failure classification for a snapshot quiesce/save operation.
 #[derive(Debug, MeshPayload, thiserror::Error)]
 pub enum SnapshotQuiesceError {
     /// The request was rejected before any state transition began.
     #[error("snapshot quiesce request was rejected")]
     Rejected(#[source] RemoteError),
-    /// No uncertain transition occurred; the controller may request rollback.
-    #[error("snapshot quiesce failed without uncertain state")]
+    /// The VM quiesced completely; the controller may request rollback.
+    #[error("snapshot failed after the VM quiesced")]
     RollbackSafe(#[source] RemoteError),
-    /// A unit may have partially transitioned; the VM must be terminated.
-    #[error("snapshot quiesce left uncertain state")]
-    Uncertain(#[source] RemoteError),
+    /// A state unit did not stop, so the VM can neither roll back nor run
+    /// again; the controller terminates the source.
+    #[error("snapshot quiesce left the VM unable to run again")]
+    Unrecoverable(#[source] RemoteError),
 }
 
 #[derive(Debug, MeshPayload, thiserror::Error)]
@@ -118,6 +127,8 @@ impl fmt::Debug for VmRpc {
             VmRpc::Nmi(_) => "Nmi",
             VmRpc::AddVmbusDevice(_) => "AddVmbusDevice",
             VmRpc::ConnectHvsock(_) => "ConnectHvsock",
+            VmRpc::AddHvsockListener(_) => "AddHvsockListener",
+            VmRpc::RemoveHvsockListener(_) => "RemoveHvsockListener",
             VmRpc::PulseSaveRestore(_) => "PulseSaveRestore",
             VmRpc::StartReloadIgvm(_) => "StartReloadIgvm",
             VmRpc::CompleteReloadIgvm(_) => "CompleteReloadIgvm",

@@ -45,15 +45,16 @@ fixes the remaining guest-visible configuration:
 | Stable ID | `fs:microvm0` |
 | Tag | `microvm` |
 | Transport | virtio-mmio at `0xd0001000` |
-| Interrupt | IRQ 6 |
+| Interrupt | IRQ 17, an IOAPIC input past the ISA IRQs |
 | Queues | One high-priority and one request queue |
-| Features | Indirect descriptors, event index, version 1, access-platform |
+| Features | Indirect descriptors, event index, version 1 |
 | DAX window | None |
 | Cache policy | Zero entry and attribute lifetimes |
 | File policy | Direct I/O |
 | Maximum write | 1 MiB payload plus protocol headers |
 | Symbolic links | `rw`: created with the exact target; `ro`: `EROFS` |
-| Rename flags | Linux host: passed to `renameat2`, so `RENAME_EXCHANGE` swaps two names; Windows host: `EINVAL` |
+| Device nodes | `rw`: `mknod` of a character or block device fails with `EPERM`; `ro`: `EROFS` |
+| Rename flags | `RENAME_NOREPLACE` or `RENAME_EXCHANGE`: passed to `renameat2` on a Linux host, so `RENAME_EXCHANGE` swaps two names, and `EINVAL` on a Windows host; other flags, such as `RENAME_WHITEOUT`: `EINVAL` |
 
 ### Several host directories
 
@@ -86,8 +87,9 @@ to a read-only child through any path. A rename between two children fails
 with `EXDEV`, as one across mounts does. A hard link between two children
 fails with `EROFS` when its destination is read-only, as Linux reports a
 read-only destination first, and with `EXDEV` otherwise. Inode numbers are
-namespaced per child, which makes a collision between children unlikely but
-not impossible.
+namespaced per child, as they are per host device (see
+[Inode numbers](#inode-numbers)), which makes a collision between children
+unlikely but not impossible.
 
 OpenVMM rejects host paths that equal, contain, or are contained in one
 another (compared after canonicalization and by root object identity),
@@ -121,6 +123,10 @@ openvmm --machine microvm \
   file child whose host path is not a regular file, and a directory child
   whose host path is not a directory, so a directory that replaces a shared
   file is never exported in its place.
+- OpenVMM also refuses a file whose name contains a backslash or a colon, as
+  in a Windows path that names an alternate data stream, because HostFs
+  refuses such a name in every path of a share, so the guest could never
+  reach the file.
 - A read-only file rejects every modification with `EROFS`, whichever guest
   mount reaches it. A read-write file can be written and truncated, but it
   cannot be removed or renamed, because its parent is the aggregate's
@@ -198,10 +204,13 @@ with `--mount-write` of anything outside the writable paths, fail with
 creating, linking, renaming, or removing an entry; writing, truncating, or
 opening a file for writing; and changing attributes or extended attributes.
 Moving an entry into or out of a writable path changes a read-only directory,
-so it also fails with `EROFS`. A hard link to a read-only file from inside a
-writable path would make the file writable, so it fails with `EXDEV`, as a
-link across mounts does. An object with several names is writable only if
-every name that the guest has used for it is writable.
+so it also fails with `EROFS`. A rename moves everything below the names that
+it changes, so it fails with `EROFS` as well when a denied path lies below its
+source or its destination: it would move the hidden entries where the guest
+can reach them, or the guest's entries into the denied path. A hard link to a
+read-only file from inside a writable path would make the file writable, so it
+fails with `EXDEV`, as a link across mounts does. An object with several names
+is writable only if every name that the guest has used for it is writable.
 
 OpenVMM canonicalizes each policy path relative to its export and rejects
 paths that do not exist, paths outside the roots, a root as an allowed or
@@ -211,6 +220,24 @@ nested-mount crossings before opening the device. A name in a policy path may
 contain spaces, but it may not begin or end with one, and other whitespace,
 backslashes, and colons are rejected. HostFs also requires every
 traverse-only path to be a directory when it attaches the share.
+
+Windows also resolves a name in another case, unless its directory is case
+sensitive, and the 8.3 short name of a long name. On a Windows host, HostFs
+therefore also matches names to the policy's paths ignoring case wherever that
+restricts the guest more: a name that differs from a denied or allowed path
+only in case is as restricted as that path, so it reaches no part of a denied
+path and cannot change a traverse-only directory, and a rename fails when a
+denied path lies below its source or its destination in any case. Another
+case never exposes an allowed path or makes a writable path writable. The
+guest reaches an existing entry only by the name that Windows stores for it,
+as on Linux: another name of the entry fails with `ENOENT` when the guest
+looks it up, removes it, or renames it, and with `EACCES` when the guest opens
+it with `O_CREAT` but not `O_EXCL`, or renames another entry onto it. A node
+fails with `ENOENT` once its names reach an entry that Windows stores under
+other names, as after the host changes the case of one. Renaming an entry to
+its own name in another case changes the case of that name. Creating an entry
+exclusively under another name of an existing entry fails with `EEXIST`,
+because Windows holds the name.
 
 `--mount-deny` may name the root of the `--mount` or of a `--mount-child`
 when `--mount-allow` paths expose parts of it. The root is then
@@ -285,12 +312,17 @@ other than OpenVMM's own, or dropping OpenVMM's other supplementary groups,
 needs `CAP_SETUID` and `CAP_SETGID`, for example as ambient capabilities of
 an unprivileged OpenVMM process. Without them, only a caller whose UID and
 GID match OpenVMM's filesystem UID and GID can run, and only if OpenVMM has
-no other supplementary groups. A request that cannot run as its caller,
-because a credential switch fails or the capabilities are missing, fails
-with `EPERM`; HostFs never falls back to OpenVMM's identity, groups, or
-capabilities. `caller` mode requires a Linux host. Windows has no
-per-request POSIX identity to switch to, so OpenVMM rejects
-`--mount-owner caller` there.
+no other supplementary groups. In a user namespace that does not map every
+group, Linux reports each unmapped group as its overflow GID, 65534 by
+default, and a thread that drops such a group cannot regain it. There, no
+request can run as its caller while OpenVMM has a supplementary group that
+reads as the overflow GID, even one that the namespace maps, so start
+OpenVMM there without such groups. A request
+that cannot run as its caller, because a credential switch fails or the
+capabilities are missing, fails with `EPERM`; HostFs never falls back to
+OpenVMM's identity, groups, or capabilities. `caller` mode requires a Linux
+host. Windows has no per-request POSIX identity to switch to, so OpenVMM
+rejects `--mount-owner caller` there.
 
 ```admonish warning
 The guest kernel reports each caller's identity, and guest root may assume
@@ -305,6 +337,23 @@ identity.
 
 `SectionFs`, alternate tags, PCI transport, DAX, and extra queues are not part
 of the microVM profile.
+
+## Inode numbers
+
+The guest sees a share, or an aggregate, as one filesystem with one device
+number, even when the host directory spans several host filesystems, such as
+a nested mount or btrfs subvolumes, whose inode numbers repeat each other's.
+HostFs therefore mixes a key of each host device other than the share's own
+into the inode numbers of that device's objects, so that objects of different
+devices share an inode number in the guest only by a rare coincidence. The
+objects of a share's own device keep their host inode numbers, which an
+aggregate namespaces per child. On a Windows host, HostFs does not tell host
+volumes apart.
+
+A microVM snapshot from a release that did not mix host devices into inode
+numbers restores with the inode numbers that it recorded. When the guest held
+an object of another host device than the share's own, which shows that
+numbering, the restored share keeps numbering all of its objects that way.
 
 ## Snapshot attachments
 
@@ -328,6 +377,12 @@ without being followed, and an alias whose ancestor has become a link fails
 restore. A handle that the guest held open for writing must still be on a
 writable path.
 
+Capture checks those identities first, rather than save a snapshot that
+cannot restore: it fails while the guest holds an object whose name the host
+has given to another object, as host software does when it renames a new file
+over a file that the guest holds open, until the guest kernel releases that
+object, as it does once the guest closes the file.
+
 A snapshot of an aggregate records each child's name, canonical host path,
 root identity, access mode, and denied, allowed, and writable paths, and the
 attachment's identity is the SHA-256 of the children's names and root
@@ -338,11 +393,9 @@ canonical host paths, and modes, with the same policy paths and
 as it does a single directory's. The aggregate's root lists the children in
 the same order, so its directory handles and cookies stay valid.
 
-The device state of an attachment with allowed or writable paths records its
-complete access policy, and a restore must supply the same one. OpenVMM
-releases that predate these paths reject that state rather than restore the
-share without them. The device state of an aggregate records its children
-and their policies, and releases that predate aggregates reject it.
+The device state of an attachment records its complete access policy, and a
+restore must supply the same one. The device state of an aggregate records
+its children and their policies.
 
 `--mount-owner caller` applies only to guest requests. Capture and restore
 still revalidate saved names and reopen saved handles as the OpenVMM process.
@@ -350,23 +403,32 @@ Unless OpenVMM may bypass file permissions, as root may, capture therefore
 fails while the guest holds a name inside a directory that OpenVMM cannot
 search. Restore fails when OpenVMM cannot reopen a saved handle with its saved
 access, such as a handle open for writing on a file that a guest caller owns.
-OpenVMM releases that predate `--mount-owner` reject the device state of a
-`caller` attachment rather than restore it as `vmm`.
+The device state records the `--mount-owner` mode, and a restore must supply
+the same one.
 
-A snapshot captured without `--mount` records the slot as dormant. It may
-restore without an attachment, or bind one new `--mount` attachment to the
-slot, but not an aggregate. Because execution resumes after the cold-boot
-mount hook, the guest must mount the newly attached backend explicitly:
+A snapshot captured without `--mount` or `--mount-aggregate` records the slot
+as dormant. It may restore without an attachment, or bind one new `--mount`
+attachment to the slot. A platform snapshot may instead bind a new aggregate,
+with `--mount-aggregate` and its `--mount-child` options, policy paths, and
+`--mount-owner` mode, which OpenVMM validates as at a cold boot, before any
+vCPU runs; snapshots of other tiers, and untiered snapshots, cannot. Either
+attachment keeps the slot's device, whose stable ID, tag, MMIO range,
+interrupt, features, and queues the snapshot fixes, and the captured kernel
+command line, which has no `virtfs_*` tokens, so OpenVMM tells the guest
+nothing about the new attachment. Because execution resumes after the
+cold-boot mount hook, the guest must learn the attachment from its host and
+mount the newly attached backend explicitly:
 
 ```bash
 mkdir -p /mnt/share
 mount -t virtiofs microvm /mnt/share
 ```
 
-Snapshots created before the dormant-slot capability cannot add a restore-time
-attachment and fail with a compatibility error. Snapshots that an earlier
-OpenVMM captured with a second virtio-fs slot, `fs:microvm1`, cannot be
-restored.
+A tiered restore starts the device behind the post-restore input gate that
+[Snapshots](../../../user_guide/openvmm/snapshots.md) describes. Requests that
+the guest sends before it acknowledges the restore stay on their virtqueues,
+and OpenVMM serves them once it releases device input, so post-restore repair
+must not wait for a virtio-fs reply.
 
 ```admonish warning
 An ordinary host directory is live external state. Host changes after capture
@@ -389,20 +451,31 @@ absolute and parent-relative aliases, does not follow symbolic links or
 Windows reparse points while resolving guest or saved objects, and enforces
 read-only mode before invoking a host mutation.
 
+The guest cannot make a device node in a microVM share. Linux lets even an
+unprivileged process make a whiteout, character device 0:0, which host
+overlay mounts and tools treat as a deleted file, and a privileged OpenVMM
+could make any device node. HostFs therefore refuses `mknod` of a character
+or block device with `EPERM`, and a rename with `RENAME_WHITEOUT`, which
+leaves a whiteout at the old name, with `EINVAL`, before it asks the host.
+The standard machine's HostFs passes both to the host.
+
 On Linux, every host operation opens the parent directory of its path with
-`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`, or with one
-`O_NOFOLLOW` open per component where `openat2` is unavailable, and applies
-the operation to the final component without following it. Extended
-attributes and file system statistics use that pinned directory rather than
-an absolute host path. Neither a guest-created link nor a concurrent rename
-can therefore redirect an operation outside the export. On Windows, the guest
+`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` and applies the operation to
+the final component without following it, so a share fails to open on a host
+without `openat2`, such as Linux before 5.6. Extended attributes and file
+system statistics are resolved the same way rather than through an absolute
+host path. Neither a guest-created link nor a concurrent rename can therefore
+redirect an operation outside the export. On Windows, the guest
 can only create WSL-style links, which are never followed, and HostFs rejects
 any ancestor that is a symbolic link or reparse point before each operation.
 
 Denied paths are enforced in the server namespace rather than by guest mount
 layout. Lookup and mutation operations reject denied prefixes, directory
 enumeration omits their names, and denied root object identities reject
-hard-link, junction, and bind-mount aliases. A traverse-only directory's object
+hard-link, junction, and bind-mount aliases. On Windows, they also reject a
+denied prefix in another case, and the guest reaches no entry by another name
+than the one that Windows stores, so neither a name in another case nor an
+8.3 short name reaches a denied path. A traverse-only directory's object
 is accepted only at its own path, and only as a directory, so neither a host
 rename nor another name for it exposes its hidden entries. A guest-created
 link cannot reach a denied path because the guest resolves it and every

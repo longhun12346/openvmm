@@ -38,19 +38,21 @@ To run these examples using a pre-compiled copy of OpenVMM, swap `cargo run
 
 ### microVM sandbox block devices
 
-`--machine microvm` is the only microVM profile. It assigns up to three
-read-only lower layers and one writable scratch device to fixed virtio-mmio
+`--machine microvm` is the only microVM profile. It assigns one read-only
+`distro` layer and one writable scratch device to fixed virtio-mmio
 locations:
 
 | Role | Access | MMIO address | IRQ |
 | --- | --- | ---: | ---: |
-| `distro` | read-only | `0xd0003000` | 4 |
-| `runtime` | read-only | `0xd0004000` | 12 |
-| `custom` | read-only | `0xd0005000` | 9 |
-| `scratch` | writable | `0xd0006000` | 11 |
+| `distro` | read-only | `0xd0003000` | 19 |
+| `scratch` | writable | `0xd0006000` | 22 |
 
-Use `--microvm-sandbox-block ROLE:DISK`, in the order shown. Lower-layer
-roles require the normal disk `,ro` option and a non-empty topology must end
+The windows `0xd0004000` and `0xd0005000` between them, and their IRQs 20 and
+21, are unassigned. Each IRQ is an IOAPIC input past the ISA IRQs, which the
+PIC does not see.
+
+Use `--microvm-sandbox-block ROLE:DISK`, in the order shown. The `distro`
+role requires the normal disk `,ro` option and a non-empty topology must end
 with `scratch`, except for the RAM-backed overlay layout described below;
 ordinary `--virtio-blk` is intentionally rejected.
 For example:
@@ -58,15 +60,13 @@ For example:
 ```shell
 openvmm --machine microvm --kernel vmlinux --initrd initramfs.cpio.gz \
   --microvm-sandbox-block distro:file:distro.erofs,ro \
-  --microvm-sandbox-block runtime:file:runtime.erofs,ro \
-  --microvm-sandbox-block custom:file:custom.erofs,ro \
   --microvm-sandbox-block scratch:file:scratch.img
 ```
 
 Capture and restore support cached regular raw files. Capture records
-the role, access mode, exact geometry, and SHA-256 of every read-only layer. A
-normal snapshot request pairs the writable scratch as `scratch.img`; restore
-accepts the read-only layer arguments again and creates a private scratch copy
+the role, access mode, exact geometry, and SHA-256 of the read-only `distro`
+layer. A normal snapshot request pairs the writable scratch as `scratch.img`;
+restore accepts the `distro` argument again and creates a private scratch copy
 from that artifact. A pre-mount request may select fresh-scratch policy instead,
 in which case restore requires a new writable scratch file of matching size.
 
@@ -93,8 +93,12 @@ NUMA, xAPIC mode, and contiguous APIC IDs `0..N-1`; APIC ID 0 is the BSP.
 Custom socket, SMT, APIC, x2APIC, and NUMA options are rejected.
 
 The microVM uses fixed virtio device slots and sandbox block roles. Its
-persisted ABI and boot layout remain value 2. The
-MP floating pointer begins at `0x0`, the MP configuration table at `0x400`,
+persisted ABI is value 1 and its boot layout value 1. Each fixed virtio device
+offers an exact feature mask, which never includes `VIRTIO_F_ACCESS_PLATFORM`,
+since the microVM has no IOMMU, nor packed virtqueues, and interrupts on an
+IOAPIC input of its own past the ISA IRQs, the same on every backend. The
+MP floating pointer begins at `0x0`, the MP configuration table, which routes
+all 24 IOAPIC inputs, at `0x400`,
 the boot GDT at `0x1000`, and the Linux zero page at `0x2000`. No ACPI MADT or
 SMBIOS data is exposed.
 
@@ -211,11 +215,32 @@ The file `windows.vhdx` can be any format of VHD(X).
 VHDX files (dynamic, fixed, and differencing) are supported on non-Windows
 platforms via the pure-Rust [`vhdx`](../../reference/backends/vhdx.md)
 parser. On Windows, `.vhdx` files use the native kernel-mode VHD path
-instead. Fixed VHD1 images work on all platforms. Dynamic and differencing VHD1
-files are **not** supported — convert them to VHDX first:
+instead. OpenVMM identifies VHD1 images by the `.vhd` extension. Fixed VHD1
+images work on all platforms, while dynamic and differencing VHD1 images
+require Windows. Convert non-fixed VHD1 images to VHDX for use on Linux:
 
 ```bash
 qemu-img convert -f vpc -O vhdx dynamic.vhd converted.vhdx
+```
+
+Fixed VHD1 images require cached I/O on every host. VHDX images also require
+cached I/O on Linux.
+
+OpenVMM currently supports only the read-only `monolithicFlat` and
+`twoGbMaxExtentFlat`
+[VMDK disk types](../../reference/backends/vmdk.md). Sparse and parent-backed
+VMDKs, writes, and direct I/O are not supported. Multi-process mesh messages
+can carry at most 64 file handles, so VMDKs with more than 64 distinct
+regular-file `FLAT` sources require `--single-process`. See the VMDK support
+page for additional transport considerations.
+
+When attaching a VMDK as a file disk, pass the `ro` flag because file disks are
+writable by default:
+
+```bash
+cargo run -- --uefi \
+  --vmbus-scsi id=scsi0 \
+  --disk file:path/to/disk.vmdk,ro,on=scsi0
 ```
 
 Also, note the use of `memdiff`, which creates a memory-backed "differencing

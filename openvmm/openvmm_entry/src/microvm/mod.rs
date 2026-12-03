@@ -18,36 +18,23 @@ pub(crate) use config::MicrovmConfigBuilder;
 pub(crate) use console::MICROVM_CONSOLE_ATTACHMENT_KIND;
 #[cfg(test)]
 pub(crate) use console::MICROVM_CONSOLE_STABLE_ID;
+pub(crate) use console::MICROVM_CONSOLE_TCP_REFUSED;
 #[cfg(any(feature = "ttrpc", feature = "grpc"))]
 pub(crate) use console::MICROVM_CONTROL_CONSOLE_ATTACHMENT_KIND;
 #[cfg(any(feature = "ttrpc", feature = "grpc"))]
 pub(crate) use console::MICROVM_CONTROL_CONSOLE_STABLE_ID;
 pub(crate) use console::MicrovmConsoleSocketCleanup;
-#[cfg(any(feature = "ttrpc", feature = "grpc"))]
-pub(crate) use console::microvm_console_attachment_from_cli;
-#[cfg(any(feature = "ttrpc", feature = "grpc"))]
+#[cfg(all(test, any(feature = "ttrpc", feature = "grpc")))]
 pub(crate) use console::microvm_console_attachment_from_snapshot;
-#[cfg(any(feature = "ttrpc", feature = "grpc"))]
-pub(crate) use console::microvm_console_socket_cleanup;
-#[cfg(any(feature = "ttrpc", feature = "grpc"))]
-pub(crate) use console::validate_microvm_console_attachment_namespace;
-#[cfg(any(feature = "ttrpc", feature = "grpc"))]
-pub(crate) use filesystem::microvm_filesystem_attachment;
-#[cfg(any(feature = "ttrpc", feature = "grpc"))]
-pub(crate) use filesystem::microvm_filesystem_from_snapshot;
-#[cfg(any(feature = "ttrpc", feature = "grpc"))]
-pub(crate) use filesystem::microvm_filesystem_slot_from_snapshot;
+#[cfg(all(test, any(feature = "ttrpc", feature = "grpc")))]
+pub(crate) use console::microvm_console_disconnect_policy;
 pub(crate) use filesystem::validate_microvm_filesystem_private_storage;
 pub(crate) use launch::MicrovmLaunch;
 pub(crate) use restore::ExpectedRestoreContract;
 pub(crate) use restore::MicrovmRestore;
 pub(crate) use restore::TimeAbiRestore;
 pub(crate) use restore::TimeAbiRestoreOptions;
-#[cfg(any(feature = "ttrpc", feature = "grpc"))]
-pub(crate) use restore::fresh_microvm_generation_id;
 pub(crate) use restore::prepare_restore;
-#[cfg(any(feature = "ttrpc", feature = "grpc"))]
-pub(crate) use restore::restore_packet_base;
 pub(crate) use restore::validate_restore_contract;
 pub(crate) use verify::fatal_error_message;
 pub(crate) use verify::report_time_abi_verification;
@@ -106,7 +93,10 @@ pub(crate) struct MicrovmResources {
     pub(crate) control_console_socket_cleanup: Option<MicrovmConsoleSocketCleanup>,
     /// Snapshot identity of the portable network attachment.
     pub(crate) network_attachment: Option<SnapshotAttachment>,
-    /// The bound run-scoped egress policy.
+    /// The egress policy that the snapshot contract records: the bound
+    /// run-scoped policy, except at a restore with `--restore-network-policy`,
+    /// where it is the complete deny-all of the template whose policy the
+    /// restore replaces.
     pub(crate) egress_policy: Option<EgressPolicy>,
     /// The live host side of the attached filesystem.
     pub(crate) filesystem: Option<MicrovmFilesystemHost>,
@@ -144,7 +134,8 @@ impl MicrovmResources {
 /// Configures the chipset devices of a microVM for the time ABI: puts the PIT
 /// in strict mode, which forbids a periodic channel 0 at capture and restore
 /// (`E_PIT_ACTIVE`), and returns the portb device's time ABI configuration,
-/// with the restore packet of a restore.
+/// with the restore packet of a restore. The VM worker provides the host
+/// fields of the time samples, and applies the hooks that alter them.
 pub(crate) fn time_abi_chipset(
     chipset_devices: &mut [vmotherboard::ChipsetDeviceHandle],
     hooks: &virt::time_abi::TimeAbiTestHooks,
@@ -163,7 +154,6 @@ pub(crate) fn time_abi_chipset(
         generation: restore
             .as_ref()
             .map_or(0, |restore| restore.base.generation),
-        utc_offset_ms: hooks.utc_offset_ms,
         sample_delay_us: hooks.sample_delay_us,
         test_hooks: hooks.active(),
         restore,

@@ -36,6 +36,11 @@
 //!   every created VP, reads it back, and resumes partition time right after a
 //!   good read-back. Guest time therefore runs from the restore anchor, as on
 //!   the other backends, instead of waiting for the first VP run.
+//! - With partition time running, VP 0's TSC is the host TSC plus a constant
+//!   offset. The backend measures it at every start by reading VP 0's TSC
+//!   between two host TSC reads, after resuming partition time, which
+//!   preflight, a reset, and a stop freeze; the offset pairs the guest TSC
+//!   with host UTC in every time sample.
 //!
 //! These semantics were verified on hypervisor builds 10.0.26100.30000 (bare
 //! metal) and 10.0.26100.9444 (Azure nested), where they are identical.
@@ -86,7 +91,12 @@ use virt::time_abi::msr::MSR_TSC_INVARIANT_CONTROL;
 use virt::time_abi::msr::MSR_VP_INDEX;
 use virt::time_abi::msr::amd_config_msr_read;
 use virt::time_abi::msr::amd_config_msr_write;
+use virt::time_abi::phase_us;
+use virt::time_abi::publish::NativeRateBasis;
 use virt::time_abi::surface::SupportedCpuSurface;
+use virt::time_abi::tsc::GuestTscOffset;
+use virt::time_abi::tsc::OffsetSearch;
+use virt::time_abi::tsc_restart;
 
 /// The identity MSRs that OpenVMM serves. The hypervisor raises #GP for
 /// every other MSR of the identity range.
@@ -1153,6 +1163,7 @@ impl TimeAbiBackend for MshvPartition {
         Ok(BackendPreflight {
             msr_route: IdentityMsrRoute::ExitToVmm,
             sync: TscSyncMethod::FrozenWrite,
+            native_rate: NativeRateBasis::Hypervisor,
         })
     }
 
@@ -1238,6 +1249,7 @@ impl TimeAbiBackend for MshvPartition {
                 "VP 0 does not exist",
             ));
         }
+        let tsc_hz = self.native_tsc_hz()?;
 
         // Freeze partition time so that every VP holds the target from the
         // anchor until the read-back, then resume it right away.
@@ -1279,6 +1291,7 @@ impl TimeAbiBackend for MshvPartition {
         // A failed set leaves time frozen; the restore fails and tears the
         // partition down.
         let thawed = result.is_ok();
+        let resuming = sample_host_time();
         if thawed {
             self.inner.thaw_time().map_err(|error| {
                 TimeAbiError::new(
@@ -1287,6 +1300,7 @@ impl TimeAbiBackend for MshvPartition {
                 )
             })?;
         }
+        let resumed = sample_host_time();
         tracing::info!(
             created_vps = created.len(),
             vp_capacity = self.inner.vps.len(),
@@ -1294,17 +1308,57 @@ impl TimeAbiBackend for MshvPartition {
             readback_equal = result.is_ok(),
             thawed,
             freeze_us = frozen.as_micros() as u64,
-            write_us = (written - frozen).as_micros() as u64,
+            write_us = phase_us(frozen, written),
             total_us = started.elapsed().as_micros() as u64,
             "time ABI: synchronized TSC set while partition time is frozen"
         );
         result?;
+        // The hypervisor restarts every VP's TSC from the target somewhere
+        // inside the call that resumes partition time, which can take tens of
+        // microseconds to return. VP 0's TSC, read with host time after the
+        // call, places the restart.
+        let before = sample_host_time()?;
+        let tsc =
+            get_vp_tsc(vmfd, VpIndex::BSP).map_err(|error| failed(VpIndex::BSP, "read", error))?;
+        let after = sample_host_time()?;
+        let pair = AnchorCandidate { tsc, before, after }.anchor();
         Ok(TscSetReport {
             target,
             sample,
+            resumed: tsc_restart(target, tsc_hz, &resuming?, &resumed?, &pair),
             readback,
             method: TscSyncMethod::FrozenWrite,
         })
+    }
+
+    fn guest_tsc_offset(&self) -> Result<GuestTscOffset, TimeAbiError> {
+        let anchor_error = |message: String| TimeAbiError::new(TimeAbiCode::TscAnchor, message);
+        // Partition time stays frozen after preflight, a reset, or a stop
+        // until the partition starts, which resumes it before any VP runs.
+        // Resume it now, so that the guest TSC keeps the measured offset.
+        self.inner.thaw_time().map_err(|error| {
+            anchor_error(format!(
+                "cannot resume partition time: {}",
+                error_chain(&error)
+            ))
+        })?;
+        let tsc_hz = self.native_tsc_hz()?;
+        let search = OffsetSearch::at_rate(tsc_hz);
+        let measured =
+            GuestTscOffset::measure(search, || get_vp_tsc(&self.inner.vmfd, VpIndex::BSP))
+                .map_err(|error| {
+                    anchor_error(format!(
+                        "cannot read the TSC of VP 0: {}",
+                        error_chain(&error)
+                    ))
+                })?
+                .ok_or_else(|| {
+                    anchor_error(
+                        "the host TSC went backwards around every read of VP 0's TSC".into(),
+                    )
+                })?;
+        measured.log(tsc_hz);
+        measured.within_bound(search, tsc_hz)
     }
 }
 
@@ -1672,8 +1726,11 @@ mod tests {
             xsave: 0x3f,
         };
         let args = with_features(
-            super::super::partition_create_args(&virt::ProtoPartitionIsolation::None, false, false)
-                .unwrap(),
+            super::super::partition_create_args(
+                &virt::ProtoPartitionIsolation::None,
+                super::super::PartitionCreateOptions::default(),
+            )
+            .unwrap(),
             features,
         );
         let banks = args.pt_cpu_fbanks;
@@ -1845,6 +1902,7 @@ mod hw {
     use virt::time_abi::identity::check_time_bits;
     use virt::time_abi::rate::LAPIC_HZ_HYPERV;
     use virt::time_abi::rate::check_plausible_tsc_hz;
+    use virt::time_abi::tsc::HostTscBracket;
     use vm_topology::memory::MemoryLayout;
     use vm_topology::processor::TopologyBuilder;
     use vm_topology::processor::x86::X2ApicState;
@@ -2022,11 +2080,22 @@ mod hw {
                 BackendPreflight {
                     msr_route: IdentityMsrRoute::ExitToVmm,
                     sync: TscSyncMethod::FrozenWrite,
+                    native_rate: NativeRateBasis::Hypervisor,
                 }
             );
             // Preflight leaves partition time frozen, as a reset does, until
             // the synchronized TSC set or the first VP run resumes it.
             assert!(*partition.inner.time_frozen.lock());
+            // The offset measurement resumes it, so that the offset holds.
+            let offset = backend.guest_tsc_offset().unwrap();
+            assert!(!*partition.inner.time_frozen.lock());
+            let (bracket, tsc) =
+                HostTscBracket::around(|| get_vp_tsc(&partition.inner.vmfd, VpIndex::BSP).unwrap());
+            let read = GuestTscOffset::from_bracket(tsc, bracket).unwrap();
+            assert!(
+                offset.agrees_with(&read),
+                "{offset:x?} {read:x?} with {created} VPs"
+            );
             partition.inner.thaw_time().unwrap();
             let tsc_hz = backend.native_tsc_hz().unwrap();
             check_plausible_tsc_hz(tsc_hz).unwrap();
@@ -2138,8 +2207,35 @@ mod hw {
             assert_eq!(report.target, target);
             assert_eq!(Some(report.sample), anchor);
             assert_eq!(report.method, TscSyncMethod::FrozenWrite);
+            let resumed_ns = report
+                .resumed
+                .monotonic_ns
+                .checked_sub(report.sample.monotonic_ns)
+                .expect("time resumes after the anchor");
             let expected: Vec<_> = (0..created).map(|vp| (VpIndex::new(vp), target)).collect();
             assert_eq!(report.readback, expected);
+
+            // The TSCs run from the target from the reported instant: VP 0's
+            // TSC, read between two host samples, places the instant at which
+            // it was the target within half the read.
+            let (width, at_target) = (0..5)
+                .map(|_| {
+                    let before = sample_host_time().unwrap();
+                    let tsc = get_vp_tsc(&partition.inner.vmfd, VpIndex::BSP).unwrap();
+                    let after = sample_host_time().unwrap();
+                    let width = after.monotonic_ns - before.monotonic_ns;
+                    let since = u128::from(tsc - target) * 1_000_000_000 / u128::from(tsc_hz);
+                    (width, before.monotonic_ns + width / 2 - since as u64)
+                })
+                .min_by_key(|&(width, _)| width)
+                .unwrap();
+            let restart_ns = at_target as i64 - report.resumed.monotonic_ns as i64;
+            // Each read places the instant within half its bracket.
+            assert!(
+                restart_ns.unsigned_abs() <= width + 20_000,
+                "with {created} VPs, the TSCs ran from the target {restart_ns} ns after the \
+                 reported instant, by a read within {width} ns"
+            );
 
             // Time resumes right after the read-back, and every VP advances
             // from the target together.
@@ -2193,6 +2289,7 @@ mod hw {
                 "time ABI backend: created {created}/{VP_CAPACITY} tsc_hz={tsc_hz} \
                  build_us={build_us} preflight_us={preflight_us} effective_cpuid_us={effective_us} \
                  ({} leaves) surface_us={surface_us} ({} leaves, {}-bit) set_us={set_us} \
+                 resumed_after_anchor_ns={resumed_ns} restarted_after_resume_ns={restart_ns} \
                  anchor_pairing_ns min={} p50={} p99={} max={} \
                  anchor_rate_deviation_ppm={deviation_ppm:.3} {osxsave} thawed={after:?}",
                 effective.leaves().len(),
@@ -2562,8 +2659,11 @@ mod hw {
         )
         .unwrap();
         let args = with_features(
-            super::super::partition_create_args(&virt::ProtoPartitionIsolation::None, false, false)
-                .unwrap(),
+            super::super::partition_create_args(
+                &virt::ProtoPartitionIsolation::None,
+                super::super::PartitionCreateOptions::default(),
+            )
+            .unwrap(),
             features,
         );
         let vmfd = crate::create_vm_with_retry(&mshv, &args).unwrap();
@@ -2625,8 +2725,7 @@ mod hw {
         ] {
             let mut args = super::super::partition_create_args(
                 &virt::ProtoPartitionIsolation::None,
-                false,
-                false,
+                super::super::PartitionCreateOptions::default(),
             )
             .unwrap();
             let mut banks = args.pt_cpu_fbanks;

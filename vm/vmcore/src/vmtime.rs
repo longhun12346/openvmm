@@ -113,8 +113,7 @@ impl VmTime {
 }
 
 fn duration_from_100ns(n: u64) -> Duration {
-    const NUM_100NS_IN_SEC: u64 = 10 * 1000 * 1000;
-    Duration::new(n / NUM_100NS_IN_SEC, (n % NUM_100NS_IN_SEC) as u32 * 100)
+    Duration::from_nanos_u128(u128::from(n) * 100)
 }
 
 #[derive(Inspect)]
@@ -211,14 +210,24 @@ impl TimerState {
 
     /// Returns the timestamp corresponding to the given VM time.
     ///
-    /// If the VM time is before the last start time, then the timestamp is at
-    /// the host time when the VM last started.
+    /// If the VM time is in the past and before the last start time, then the
+    /// timestamp is at the host time when the VM last started. If the VM time
+    /// is in the future, beyond what the host clock can represent, then the
+    /// timestamp is at the host clock's latest time.
     fn timestamp(&self, time: VmTime) -> Option<Timestamp> {
         let start_time = self.time.start_time()?;
-        let since = time
-            .checked_sub(start_time.vmtime)
-            .unwrap_or(Duration::ZERO);
-        Some(Timestamp::new(time, start_time.os_time() + since))
+        let os_time = if let Some(since) = time.checked_sub(start_time.vmtime) {
+            start_time.os_time().saturating_add(since)
+        } else if time.is_after(self.now(Instant::now()).vmtime) {
+            // Once VM time has run since the start, a time nearly half the ring
+            // after now is more than half the ring after the start, which VM
+            // time's circular order puts before it. Such a time is still in
+            // the future, far beyond the host clock.
+            Instant::from_nanos(u64::MAX)
+        } else {
+            start_time.os_time()
+        };
+        Some(Timestamp::new(time, os_time))
     }
 
     /// Returns the current guest time given a host time.
@@ -309,6 +318,40 @@ impl TimerState {
         Poll::Pending
     }
 
+    /// Polls a single waiter whose timeout recurs every `period` units, at
+    /// least one and below 2^63, from `timeout` on.
+    ///
+    /// Once `timeout` is before now, this moves it to the first of its
+    /// recurrences after now, however many that skips, and returns
+    /// `Poll::Ready(now)`. Either way, the waiter then waits for the timeout,
+    /// which this returns too, and which is after the time that the poll read,
+    /// so that no recurrence is due before the waiter's next wake.
+    fn poll_periodic_timeout(
+        &mut self,
+        cx: &mut Context<'_>,
+        index: usize,
+        now_os: Instant,
+        timeout: VmTime,
+        period: u64,
+    ) -> (Poll<Timestamp>, VmTime) {
+        let now = self.now(now_os);
+        let (res, next) = if timeout.is_before(now.vmtime) {
+            // `timeout` is before `now` by at most 2^63 units, so the first
+            // recurrence after `now` is within a period of it, and its offset
+            // from `timeout` fits in 64 bits.
+            let missed = now.vmtime.0.wrapping_sub(timeout.0) / period;
+            let next = VmTime(timeout.0.wrapping_add((missed + 1) * period));
+            (Poll::Ready(now), next)
+        } else {
+            (Poll::Pending, timeout)
+        };
+        let state = &mut self.waiters[index];
+        state.next = Some(next);
+        state.waker = Some(cx.waker().clone());
+        self.set_next(next);
+        (res, next)
+    }
+
     /// Polls the timer, waking any waiters whose timeout has expired.
     fn poll(&mut self, cx: &mut Context<'_>) {
         while self.time.is_started() {
@@ -320,7 +363,7 @@ impl TimerState {
                 }
                 None => {
                     // Set the timer far out in the future.
-                    let deadline = Instant::now() + Duration::from_secs(86400);
+                    let deadline = Instant::now() + Duration::from_hours(24);
                     tracing::trace!(?deadline, "polling with long timeout");
                     Some(deadline)
                 }
@@ -348,6 +391,10 @@ pub struct VmTimeKeeper {
     time: TimeState,
     #[inspect(skip)]
     stop_host_time: Option<u64>,
+    /// The host instant from which VM time runs once it next starts, when an
+    /// advance set one.
+    #[inspect(skip)]
+    resumed: Option<Instant>,
 }
 
 // UNSAFETY: Needed to derive SavedStateRoot in the same crate it is declared
@@ -505,6 +552,7 @@ impl VmTimeKeeper {
         Self {
             time,
             stop_host_time: None,
+            resumed: None,
             req_send,
             builder: VmTimeSourceBuilder { new_send },
             _task: task,
@@ -528,19 +576,25 @@ impl VmTimeKeeper {
         self.reset_to(vmtime).await
     }
 
-    /// Advances stopped VM time by `duration`.
-    pub async fn advance(&mut self, duration: Duration) {
+    /// Advances stopped VM time by `duration`, the time that passed while it
+    /// was stopped until the host instant `resumed`, from which the guest's
+    /// other clocks run again. Unless a restore or reset comes first, VM time
+    /// then runs from `resumed` once it starts, rather than from the start,
+    /// so that it keeps in step with those clocks.
+    pub async fn advance(&mut self, duration: Duration, resumed: Instant) {
         let vmtime = self
             .time
             .stop_time()
             .expect("VM time must be stopped before advancing")
             .wrapping_add(duration);
         self.reset_to(vmtime).await;
+        self.resumed = Some(resumed);
     }
 
     async fn reset_to(&mut self, vmtime: VmTime) {
         assert!(!self.time.is_started(), "should be stopped");
         self.stop_host_time = None;
+        self.resumed = None;
         self.time = TimeState::Stopped(vmtime);
         self.req_send
             .call(KeeperRequest::Reset, vmtime)
@@ -553,11 +607,16 @@ impl VmTimeKeeper {
         self.reset_to(VmTime::from_100ns(0)).await
     }
 
-    /// Starts the timer, so that the current time will increase.
+    /// Starts the timer, so that the current time will increase: from the
+    /// instant that a preceding [`Self::advance`] named, and otherwise from
+    /// now.
     pub async fn start(&mut self) {
         let vmtime = self.time.stop_time().expect("should be stopped");
         self.stop_host_time = None;
-        let timestamp = Timestamp::new(vmtime, Instant::now());
+        let now = Instant::now();
+        // An instant later than now would hold VM time still while it runs.
+        let start = self.resumed.take().map_or(now, |resumed| resumed.min(now));
+        let timestamp = Timestamp::new(vmtime, start);
         self.time = TimeState::Started(timestamp);
         self.req_send
             .call(KeeperRequest::Start, timestamp)
@@ -883,8 +942,10 @@ impl VmTimeAccess {
 
     /// Returns the host time corresponding to a guest time.
     ///
-    /// If the guest time is before the VM last resumed, then returns the time
-    /// the VM last resumed.
+    /// If the guest time is in the past and before the VM last resumed, then
+    /// returns the time the VM last resumed. If the guest time is in the
+    /// future, beyond what the host clock can represent, then returns the host
+    /// clock's latest time.
     ///
     /// If the VM is not running, returns `None`.
     pub fn host_time(&self, time: VmTime) -> Option<Instant> {
@@ -949,16 +1010,30 @@ impl VmTimeAccess {
             }
         }
     }
+
+    /// Polls the current timeout as one that recurs every `period` units, at
+    /// least one and below 2^63: once it is before now, this moves it to the
+    /// first of its recurrences after now, however many that skips, and
+    /// returns `Poll::Ready(now)`. Either way, this then waits for the
+    /// timeout, which is after the time that the poll read.
+    fn poll_periodic_timeout(&mut self, cx: &mut Context<'_>, period: u64) -> Poll<VmTime> {
+        let timeout = self.timeout.expect("a periodic timeout is set");
+        let now = Instant::now();
+        let (res, next) = self
+            .state
+            .write()
+            .poll_periodic_timeout(cx, self.index, now, timeout, period);
+        self.timeout = Some(next);
+        self.waiting = true;
+        res.map(|now| now.vmtime)
+    }
 }
 
 #[derive(Debug, Inspect)]
 #[inspect(tag = "state")]
 enum VmTimerPeriodicInner {
     Stopped,
-    Running {
-        last_timeout: VmTime,
-        period: Duration,
-    },
+    Running { period: Duration },
 }
 
 /// An abstraction over [`VmTimeAccess`] that streamlines the process of setting
@@ -988,17 +1063,35 @@ impl VmTimerPeriodic {
 
     /// Start the timer, configuring it to fire at the specified period.
     ///
+    /// VM time counts the period in whole 100 ns units: a period shorter than
+    /// 100 ns counts as 100 ns.
+    ///
     /// If the timer is currently running, the timer will be cancelled +
     /// restarted.
     pub fn start(&mut self, period: Duration) {
-        self.cancel();
+        let period = Self::whole_period(period);
+        self.start_at(period, self.vmtime.now().wrapping_add(period));
+    }
 
-        let time = self.vmtime.now().wrapping_add(period);
-        self.vmtime.set_timeout(time);
+    /// Start the timer, configuring it to fire first at `deadline` and then
+    /// every period after it, as a restore resumes a timer at the phase that
+    /// it saved. A `deadline` before now fires at the next poll.
+    ///
+    /// VM time counts the period as [`start`](Self::start) does. If the timer
+    /// is currently running, the timer will be cancelled + restarted.
+    pub fn start_at(&mut self, period: Duration, deadline: VmTime) {
+        self.cancel();
+        self.vmtime.set_timeout(deadline);
         self.inner = VmTimerPeriodicInner::Running {
-            last_timeout: time,
-            period,
+            period: Self::whole_period(period),
         }
+    }
+
+    /// Returns `period` in whole 100 ns units: at least one unit, so that each
+    /// deadline is after the one before it, and at most the longest interval
+    /// that VM time's circular order puts after a time.
+    fn whole_period(period: Duration) -> Duration {
+        duration_from_100ns((period.as_nanos() / 100).clamp(1, i64::MAX as u128) as u64)
     }
 
     /// Check if the timer is currently running.
@@ -1006,10 +1099,24 @@ impl VmTimerPeriodic {
         matches!(self.inner, VmTimerPeriodicInner::Running { .. })
     }
 
+    /// Returns the next deadline of the timer while it runs.
+    ///
+    /// The deadline moves only when a poll fires, so it is before now when
+    /// the timer has not been polled since it passed.
+    pub fn deadline(&self) -> Option<VmTime> {
+        match self.inner {
+            VmTimerPeriodicInner::Stopped => None,
+            VmTimerPeriodicInner::Running { .. } => self.vmtime.get_timeout(),
+        }
+    }
+
     /// Polls the timer.
     ///
     /// Returns `Poll::Ready(now)` when the timer is past-due, returning
-    /// `Poll::Pending` otherwise.
+    /// `Poll::Pending` otherwise. A ready poll accounts at once for every
+    /// deadline up to `now`, however many periods VM time skipped, as it does
+    /// across a downtime, and the timer then waits for the first deadline
+    /// after `now`, a whole number of periods after the timer started.
     pub fn poll_timeout(&mut self, cx: &mut Context<'_>) -> Poll<VmTime> {
         match self.inner {
             VmTimerPeriodicInner::Stopped => {
@@ -1018,34 +1125,35 @@ impl VmTimerPeriodic {
                 // This is guaranteed to return Pending according to its documentation thanks to the above assert.
                 self.vmtime.poll_timeout(cx)
             }
-            VmTimerPeriodicInner::Running {
-                ref mut last_timeout,
-                period,
-            } => {
-                let mut res = Poll::Pending;
-                while let Poll::Ready(now) = self.vmtime.poll_timeout(cx) {
-                    res = Poll::Ready(now);
-
-                    let time = last_timeout.wrapping_add(period);
-                    self.vmtime.set_timeout(time);
-                    *last_timeout = time;
-                }
-                res
-            }
+            VmTimerPeriodicInner::Running { period } => self
+                .vmtime
+                .poll_periodic_timeout(cx, (period.as_nanos() / 100) as u64),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::SavedState;
     use super::VmTime;
+    use super::VmTimeAccess;
     use super::VmTimeKeeper;
     use futures::FutureExt;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
+    use pal_async::timer::Instant;
     use pal_async::timer::PolledTimer;
     use std::future::poll_fn;
     use std::time::Duration;
+    use test_with_tracing::test;
+
+    #[test]
+    fn test_duration_from_100ns() {
+        for n in [0, 1, 9_999_999, 10_000_000, u64::MAX] {
+            let duration = super::duration_from_100ns(n);
+            assert_eq!(duration.as_nanos(), u128::from(n) * 100);
+        }
+    }
 
     #[async_test]
     async fn test_vmtime(driver: DefaultDriver) {
@@ -1102,6 +1210,187 @@ mod tests {
         keeper.stop().await;
     }
 
+    /// Tests of [`VmTimerPeriodic`](crate::vmtime::VmTimerPeriodic).
+    mod periodic {
+        use crate::vmtime::SavedState;
+        use crate::vmtime::VmTime;
+        use crate::vmtime::VmTimeKeeper;
+        use crate::vmtime::VmTimerPeriodic;
+        use futures::FutureExt;
+        use pal_async::DefaultDriver;
+        use pal_async::DefaultPool;
+        use pal_async::async_test;
+        use std::future::poll_fn;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use test_with_tracing::test;
+
+        /// Runs `test` with a pool of its own on a thread of its own, and
+        /// fails unless it completes within 10 s, so that a timer that spins
+        /// in its poll fails the test rather than hanging the test runner.
+        fn run_bounded(what: &str, test: impl 'static + Send + AsyncFnOnce(DefaultDriver)) {
+            let (send, recv) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                DefaultPool::run_with(test);
+                // The test may have stopped waiting.
+                let _ = send.send(());
+            });
+            match recv.recv_timeout(Duration::from_secs(10)) {
+                Ok(()) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("{what} did not complete within 10 s")
+                }
+                // The thread panicked. Report that panic rather than this one.
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    std::panic::resume_unwind(thread.join().unwrap_err())
+                }
+            }
+        }
+
+        #[test]
+        fn test_skips_missed_periods_at_once() {
+            run_bounded("a periodic timer's catch-up", async |driver| {
+                let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+                let source = keeper.builder().build(&driver).await.unwrap();
+                let mut timer = VmTimerPeriodic::new(source.access("test"));
+                // The RTC's fastest periodic rate, 8192 Hz, whose period VM
+                // time truncates to 1220 units of 100 ns.
+                timer.start(Duration::from_nanos(122_070));
+                let period = 1220;
+                // VM time moves 30 days ahead, as it does across a downtime,
+                // which leaves some 21 billion periods behind.
+                let now = VmTime::from_100ns(30 * 24 * 60 * 60 * 10_000_000);
+                keeper.restore(SavedState::from_vmtime(now)).await;
+                assert_eq!(
+                    poll_fn(|cx| timer.poll_timeout(cx)).now_or_never(),
+                    Some(now)
+                );
+                // The timer fired once for all of them, and waits for the
+                // first deadline after now, a whole number of periods after
+                // its start.
+                let next = VmTime::from_100ns((now.as_100ns() / period + 1) * period);
+                assert_eq!(timer.vmtime.get_timeout(), Some(next));
+                assert!(
+                    poll_fn(|cx| timer.poll_timeout(cx))
+                        .now_or_never()
+                        .is_none()
+                );
+
+                // Once VM time passes that deadline, the timer fires again,
+                // and waits for the deadline a period later.
+                let later = VmTime::from_100ns(next.as_100ns() + 1);
+                keeper.restore(SavedState::from_vmtime(later)).await;
+                assert_eq!(
+                    poll_fn(|cx| timer.poll_timeout(cx)).now_or_never(),
+                    Some(later)
+                );
+                assert_eq!(
+                    timer.vmtime.get_timeout(),
+                    Some(VmTime::from_100ns(next.as_100ns() + period))
+                );
+            });
+        }
+
+        #[test]
+        fn test_rounds_short_periods_up() {
+            run_bounded("a periodic timer with a 50 ns period", async |driver| {
+                let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+                let source = keeper.builder().build(&driver).await.unwrap();
+                let mut timer = VmTimerPeriodic::new(source.access("test"));
+                // A period shorter than VM time's 100 ns resolution counts as
+                // 100 ns, so the deadlines are at 1, 2, 3, and so on.
+                timer.start(Duration::from_nanos(50));
+                keeper
+                    .restore(SavedState::from_vmtime(VmTime::from_100ns(2)))
+                    .await;
+                assert_eq!(
+                    poll_fn(|cx| timer.poll_timeout(cx)).now_or_never(),
+                    Some(VmTime::from_100ns(2))
+                );
+                assert_eq!(timer.vmtime.get_timeout(), Some(VmTime::from_100ns(3)));
+                assert!(
+                    poll_fn(|cx| timer.poll_timeout(cx))
+                        .now_or_never()
+                        .is_none()
+                );
+
+                // While VM time runs, each poll that fires leaves the timer
+                // waiting for a deadline after the time that it read, which
+                // wakes the timer's task once it passes.
+                keeper.start().await;
+                for _ in 0..100 {
+                    let now = poll_fn(|cx| timer.poll_timeout(cx)).await;
+                    assert!(timer.vmtime.get_timeout().unwrap().is_after(now));
+                }
+                keeper.stop().await;
+            });
+        }
+
+        #[test]
+        fn test_start_at_keeps_the_phase_of_the_deadline() {
+            run_bounded("a periodic timer started at a deadline", async |driver| {
+                let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(25_000));
+                let source = keeper.builder().build(&driver).await.unwrap();
+                let mut timer = VmTimerPeriodic::new(source.access("test"));
+                assert_eq!(timer.deadline(), None);
+                let period = Duration::from_millis(1);
+
+                // The first deadline is the given one, not a period from now.
+                timer.start_at(period, VmTime::from_100ns(28_000));
+                assert_eq!(timer.deadline(), Some(VmTime::from_100ns(28_000)));
+                assert!(
+                    poll_fn(|cx| timer.poll_timeout(cx))
+                        .now_or_never()
+                        .is_none()
+                );
+
+                // A deadline 2.5 periods before now, as a restore resumes a
+                // timer that missed it, fires at once, and the timer then
+                // keeps the deadline's phase.
+                timer.start_at(period, VmTime::from_100ns(0));
+                assert_eq!(
+                    poll_fn(|cx| timer.poll_timeout(cx)).now_or_never(),
+                    Some(VmTime::from_100ns(25_000))
+                );
+                assert_eq!(timer.deadline(), Some(VmTime::from_100ns(30_000)));
+                assert!(
+                    poll_fn(|cx| timer.poll_timeout(cx))
+                        .now_or_never()
+                        .is_none()
+                );
+
+                timer.cancel();
+                assert_eq!(timer.deadline(), None);
+            });
+        }
+
+        #[async_test]
+        async fn test_catch_up_across_the_wrap(driver: DefaultDriver) {
+            // VM time starts 30 units before it wraps around.
+            let start = VmTime::from_100ns(u64::MAX - 29);
+            let mut keeper = VmTimeKeeper::new(&driver, start);
+            let source = keeper.builder().build(&driver).await.unwrap();
+            let mut timer = VmTimerPeriodic::new(source.access("test"));
+            let period = Duration::from_micros(1);
+            timer.start(period);
+            // VM time crosses the wrap and stops on the timer's 20th deadline.
+            let now = start.wrapping_add(20 * period);
+            keeper.restore(SavedState::from_vmtime(now)).await;
+            assert_eq!(
+                poll_fn(|cx| timer.poll_timeout(cx)).now_or_never(),
+                Some(now)
+            );
+            // The poll fired for the deadline at now too, so the timer waits
+            // for the next one.
+            assert_eq!(timer.vmtime.get_timeout(), Some(now.wrapping_add(period)));
+            assert!(
+                poll_fn(|cx| timer.poll_timeout(cx))
+                    .now_or_never()
+                    .is_none()
+            );
+        }
+    }
+
     #[async_test]
     async fn test_multi_vmtime(driver: DefaultDriver) {
         let mut keeper = VmTimeKeeper::with_stop_clock(&driver, VmTime::from_100ns(0), || Some(7));
@@ -1131,5 +1420,171 @@ mod tests {
         assert_eq!(keeper.save().stop_host_time(), None);
         assert_eq!(acc1.now(), zero);
         assert_eq!(acc2.now(), zero);
+    }
+
+    #[async_test]
+    async fn test_advance_runs_from_the_resumed_instant(driver: DefaultDriver) {
+        let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let access = keeper
+            .builder()
+            .build(&driver)
+            .await
+            .unwrap()
+            .access("test");
+        let mut timer = PolledTimer::new(&driver);
+        let advanced = VmTime::from_100ns(10_000_000);
+
+        // Time advanced across a downtime that ended before the start runs
+        // from the end of the downtime, not from the start.
+        let resumed = Instant::now();
+        keeper.advance(Duration::from_secs(1), resumed).await;
+        assert_eq!(access.now(), advanced);
+        timer.sleep(Duration::from_millis(10)).await;
+        keeper.start().await;
+        assert_eq!(access.host_time(advanced), Some(resumed));
+        assert!(
+            !access
+                .now()
+                .is_before(advanced.wrapping_add(Duration::from_millis(10)))
+        );
+        keeper.stop().await;
+
+        // The next start runs from itself again.
+        let stopped = access.now();
+        let before = Instant::now();
+        keeper.start().await;
+        assert!(access.host_time(stopped).unwrap() >= before);
+        keeper.stop().await;
+
+        // A restore discards the instant of an earlier advance.
+        keeper.advance(Duration::from_secs(1), Instant::now()).await;
+        keeper
+            .restore(SavedState::from_vmtime(VmTime::from_100ns(0)))
+            .await;
+        timer.sleep(Duration::from_millis(10)).await;
+        let before = Instant::now();
+        keeper.start().await;
+        assert!(access.host_time(VmTime::from_100ns(0)).unwrap() >= before);
+        keeper.stop().await;
+
+        // VM time never runs from a later instant than its start.
+        let stopped = access.now();
+        keeper
+            .advance(Duration::ZERO, Instant::now() + Duration::from_secs(3600))
+            .await;
+        keeper.start().await;
+        assert!(access.host_time(stopped).unwrap() <= Instant::now());
+        keeper.stop().await;
+    }
+
+    /// Checks that `access`, waiting for a timeout that the host clock cannot
+    /// represent, keeps waiting, and that an earlier timeout still fires.
+    async fn check_unrepresentable_timeout(driver: &DefaultDriver, access: &mut VmTimeAccess) {
+        let mut timer = PolledTimer::new(driver);
+        futures::select! {
+            _ = timer.sleep(Duration::from_millis(50)).fuse() => {}
+            _ = poll_fn(|cx| access.poll_timeout(cx)).fuse() => panic!("unexpected wait completion"),
+        }
+
+        let deadline = access.now().wrapping_add(Duration::from_millis(10));
+        access.set_timeout(deadline);
+        futures::select! {
+            _ = timer.sleep(Duration::from_millis(1000)).fuse() => panic!("unexpected timeout"),
+            now = poll_fn(|cx| access.poll_timeout(cx)).fuse() => {
+                assert!(now.is_after(deadline));
+            }
+        }
+    }
+
+    #[async_test]
+    async fn test_timeout_beyond_host_clock(driver: DefaultDriver) {
+        let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let mut access = keeper
+            .builder()
+            .build(&driver)
+            .await
+            .unwrap()
+            .access("test");
+        keeper.start().await;
+
+        // The host clock counts nanoseconds in 64 bits, about 584 years, so it
+        // cannot represent a time 1000 years ahead.
+        let timeout = access
+            .now()
+            .wrapping_add(Duration::from_secs(1000 * 365 * 24 * 60 * 60));
+        assert_eq!(
+            access.host_time(timeout),
+            Some(Instant::from_nanos(u64::MAX))
+        );
+        access.set_timeout(timeout);
+        check_unrepresentable_timeout(&driver, &mut access).await;
+        keeper.stop().await;
+    }
+
+    #[async_test]
+    async fn test_timeout_beyond_host_clock_after_restore(driver: DefaultDriver) {
+        let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let mut access = keeper
+            .builder()
+            .build(&driver)
+            .await
+            .unwrap()
+            .access("test");
+
+        // Arm a timeout while VM time is stopped, and poll once to register
+        // it.
+        let timeout = VmTime::from_100ns(18_000_000_000_000_000);
+        access.set_timeout(timeout);
+        assert!(
+            poll_fn(|cx| access.poll_timeout(cx))
+                .now_or_never()
+                .is_none()
+        );
+
+        // Restore VM time to a time that the timeout follows, in VM time's
+        // circular order, by more nanoseconds than the host clock can count.
+        // The timeout stays armed, so starting VM time arms the host timer for
+        // it.
+        let restored = VmTime::from_100ns(15_800_000_000_000_000_000);
+        assert!(timeout.checked_sub(restored).unwrap().as_nanos() > u64::MAX.into());
+        keeper.restore(SavedState::from_vmtime(restored)).await;
+        keeper.start().await;
+        check_unrepresentable_timeout(&driver, &mut access).await;
+        keeper.stop().await;
+    }
+
+    #[async_test]
+    async fn test_timeout_nearly_half_the_ring_ahead(driver: DefaultDriver) {
+        let start = VmTime::from_100ns(0);
+        let mut keeper = VmTimeKeeper::new(&driver, start);
+        let mut access = keeper
+            .builder()
+            .build(&driver)
+            .await
+            .unwrap()
+            .access("test");
+        keeper.start().await;
+        PolledTimer::new(&driver)
+            .sleep(Duration::from_millis(10))
+            .await;
+
+        // The latest time that follows now in VM time's circular order. As VM
+        // time has run since the start, that order puts it before the start.
+        let now = access.now();
+        let timeout = VmTime::from_100ns(now.as_100ns().wrapping_add(i64::MAX as u64));
+        assert!(timeout.is_after(now));
+        assert!(timeout.is_before(start));
+        assert_eq!(
+            access.host_time(timeout),
+            Some(Instant::from_nanos(u64::MAX))
+        );
+        // A time in the past before the start still maps to the start.
+        assert_eq!(
+            access.host_time(VmTime::from_100ns(u64::MAX)),
+            access.host_time(start)
+        );
+        access.set_timeout(timeout);
+        check_unrepresentable_timeout(&driver, &mut access).await;
+        keeper.stop().await;
     }
 }

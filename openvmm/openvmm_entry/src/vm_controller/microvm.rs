@@ -11,7 +11,6 @@ use mesh::rpc::RpcSend;
 use openvmm_defs::rpc::SnapshotQuiesceError;
 use openvmm_defs::rpc::VmRpc;
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// MicroVM state owned by the VM controller.
 #[derive(Default)]
@@ -29,15 +28,12 @@ pub(crate) struct MicrovmController {
     pub(crate) snapshot_destination: Option<PathBuf>,
     /// Sandbox capture tier of a guest-requested snapshot.
     pub(crate) snapshot_tier: Option<crate::cli_args::microvm::SnapshotTierCli>,
-    /// Sandbox-block identity policy recorded in a captured snapshot.
-    pub(crate) snapshot_block_identity: crate::cli_args::microvm::SnapshotBlockIdentityCli,
-    /// Caller-authenticated immutable storage generation.
+    /// Caller-supplied immutable storage generation of the sandbox blocks,
+    /// which a capture of a tier that binds them records.
     pub(crate) snapshot_generation_id: Option<[u8; 16]>,
     /// Restore-time materialization policy recorded for paired scratch.
     pub(crate) snapshot_scratch_restore_mode:
         crate::cli_args::microvm::SnapshotScratchRestoreModeCli,
-    /// Maximum time allowed to quiesce the VM for a guest-requested snapshot.
-    pub(crate) snapshot_quiesce_timeout: Duration,
     /// Hypervisor backend recorded in captured machine contracts.
     pub(crate) source_hypervisor: String,
     /// Effective kernel command line of the MP-table boot.
@@ -46,8 +42,6 @@ pub(crate) struct MicrovmController {
     pub(crate) resources: MicrovmResources,
     /// Static identity of the microVM virtio-net device.
     pub(crate) network: Option<openvmm_defs::microvm::MicrovmNetworkConfig>,
-    /// Whether the first microVM virtio-fs slot is present.
-    pub(crate) filesystem_slot: bool,
     /// Guest-visible policies of the active microVM filesystems, in virtio-fs
     /// slot order.
     pub(crate) filesystems: Vec<openvmm_defs::microvm::MicrovmFilesystemConfig>,
@@ -149,7 +143,7 @@ impl VmController {
             );
             anyhow::ensure!(
                 self.microvm.resources.sandbox_block_sources.is_empty()
-                    || (self.microvm.resources.sandbox_block_sources.len() >= 2
+                    || (self.microvm.resources.sandbox_block_sources.len() == 2
                         && self
                             .microvm
                             .resources
@@ -159,7 +153,7 @@ impl VmController {
                                 source.role
                                     == openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch
                             })),
-                "microVM snapshot requires either no blocks or at least one lower layer and scratch"
+                "microVM snapshot requires either no blocks or a distro layer and scratch"
             );
             if self.microvm.resources.sandbox_block_sources.is_empty() {
                 anyhow::ensure!(
@@ -229,10 +223,10 @@ impl VmController {
 
         // The source terminates once the snapshot commits, so deliver the
         // console output the guest wrote before its request while the endpoint
-        // is still open. Bytes that miss the bound stay in the snapshot.
+        // is still open. The flush has no deadline, as the capture has none.
         if let Some(drain) = &self.microvm.resources.output_drain {
             let output_flush = openvmm_defs::profile::ProfileSpan::start();
-            match drain.flush(self.microvm.snapshot_quiesce_timeout).await {
+            match drain.flush().await {
                 Ok(()) => output_flush.complete("capture", "output_flush", Default::default()),
                 Err(error) => tracelimit::warn_ratelimited!(
                     error = error.as_ref() as &dyn std::error::Error,
@@ -241,14 +235,7 @@ impl VmController {
             }
         }
 
-        let response = match self
-            .vm_rpc
-            .call(
-                VmRpc::QuiesceForSnapshot,
-                self.microvm.snapshot_quiesce_timeout,
-            )
-            .await
-        {
+        let response = match self.vm_rpc.call(VmRpc::QuiesceForSnapshot, ()).await {
             Ok(Ok(response)) => response,
             Ok(Err(SnapshotQuiesceError::Rejected(error))) => {
                 tracing::error!(
@@ -260,10 +247,10 @@ impl VmController {
             Ok(Err(SnapshotQuiesceError::RollbackSafe(error))) => {
                 return self.rollback_failed_guest_snapshot(error.into()).await;
             }
-            Ok(Err(SnapshotQuiesceError::Uncertain(error))) => {
+            Ok(Err(SnapshotQuiesceError::Unrecoverable(error))) => {
                 tracing::error!(
                     error = &error as &dyn std::error::Error,
-                    "microVM snapshot quiesce left uncertain state; terminating source"
+                    "microVM snapshot quiesce left the VM unable to run again; terminating source"
                 );
                 return GuestSnapshotAction::Terminate { exit_code: 1 };
             }
@@ -302,27 +289,23 @@ impl VmController {
                             .collect(),
                     }
                 });
-            let mut blocks = crate::storage_builder::microvm::capture_snapshot_block_contract(
+            // A platform capture binds no block, whatever generation it took.
+            let generation = self
+                .microvm
+                .snapshot_tier
+                .filter(|tier| tier.binds_blocks())
+                .and(self.microvm.snapshot_generation_id);
+            let blocks = crate::storage_builder::microvm::capture_snapshot_block_contract(
                 &self.microvm.resources.sandbox_block_sources,
                 scratch_policy,
-                self.microvm.snapshot_block_identity,
-                self.microvm.snapshot_generation_id,
+                generation,
                 self.microvm.snapshot_scratch_restore_mode.manifest_name(),
             )?;
-            if self.microvm.snapshot_tier
-                == Some(crate::cli_args::microvm::SnapshotTierCli::Platform)
-            {
-                for block in blocks.iter_mut().filter(|block| block.read_only) {
-                    block.identity_kind = "unbound".to_owned();
-                    block.identity.clear();
-                }
-            }
             let machine_contract = openvmm_helpers::snapshot::microvm::microvm_machine_contract(
                 &self.microvm.source_hypervisor,
                 openvmm_helpers::snapshot::microvm::MICROVM_BOOT_LAYOUT_VERSION,
                 command_line,
                 network,
-                self.microvm.filesystem_slot,
                 filesystem,
                 self.microvm.resources.console_attachment.clone(),
                 self.microvm.resources.control_console_attachment.clone(),
@@ -375,6 +358,8 @@ impl VmController {
                     }
                     None => 0,
                 },
+                // A microVM capture records no snapshot ID.
+                snapshot_id: guid::Guid::ZERO,
             };
             let saved_state_bytes = mesh::payload::encode(response.saved_state);
             let memory_file = self
@@ -405,7 +390,7 @@ impl VmController {
                         .find(|source| {
                             source.role == openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch
                         })
-                        .map(|source| &source.file)
+                        .and_then(|source| source.file.as_ref())
                         .context("paired snapshot lost its scratch backing handle")
                 })
                 .transpose()?;
@@ -496,7 +481,7 @@ impl VmController {
                 } else if write_error.is_some_and(|error| !error.is_rollback_safe()) {
                     tracing::error!(
                         error = error.as_ref() as &dyn std::error::Error,
-                        "snapshot failed before commit but automatic RAM alias cleanup is uncertain; terminating source"
+                        "snapshot failed before commit but staging cleanup is uncertain; terminating source"
                     );
                     GuestSnapshotAction::Terminate { exit_code: 1 }
                 } else {
@@ -516,10 +501,7 @@ impl VmController {
         );
         match self
             .vm_rpc
-            .call_failable(
-                VmRpc::ResumeAfterFailedSnapshot,
-                self.microvm.snapshot_quiesce_timeout,
-            )
+            .call_failable(VmRpc::ResumeAfterFailedSnapshot, ())
             .await
         {
             Ok(()) => {
@@ -565,7 +547,7 @@ mod tests {
     fn successful_drain_preserves_guest_exit_status() {
         block_on(async {
             for code in [0, 37] {
-                let (drain, mut requests) = MicrovmOutputDrain::new(None);
+                let (drain, mut requests) = MicrovmOutputDrain::new(None, None);
                 let (event, ()) = futures::join!(guest_exit_event(code, Some(drain)), async {
                     requests.recv().await.unwrap().complete(Ok(()));
                 });
@@ -579,7 +561,7 @@ mod tests {
 
     #[test]
     fn failed_drain_requests_process_exit_not_worker_stopped() {
-        let (drain, requests) = MicrovmOutputDrain::new(None);
+        let (drain, requests) = MicrovmOutputDrain::new(None, None);
         drop(requests);
         let event = block_on(guest_exit_event(0, Some(drain)));
         assert!(matches!(

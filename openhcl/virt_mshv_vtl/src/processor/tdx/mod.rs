@@ -559,6 +559,7 @@ struct TdxVtl {
 pub struct TdxEmulationCache {
     segs: [Option<SegmentRegister>; 6],
     cr0: Option<u64>,
+    cr4: Option<u64>,
 }
 
 #[derive(Inspect, Default)]
@@ -994,11 +995,11 @@ impl hv1_emulator::VtlProtectAccess for UntrustedSynicVtlProts<'_> {
         gpn: u64,
         _check_perms: hvdef::HvMapGpaFlags,
         _new_perms: Option<hvdef::HvMapGpaFlags>,
-    ) -> Result<guestmem::LockedPages, HvError> {
+    ) -> Result<guestmem::UserLockedPages, HvError> {
         // Overlay pages are written through the returned locked pages, so lock
         // them for write.
         self.0
-            .lock_gpns(guestmem::AccessType::Write, false, &[gpn])
+            .lock_user_gpns(guestmem::AccessType::Write, &[gpn])
             .map_err(|_| HvError::OperationFailed)
     }
 
@@ -3040,6 +3041,13 @@ impl<T: CpuIo> X86EmulatorSupport for UhEmulationState<'_, '_, T, TdxBacked> {
         *reg
     }
 
+    fn cr4(&mut self) -> u64 {
+        *self
+            .cache
+            .cr4
+            .get_or_insert_with(|| self.vp.backing.vtls[self.vtl].cr4.read(&self.vp.runner))
+    }
+
     fn rflags(&mut self) -> RFlags {
         self.vp.backing.vtls[self.vtl].private_regs.rflags.into()
     }
@@ -3944,6 +3952,9 @@ impl AccessVpState for UhVpStateAccess<'_, '_, TdxBacked> {
                 || interruptibility.blocked_by_movss(),
             pending_event: None,        // TODO TDX
             pending_interruption: None, // TODO TDX
+            nmi_pending_count: None,
+            // TODO TDX: the VMCS holds the kind
+            interrupt_shadow_kind: None,
         })
     }
 
@@ -3955,7 +3966,19 @@ impl AccessVpState for UhVpStateAccess<'_, '_, TdxBacked> {
             interrupt_shadow,
             pending_event: _,        // TODO TDX
             pending_interruption: _, // TODO TDX
+            nmi_pending_count,
+            interrupt_shadow_kind,
         } = value;
+        // This backend holds at most one pending NMI, so it cannot restore a
+        // count of them. Refuse it before changing any state.
+        if nmi_pending_count.is_some() {
+            return Err(vp_state::Error::Unimplemented("nmi_pending_count"));
+        }
+        // TODO TDX: the VMCS holds the kind, which this backend does not
+        // restore yet. Refuse it before changing any state.
+        if interrupt_shadow_kind.is_some() {
+            return Err(vp_state::Error::Unimplemented("interrupt_shadow_kind"));
+        }
         self.vp.backing.cvm.lapics[self.vtl].activity = mp_state;
         self.vp.backing.cvm.lapics[self.vtl].nmi_pending = nmi_pending;
         let interruptibility = Interruptibility::new()
@@ -4211,6 +4234,70 @@ impl AccessVpState for UhVpStateAccess<'_, '_, TdxBacked> {
         Ok(())
     }
 
+    fn spec_ctrl(&mut self) -> Result<vp::SpecCtrl, Self::Error> {
+        Err(vp_state::Error::Unimplemented("spec_ctrl"))
+    }
+
+    fn set_spec_ctrl(&mut self, _value: &vp::SpecCtrl) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("spec_ctrl"))
+    }
+
+    fn umwait_control(&mut self) -> Result<vp::UmwaitControl, Self::Error> {
+        Err(vp_state::Error::Unimplemented("umwait_control"))
+    }
+
+    fn set_umwait_control(&mut self, _value: &vp::UmwaitControl) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("umwait_control"))
+    }
+
+    fn debug_ctl(&mut self) -> Result<vp::DebugCtl, Self::Error> {
+        Err(vp_state::Error::Unimplemented("debug_ctl"))
+    }
+
+    fn set_debug_ctl(&mut self, _value: &vp::DebugCtl) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("debug_ctl"))
+    }
+
+    fn misc_msrs(&mut self) -> Result<vp::MiscMsrs, Self::Error> {
+        Err(vp_state::Error::Unimplemented("misc_msrs"))
+    }
+
+    fn set_misc_msrs(&mut self, _value: &vp::MiscMsrs) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("misc_msrs"))
+    }
+
+    fn machine_check(&mut self) -> Result<vp::MachineCheck, Self::Error> {
+        Err(vp_state::Error::Unimplemented("machine_check"))
+    }
+
+    fn set_machine_check(&mut self, _value: &vp::MachineCheck) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("machine_check"))
+    }
+
+    fn bndcfgs(&mut self) -> Result<vp::Bndcfgs, Self::Error> {
+        Err(vp_state::Error::Unimplemented("bndcfgs"))
+    }
+
+    fn set_bndcfgs(&mut self, _value: &vp::Bndcfgs) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("bndcfgs"))
+    }
+
+    fn svm_msrs(&mut self) -> Result<vp::SvmMsrs, Self::Error> {
+        Err(vp_state::Error::Unimplemented("svm_msrs"))
+    }
+
+    fn set_svm_msrs(&mut self, _value: &vp::SvmMsrs) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("svm_msrs"))
+    }
+
+    fn osvw(&mut self) -> Result<vp::Osvw, Self::Error> {
+        Err(vp_state::Error::Unimplemented("osvw"))
+    }
+
+    fn set_osvw(&mut self, _value: &vp::Osvw) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("osvw"))
+    }
+
     fn cet(&mut self) -> Result<vp::Cet, Self::Error> {
         Err(vp_state::Error::Unimplemented("cet"))
     }
@@ -4289,9 +4376,7 @@ fn top_vector(reg: &[ApicRegisterValue; 8]) -> u8 {
     reg.iter()
         .enumerate()
         .rev()
-        .find_map(|(i, r)| {
-            (r.value != 0).then(|| (i as u32 * 32 + (31 - r.value.leading_zeros())) as u8)
-        })
+        .find_map(|(i, r)| r.value.highest_one().map(|bit| (i as u32 * 32 + bit) as u8))
         .unwrap_or(0)
 }
 
