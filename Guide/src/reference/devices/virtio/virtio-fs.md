@@ -498,6 +498,17 @@ Host filesystem behavior differs where Windows cannot represent a POSIX
 operation. Unsupported operations return a Linux error rather than reporting
 false success.
 
+On Windows filesystems that support Linux metadata, microVM shares record the
+creating guest caller's UID and GID on new files and directories. This does not
+enable POSIX mode storage, chown, or changes to Windows ownership or ACLs.
+An open of an existing entry does not assign it to the opener. A non-root
+workload can therefore chmod its own files and use Git in a writable share,
+while a Windows-created file still appears as root-owned.
+
+Filesystems without Linux metadata keep reporting the default owner. Stored
+guest IDs are Linux metadata, not authenticated Windows or WSL identities, and
+are visible to other WSL mounts that read metadata.
+
 ## Code references
 
 - Device implementation:
